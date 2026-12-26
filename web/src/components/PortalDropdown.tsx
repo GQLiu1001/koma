@@ -6,10 +6,18 @@ interface PortalDropdownProps {
   onClose: () => void;
   triggerRef: RefObject<HTMLElement | null>;
   minWidth?: number;
+  maxHeightCap?: number;
   children: ReactNode;
 }
 
-export function PortalDropdown({ open, onClose, triggerRef, minWidth = 224, children }: PortalDropdownProps) {
+export function PortalDropdown({
+  open,
+  onClose,
+  triggerRef,
+  minWidth = 224,
+  maxHeightCap = 264,
+  children,
+}: PortalDropdownProps) {
   const menuRef = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState<{ top?: number; bottom?: number; left: number; width: number; maxHeight: number }>({
     top: 0,
@@ -38,14 +46,14 @@ export function PortalDropdown({ open, onClose, triggerRef, minWidth = 224, chil
         bottom: Math.round(window.innerHeight - rect.top + gap),
         left: Math.round(left),
         width: Math.round(width),
-        maxHeight: Math.max(120, Math.min(264, Math.floor(spaceAbove))),
+        maxHeight: Math.max(120, Math.min(maxHeightCap, Math.floor(spaceAbove))),
       });
     } else {
       setPos({
         top: Math.round(rect.bottom + gap),
         left: Math.round(left),
         width: Math.round(width),
-        maxHeight: Math.max(120, Math.min(264, Math.floor(spaceBelow))),
+        maxHeight: Math.max(120, Math.min(maxHeightCap, Math.floor(spaceBelow))),
       });
     }
   };

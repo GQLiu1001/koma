@@ -1,5 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Check, ChevronDown, Copy, GitCommit, Lock, Plus, RotateCcw, SlidersHorizontal, Terminal } from 'lucide-react';
+import {
+  Check,
+  ChevronDown,
+  Copy,
+  GitCommit,
+  Lock,
+  Pencil,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  SlidersHorizontal,
+  Terminal,
+} from 'lucide-react';
 import { api } from '../api/client';
 import { startStreamingTask, useTask } from '../api/tasks';
 import { Modal } from '../components/Modal';
@@ -37,8 +49,41 @@ interface ProjectCfg {
   id: string;
   targetNodeId: string;
   image: string;
+  githubRepo?: string;
   containerPort: number;
   envs: EnvCfg[];
+}
+
+interface VersionOption {
+  tag: string;
+  fullImage: string;
+  runNumber?: number;
+  title?: string;
+  branch?: string;
+  timeLabel?: string;
+  status: 'ready' | 'building' | 'failed';
+  inRegistry: boolean;
+  isLatestBuild?: boolean;
+}
+
+function splitImageRepoAndTag(img: string): { repo: string; tag: string } {
+  const clean = img.trim();
+  const lastSlash = clean.lastIndexOf('/');
+  const lastColon = clean.lastIndexOf(':');
+  if (lastColon > lastSlash) {
+    return { repo: clean.slice(0, lastColon), tag: clean.slice(lastColon + 1) || 'latest' };
+  }
+  return { repo: clean, tag: 'latest' };
+}
+
+function formatShortTime(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mi = String(d.getMinutes()).padStart(2, '0');
+  return `${mm}-${dd} ${hh}:${mi}`;
 }
 
 interface ReleasePageProps {
@@ -151,7 +196,16 @@ export function ReleasePage({ nodes, currentNodeId, toast }: ReleasePageProps) {
   const [addProjOpen, setAddProjOpen] = useState(false);
   const [newProjId, setNewProjId] = useState('');
   const [newProjImage, setNewProjImage] = useState('nginx:1.27-alpine');
+  const [newProjGhRepo, setNewProjGhRepo] = useState('');
   const [newProjCPort, setNewProjCPort] = useState('80');
+
+  // Version catalog dropdown state (Registry tags + GitHub Actions CI builds)
+  const [verDrop, setVerDrop] = useState(false);
+  const [customTagMode, setCustomTagMode] = useState(false);
+  const [versionList, setVersionList] = useState<VersionOption[]>([]);
+  const [loadingVersions, setLoadingVersions] = useState(false);
+  const [ghRepoDraft, setGhRepoDraft] = useState('');
+  const verBtnRef = useRef<HTMLButtonElement>(null);
 
   const [addEnvOpen, setAddEnvOpen] = useState(false);
   const [newEnvName, setNewEnvName] = useState('staging');
@@ -213,6 +267,196 @@ export function ReleasePage({ nodes, currentNodeId, toast }: ReleasePageProps) {
   const effectiveNodeId = curProj?.targetNodeId || currentNodeId;
   const targetNode = nodes.find((n) => n.id === effectiveNodeId) || null;
 
+  const activeDiscoverRef = useRef('');
+
+  const discoverVersions = async (autoSelectLatest = true) => {
+    if (!curProj) {
+      setVersionList([]);
+      return;
+    }
+    const { repo } = splitImageRepoAndTag(curProj.image);
+    if (!repo) return;
+    const reqKey = `${curProj.id}|${repo}|${curProj.githubRepo || ''}|${targetNode?.id || ''}`;
+    activeDiscoverRef.current = reqKey;
+    setLoadingVersions(true);
+
+    const registryTags = new Set<string>();
+    const safeRepo = repo.replace(/'/g, '');
+
+    const sshPromise = targetNode
+      ? api
+          .exec(
+            targetNode.id,
+            `[ -f "$HOME/.config/containers/auth.json" ] && export REGISTRY_AUTH_FILE="$HOME/.config/containers/auth.json" || true
+if command -v podman >/dev/null 2>&1; then
+  podman search --list-tags --limit 40 '${safeRepo}' 2>/dev/null | awk 'NR>1 && $2 != "" {print $2}'
+  podman images '${safeRepo}' --format '{{.Tag}}' 2>/dev/null
+elif command -v docker >/dev/null 2>&1; then
+  docker images '${safeRepo}' --format '{{.Tag}}' 2>/dev/null
+fi | grep -v '^<none>$' | sort -u`,
+          )
+          .then((res) => {
+            for (const line of res.stdout.split('\n')) {
+              const t = line.trim();
+              if (t && !t.includes(' ')) registryTags.add(t);
+            }
+          })
+          .catch(() => {})
+      : Promise.resolve();
+
+    type GhRunLite = {
+      sha7: string;
+      runNumber: number;
+      title: string;
+      branch: string;
+      timeLabel: string;
+      building: boolean;
+    };
+    const ghRuns: GhRunLite[] = [];
+
+    const ghPromise = curProj.githubRepo
+      ? fetch(`https://api.github.com/repos/${curProj.githubRepo}/actions/runs?per_page=20`, {
+          signal: AbortSignal.timeout(3800),
+        })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((data: { workflow_runs?: Array<Record<string, unknown>> } | null) => {
+            const seenSha = new Set<string>();
+            for (const run of data?.workflow_runs || []) {
+              const status = String(run.status || '');
+              const conclusion = String(run.conclusion || '');
+              if (status === 'completed' && conclusion !== 'success') continue;
+              const sha7 = String(run.head_sha || '').slice(0, 7);
+              if (!sha7 || seenSha.has(sha7)) continue;
+              seenSha.add(sha7);
+              ghRuns.push({
+                sha7,
+                runNumber: Number(run.run_number || 0),
+                title: String(run.display_title || ''),
+                branch: String(run.head_branch || ''),
+                timeLabel: formatShortTime(String(run.updated_at || run.created_at || '')),
+                building: status !== 'completed',
+              });
+            }
+          })
+          .catch(() => {})
+      : Promise.resolve();
+
+    await Promise.all([sshPromise, ghPromise]);
+    if (activeDiscoverRef.current !== reqKey) return;
+
+    const merged: VersionOption[] = [];
+    const addedTags = new Set<string>();
+
+    // 1. In-progress CI builds at very top
+    for (const r of ghRuns.filter((x) => x.building)) {
+      addedTags.add(r.sha7);
+      merged.push({
+        tag: r.sha7,
+        fullImage: `${repo}:${r.sha7}`,
+        runNumber: r.runNumber,
+        title: r.title,
+        branch: r.branch,
+        timeLabel: r.timeLabel,
+        status: 'building',
+        inRegistry: false,
+      });
+    }
+
+    // 2. Successful CI builds (if registry returned tags, prefer those confirmed in registry first)
+    for (const r of ghRuns.filter((x) => !x.building)) {
+      const confirmed = registryTags.size === 0 || registryTags.has(r.sha7);
+      if (!confirmed) continue;
+      addedTags.add(r.sha7);
+      merged.push({
+        tag: r.sha7,
+        fullImage: `${repo}:${r.sha7}`,
+        runNumber: r.runNumber,
+        title: r.title,
+        branch: r.branch,
+        timeLabel: r.timeLabel,
+        status: 'ready',
+        inRegistry: registryTags.has(r.sha7),
+      });
+    }
+
+    // 3. Any extra immutable tags in the registry or project history
+    const extraTags = new Set<string>();
+    for (const t of registryTags) {
+      if (t !== 'latest' && !addedTags.has(t)) extraTags.add(t);
+    }
+    for (const h of curEnv?.history || []) {
+      const parsed = splitImageRepoAndTag(h.image);
+      if (parsed.repo === repo && parsed.tag !== 'latest' && !addedTags.has(parsed.tag)) {
+        extraTags.add(parsed.tag);
+      }
+    }
+    for (const slotImg of [curEnv?.blueImage, curEnv?.greenImage]) {
+      if (!slotImg) continue;
+      const parsed = splitImageRepoAndTag(slotImg);
+      if (parsed.repo === repo && parsed.tag !== 'latest' && !addedTags.has(parsed.tag)) {
+        extraTags.add(parsed.tag);
+      }
+    }
+    for (const t of Array.from(extraTags).sort().reverse()) {
+      addedTags.add(t);
+      merged.push({
+        tag: t,
+        fullImage: `${repo}:${t}`,
+        title: 'Registry image tag',
+        status: 'ready',
+        inRegistry: registryTags.has(t),
+      });
+    }
+
+    // 4. Floating :latest fallback option at bottom
+    if (registryTags.has('latest') || splitImageRepoAndTag(curProj.image).tag === 'latest' || merged.length === 0) {
+      const fallbackTag = splitImageRepoAndTag(curProj.image).tag || 'latest';
+      if (!addedTags.has(fallbackTag)) {
+        merged.push({
+          tag: fallbackTag,
+          fullImage: `${repo}:${fallbackTag}`,
+          title: fallbackTag === 'latest' ? 'Floating latest tag in registry' : 'Default configured tag',
+          status: 'ready',
+          inRegistry: registryTags.has(fallbackTag),
+        });
+      }
+    }
+
+    const firstReady = merged.find((v) => v.status === 'ready');
+    if (firstReady) firstReady.isLatestBuild = true;
+
+    setVersionList(merged);
+    setLoadingVersions(false);
+
+    if (autoSelectLatest && firstReady) {
+      setReleaseTag((prev) => {
+        if (!prev) return firstReady.fullImage;
+        const parsedPrev = splitImageRepoAndTag(prev);
+        if (parsedPrev.repo !== repo || parsedPrev.tag === 'latest') {
+          return firstReady.fullImage;
+        }
+        return prev;
+      });
+    }
+  };
+
+  useEffect(() => {
+    setGhRepoDraft(curProj?.githubRepo || '');
+    setCustomTagMode(false);
+    discoverVersions(true);
+  }, [curProj?.id, curProj?.image, curProj?.githubRepo, targetNode?.id]);
+
+  const saveGithubRepoLink = async () => {
+    if (!curProj) return;
+    const cleanGh = ghRepoDraft
+      .trim()
+      .replace(/^https?:\/\/github\.com\//i, '')
+      .replace(/\.git$/i, '')
+      .replace(/^\/+|\/+$/g, '');
+    await saveProject({ ...curProj, githubRepo: cleanGh || undefined });
+    toast(cleanGh ? `Linked GitHub CI: ${cleanGh}` : 'Unlinked GitHub repository');
+  };
+
   const releaseTaskKey = `release:${curProj?.id || '_'}:${curEnv?.name || '_'}`;
   const releaseTask = useTask(releaseTaskKey);
   const releasing = Boolean(releaseTask?.running);
@@ -233,10 +477,12 @@ export function ReleasePage({ nodes, currentNodeId, toast }: ReleasePageProps) {
       toast(`Project '${clean}' already exists`);
       return;
     }
+    const cleanGh = newProjGhRepo.trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/i, '').replace(/^\/+|\/+$/g, '');
     const p: ProjectCfg = {
       id: clean,
       targetNodeId: currentNodeId,
       image: newProjImage.trim() || 'nginx:1.27-alpine',
+      githubRepo: cleanGh || undefined,
       containerPort: parseInt(newProjCPort, 10) || 80,
       envs: [
         {
@@ -256,6 +502,7 @@ export function ReleasePage({ nodes, currentNodeId, toast }: ReleasePageProps) {
       setEnvName('production');
       setReleaseTag(p.image);
       setNewProjId('');
+      setNewProjGhRepo('');
       setAddProjOpen(false);
     } catch {
       toast('Failed to save project');
@@ -638,72 +885,231 @@ export function ReleasePage({ nodes, currentNodeId, toast }: ReleasePageProps) {
         </div>
       ) : (
         <div className="space-y-4">
-          {/* Release Action Bar */}
-          <div className="panel-card px-4 py-3 space-y-2.5 text-xs">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-2.5 flex-1 min-w-[240px]">
-                <GitCommit size={14} className="ink-muted shrink-0" />
-                <input
-                  value={releaseTag || curProj.image}
-                  onChange={(e) => setReleaseTag(e.target.value)}
-                  placeholder="ghcr.io/org/service:v2.4.2"
-                  className="flex-1 px-3 py-1.5 mono text-xs font-medium surface-alt border hairline focus:outline-none focus:border-[var(--accent)]"
-                />
-              </div>
-              <div className="flex items-center gap-2.5">
-                <span className="text-xs ink-muted hidden sm:inline">
-                  Host: <b className="ink">{targetNode ? targetNode.id : 'None'}</b>
-                </span>
-                <button
-                  type="button"
-                  disabled={!canInstantRollback}
-                  onClick={() => deployToSlot(nextCandidateSlot, 'rollback')}
-                  title={
-                    standbyPrevImage
-                      ? `Instant rollback to preserved ${nextCandidateSlot} container (${shortTag(standbyPrevImage)})`
-                      : 'Available after both Blue & Green slots have served a release'
-                  }
-                  className="btn-ghost px-3 py-1.5 text-xs inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
-                >
-                  <RotateCcw size={12} />
-                  <span>
-                    Rollback{standbyPrevImage ? ` (${nextCandidateSlot === 'blue' ? 'Blue' : 'Green'})` : ''}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  disabled={releasing || !targetNode}
-                  onClick={() => deployToSlot(nextCandidateSlot, 'release')}
-                  className="btn-accent px-4 py-1.5 text-xs cursor-pointer disabled:opacity-45"
-                >
-                  {releasing
-                    ? `Running · ${releaseTask?.elapsedSec ?? 0}s`
-                    : `Release to ${nextCandidateSlot === 'blue' ? 'Blue' : 'Green'}`}
-                </button>
-              </div>
-            </div>
+          {/* Release Action Bar with Version Dropdown + Instant Rollback */}
+          {(() => {
+            const activeTargetImage = releaseTag || curProj.image;
+            const selectedVer = versionList.find((v) => v.fullImage === activeTargetImage);
+            const liveSlotTag = curEnv.deployedImage ? splitImageRepoAndTag(curEnv.deployedImage).tag : '';
+            const standbySlotTag = standbyPrevImage ? splitImageRepoAndTag(standbyPrevImage).tag : '';
 
-            {curEnv.history && curEnv.history.length > 0 && (
-              <div className="flex items-center gap-1.5 flex-wrap pt-1 border-t hairline text-[11px]">
-                <span className="ink-muted mr-1">Recent:</span>
-                {curEnv.history.map((h, idx) => (
-                  <button
-                    key={`${h.slot}-${h.at}-${idx}`}
-                    type="button"
-                    onClick={() => setReleaseTag(h.image)}
-                    title={`Click to fill image tag: ${h.image}`}
-                    className="px-2 py-0.5 rounded-md surface-alt border hairline hover:strong-border mono inline-flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <span className={idx === 0 ? 'dot-healthy' : 'dot-off'} />
-                    <span className="font-medium">{shortTag(h.image)}</span>
-                    <span className="ink-muted">
-                      {h.slot === 'blue' ? 'Blue' : 'Green'} · {h.at}
+            return (
+              <div className="panel-card px-4 py-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2 flex-1 min-w-[260px]">
+                    {customTagMode ? (
+                      <div className="flex items-center gap-2 flex-1">
+                        <GitCommit size={14} className="ink-muted shrink-0" />
+                        <input
+                          value={activeTargetImage}
+                          onChange={(e) => setReleaseTag(e.target.value)}
+                          placeholder="registry.example.com/ns/app:tag"
+                          className="flex-1 px-3 py-1.5 rounded-lg mono text-xs font-medium surface-alt border hairline focus:outline-none focus:border-[var(--accent)]"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setCustomTagMode(false)}
+                          className="btn-ghost px-2.5 py-1.5 text-xs shrink-0 cursor-pointer"
+                        >
+                          Versions
+                        </button>
+                      </div>
+                    ) : (
+                      <>
+                        <button
+                          ref={verBtnRef}
+                          type="button"
+                          onClick={() => setVerDrop((v) => !v)}
+                          className="flex-1 min-w-0 px-3 py-1.5 rounded-lg surface-alt border hairline hover:strong-border flex items-center justify-between gap-2 text-left cursor-pointer"
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <GitCommit size={14} className="accent shrink-0" />
+                            <span className="mono font-bold shrink-0">{shortTag(activeTargetImage)}</span>
+                            {selectedVer?.runNumber ? (
+                              <span className="ink-muted truncate">
+                                #{selectedVer.runNumber} · {selectedVer.title}
+                              </span>
+                            ) : selectedVer?.title ? (
+                              <span className="ink-muted truncate">{selectedVer.title}</span>
+                            ) : null}
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {selectedVer?.isLatestBuild && (
+                              <span className="px-1.5 py-0.5 rounded bg-ok-soft text-[10px] font-semibold">
+                                Latest
+                              </span>
+                            )}
+                            {selectedVer && selectedVer.tag === liveSlotTag && effectiveLiveSlot && (
+                              <span className="px-1.5 py-0.5 rounded surface border hairline text-[10px] mono ink-muted">
+                                Live · {effectiveLiveSlot === 'blue' ? 'Blue' : 'Green'}
+                              </span>
+                            )}
+                            <ChevronDown size={13} className="ink-muted" />
+                          </div>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => discoverVersions(true)}
+                          title="Refresh registry tags & CI builds"
+                          className="btn-ghost p-2 shrink-0 cursor-pointer"
+                        >
+                          <RefreshCw size={12} className={loadingVersions ? 'animate-spin' : ''} />
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => setCustomTagMode(true)}
+                          title="Enter a custom image tag manually"
+                          className="btn-ghost p-2 shrink-0 cursor-pointer"
+                        >
+                          <Pencil size={12} />
+                        </button>
+
+                        <PortalDropdown
+                          open={verDrop}
+                          onClose={() => setVerDrop(false)}
+                          triggerRef={verBtnRef}
+                          minWidth={460}
+                          maxHeightCap={360}
+                        >
+                          <div className="px-2.5 py-1.5 flex items-center justify-between text-[11px] ink-muted border-b hairline">
+                            <span>
+                              Select Build / Tag ({versionList.filter((v) => v.status === 'ready').length} available)
+                            </span>
+                            {curProj.githubRepo && <span className="mono">{curProj.githubRepo}</span>}
+                          </div>
+
+                          {versionList.map((v) => {
+                            const isSelected = v.fullImage === activeTargetImage;
+                            const isLiveHere = Boolean(effectiveLiveSlot && v.tag === liveSlotTag);
+                            const isStandbyHere = Boolean(
+                              effectiveLiveSlot && standbySlotTag && v.tag === standbySlotTag && !isLiveHere,
+                            );
+                            const disabled = v.status === 'building';
+
+                            return (
+                              <button
+                                key={v.fullImage}
+                                type="button"
+                                disabled={disabled}
+                                onClick={() => {
+                                  setReleaseTag(v.fullImage);
+                                  setVerDrop(false);
+                                }}
+                                className={`w-full text-left px-2.5 py-2 rounded-lg flex items-center justify-between gap-3 text-xs transition-colors ${
+                                  disabled
+                                    ? 'opacity-65 cursor-not-allowed'
+                                    : 'hover:bg-[var(--surface-alt)] cursor-pointer'
+                                } ${isSelected ? 'bg-[var(--surface-alt)]' : ''}`}
+                              >
+                                <div className="min-w-0 flex-1 space-y-0.5">
+                                  <div className="flex items-center gap-2">
+                                    <span
+                                      className={
+                                        v.status === 'building'
+                                          ? 'dot-focus'
+                                          : isLiveHere
+                                            ? 'dot-healthy'
+                                            : 'dot-off'
+                                      }
+                                    />
+                                    <span className="mono font-bold">:{v.tag}</span>
+                                    {v.runNumber && (
+                                      <span className="mono text-[11px] ink-muted">#{v.runNumber}</span>
+                                    )}
+                                    {v.isLatestBuild && (
+                                      <span className="px-1.5 py-0.5 rounded bg-ok-soft text-[10px] font-semibold">
+                                        Latest
+                                      </span>
+                                    )}
+                                    {v.status === 'building' && (
+                                      <span className="text-[10px] accent font-semibold">Building on CI…</span>
+                                    )}
+                                    {isLiveHere && effectiveLiveSlot && (
+                                      <span className="px-1.5 py-0.5 rounded surface border hairline text-[10px] mono">
+                                        Live · {effectiveLiveSlot === 'blue' ? 'Blue' : 'Green'}
+                                      </span>
+                                    )}
+                                    {isStandbyHere && (
+                                      <span className="px-1.5 py-0.5 rounded surface border hairline text-[10px] mono ink-muted">
+                                        Standby · {nextCandidateSlot === 'blue' ? 'Blue' : 'Green'}
+                                      </span>
+                                    )}
+                                  </div>
+                                  {v.title && (
+                                    <div className="text-[11px] ink-muted truncate pl-4">{v.title}</div>
+                                  )}
+                                </div>
+
+                                <div className="flex items-center gap-2 shrink-0 text-[11px] mono ink-muted">
+                                  {v.branch && <span>{v.branch}</span>}
+                                  {v.timeLabel && <span>{v.timeLabel}</span>}
+                                  {isSelected && <span className="text-ok font-bold">✓</span>}
+                                </div>
+                              </button>
+                            );
+                          })}
+
+                          <div className="pt-2 mt-1 border-t hairline px-2 pb-1 space-y-1.5">
+                            <div className="text-[10px] ink-muted">
+                              GitHub Actions Repo (optional, enriches tags with commit message &amp; build #)
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              <input
+                                value={ghRepoDraft}
+                                onChange={(e) => setGhRepoDraft(e.target.value)}
+                                placeholder="owner/repo"
+                                className="flex-1 px-2.5 py-1 rounded mono text-[11px] surface-alt border hairline focus:outline-none focus:border-[var(--accent)]"
+                              />
+                              <button
+                                type="button"
+                                onClick={saveGithubRepoLink}
+                                className="btn-ghost px-2.5 py-1 text-[11px] cursor-pointer"
+                              >
+                                Link
+                              </button>
+                            </div>
+                          </div>
+                        </PortalDropdown>
+                      </>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-2.5">
+                    <span className="text-xs ink-muted hidden sm:inline">
+                      Host: <b className="ink">{targetNode ? targetNode.id : 'None'}</b>
                     </span>
-                  </button>
-                ))}
+                    <button
+                      type="button"
+                      disabled={!canInstantRollback}
+                      onClick={() => deployToSlot(nextCandidateSlot, 'rollback')}
+                      title={
+                        standbyPrevImage
+                          ? `Instant 1-step rollback to preserved ${nextCandidateSlot} container (${shortTag(standbyPrevImage)})`
+                          : 'Available after both Blue & Green slots have served a release'
+                      }
+                      className="btn-ghost px-3 py-1.5 text-xs inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
+                    >
+                      <RotateCcw size={12} />
+                      <span>
+                        Rollback{standbyPrevImage ? ` (${nextCandidateSlot === 'blue' ? 'Blue' : 'Green'})` : ''}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={releasing || !targetNode}
+                      onClick={() => deployToSlot(nextCandidateSlot, 'release')}
+                      className="btn-accent px-4 py-1.5 text-xs cursor-pointer disabled:opacity-45"
+                    >
+                      {releasing
+                        ? `Running · ${releaseTask?.elapsedSec ?? 0}s`
+                        : `Release to ${nextCandidateSlot === 'blue' ? 'Blue' : 'Green'}`}
+                    </button>
+                  </div>
+                </div>
               </div>
-            )}
-          </div>
+            );
+          })()}
 
           {/* Live SVG Traffic Topology Canvas */}
           <div className="panel-card topology-canvas p-6 space-y-6">
@@ -1241,6 +1647,17 @@ export function ReleasePage({ nodes, currentNodeId, toast }: ReleasePageProps) {
               />
             </div>
           </div>
+          <div>
+            <label className="text-[11px] font-medium ink-muted block mb-1">
+              GitHub Repository <span className="ink-muted font-normal">(optional · enriches build dropdown)</span>
+            </label>
+            <input
+              value={newProjGhRepo}
+              onChange={(e) => setNewProjGhRepo(e.target.value)}
+              placeholder="owner/repo"
+              className="w-full px-3 py-2 mono surface border hairline focus:outline-none focus:border-[var(--accent)]"
+            />
+          </div>
           <div className="flex justify-end gap-2 pt-3 border-t hairline">
             <button
               type="button"
@@ -1283,6 +1700,17 @@ export function ReleasePage({ nodes, currentNodeId, toast }: ReleasePageProps) {
               value={newEnvDom}
               onChange={(e) => setNewEnvDom(e.target.value)}
               placeholder="staging-api.example.com"
+              className="w-full px-3 py-2 mono surface border hairline focus:outline-none focus:border-[var(--accent)]"
+            />
+          </div>
+          <div>
+            <label className="text-[11px] font-medium ink-muted block mb-1">
+              GitHub Repository <span className="ink-muted font-normal">(optional · enriches build dropdown)</span>
+            </label>
+            <input
+              value={newProjGhRepo}
+              onChange={(e) => setNewProjGhRepo(e.target.value)}
+              placeholder="owner/repo"
               className="w-full px-3 py-2 mono surface border hairline focus:outline-none focus:border-[var(--accent)]"
             />
           </div>
