@@ -19,7 +19,7 @@ const KNOWN_UI_PORTS = [15672, 9001, 8848, 3000, 3001, 5540, 8888, 9090, 9443];
 
 const INSTALL_CMDS: Record<'podman' | 'docker', string> = {
   podman:
-    'DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y podman podman-compose uidmap slirp4netns',
+    'DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y podman podman-compose uidmap slirp4netns && (systemctl enable --now podman-restart.service >/dev/null 2>&1 || true)',
   docker: 'curl -fsSL https://get.docker.com | sh && systemctl enable --now docker',
 };
 

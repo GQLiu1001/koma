@@ -72,7 +72,7 @@ const RECIPES: Recipe[] = [
     tag: 'Runtime',
     checkCmd: () => 'command -v podman',
     buildCmd: () =>
-      `DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y podman podman-compose uidmap slirp4netns && ${PODMAN_MIRROR_SETUP}`,
+      `DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y podman podman-compose uidmap slirp4netns && (systemctl enable --now podman-restart.service >/dev/null 2>&1 || true) && ${PODMAN_MIRROR_SETUP}`,
   },
   {
     id: 'docker',
