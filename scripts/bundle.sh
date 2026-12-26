@@ -35,46 +35,99 @@ mkdir -p "$MACOS_DIR" "$RESOURCES_DIR" "$ROOT_DIR/Assets"
 cp "$ROOT_DIR/target/release/koma" "$MACOS_DIR/koma-bin"
 chmod +x "$MACOS_DIR/koma-bin"
 
-# Generate Nordic Panda AppIcon.icns natively via macOS iconutil + python
+# Generate Geometric K Monogram AppIcon.icns natively via CoreGraphics + iconutil
 if [ ! -f "$ROOT_DIR/Assets/AppIcon.icns" ]; then
-  echo "▸ Generating KOMA Panda AppIcon.icns..."
+  echo "▸ Generating KOMA Geometric K AppIcon.icns..."
   ICONSET="$BUILD_DIR/AppIcon.iconset"
   rm -rf "$ICONSET"
   mkdir -p "$ICONSET"
 
-  python3 - "$ICONSET/icon_1024.png" << 'PY'
-import struct, zlib, sys, math
+  swift - "$ICONSET/icon_1024.png" << 'SWIFT'
+import AppKit
+import CoreGraphics
 
-W = H = 1024
-buf = bytearray(W * H * 4)
+let size = 1024
+let rep = NSBitmapImageRep(
+    bitmapDataPlanes: nil,
+    pixelsWide: size,
+    pixelsHigh: size,
+    bitsPerSample: 8,
+    samplesPerPixel: 4,
+    hasAlpha: true,
+    isPlanar: false,
+    colorSpaceName: .deviceRGB,
+    bytesPerRow: 0,
+    bitsPerPixel: 0
+)!
 
-def put(x, y, r, g, b, a=255):
-    i = (y * W + x) * 4
-    buf[i] = r; buf[i+1] = g; buf[i+2] = b; buf[i+3] = a
+NSGraphicsContext.saveGraphicsState()
+let nsgc = NSGraphicsContext(bitmapImageRep: rep)!
+NSGraphicsContext.current = nsgc
+let ctx = nsgc.cgContext
 
-pad = 64
-rad = 220
-for y in range(H):
-    for x in range(W):
-        rx = max(pad + rad - x, 0, x - (W - pad - rad))
-        ry = max(pad + rad - y, 0, y - (H - pad - rad))
-        dist = math.hypot(rx, ry) - rad
-        if dist <= 0:
-            r, g, b, a = 11, 11, 12, 255
-            if math.hypot(x - 342, y - 410) <= 104 or math.hypot(x - 682, y - 410) <= 104:
-                r, g, b = 250, 250, 249
-            elif 362 <= x <= 662 and 650 <= y <= 748:
-                r, g, b = 217, 83, 30
-            put(x, y, r, g, b, a)
+// Standard Apple macOS squircle inset (824x824 inside 1024x1024 canvas -> 100pt margin)
+let tileRect = CGRect(x: 100, y: 100, width: 824, height: 824)
+let cornerRadius: CGFloat = 186
 
-def chunk(tag, data):
-    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
+// Soft drop shadow
+ctx.saveGState()
+ctx.setShadow(offset: CGSize(width: 0, height: -14), blur: 28, color: NSColor(calibratedWhite: 0, alpha: 0.34).cgColor)
+let shadowPath = NSBezierPath(roundedRect: tileRect, xRadius: cornerRadius, yRadius: cornerRadius)
+NSColor(calibratedRed: 0.08, green: 0.08, blue: 0.09, alpha: 1.0).setFill()
+shadowPath.fill()
+ctx.restoreGState()
 
-raw = b"".join(b"\x00" + bytes(buf[y*W*4:(y+1)*W*4]) for y in range(H))
-png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", W, H, 8, 6, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b"")
-with open(sys.argv[1], "wb") as f:
-    f.write(png)
-PY
+// Smooth vertical graphite gradient tile (top #25252A -> bottom #111114)
+ctx.saveGState()
+let clipPath = NSBezierPath(roundedRect: tileRect, xRadius: cornerRadius, yRadius: cornerRadius)
+clipPath.addClip()
+let grad = NSGradient(colors: [
+    NSColor(calibratedRed: 0.067, green: 0.067, blue: 0.078, alpha: 1.0),
+    NSColor(calibratedRed: 0.145, green: 0.145, blue: 0.165, alpha: 1.0)
+])!
+grad.draw(in: tileRect, angle: 90)
+
+// Subtle top inner rim highlight
+let innerRect = tileRect.insetBy(dx: 3, dy: 3)
+let borderPath = NSBezierPath(roundedRect: innerRect, xRadius: cornerRadius - 3, yRadius: cornerRadius - 3)
+borderPath.lineWidth = 6
+NSColor(calibratedWhite: 1.0, alpha: 0.11).setStroke()
+borderPath.stroke()
+ctx.restoreGState()
+
+// Geometric K Monogram (CoreGraphics coordinates: y=0 at bottom, y=1024 at top)
+// 1. Left vertical pillar (warm off-white #FAFAF9)
+let stemW: CGFloat = 98
+let stemH: CGFloat = 444
+let stemX: CGFloat = 296
+let stemY: CGFloat = (1024 - stemH) / 2
+let stemPath = NSBezierPath(roundedRect: CGRect(x: stemX, y: stemY, width: stemW, height: stemH), xRadius: stemW / 2, yRadius: stemW / 2)
+NSColor(calibratedRed: 0.98, green: 0.98, blue: 0.976, alpha: 1.0).setFill()
+stemPath.fill()
+
+// 2. Upper-right diagonal arm (warm off-white #FAFAF9)
+let upperArm = NSBezierPath()
+upperArm.lineWidth = 96
+upperArm.lineCapStyle = .round
+upperArm.move(to: CGPoint(x: 474, y: 544))
+upperArm.line(to: CGPoint(x: 682, y: 690))
+NSColor(calibratedRed: 0.98, green: 0.98, blue: 0.976, alpha: 1.0).setStroke()
+upperArm.stroke()
+
+// 3. Lower-right diagonal arm (signature burnt orange #E05A24, crisp stencil separation)
+let lowerArm = NSBezierPath()
+lowerArm.lineWidth = 96
+lowerArm.lineCapStyle = .round
+lowerArm.move(to: CGPoint(x: 548, y: 440))
+lowerArm.line(to: CGPoint(x: 682, y: 334))
+NSColor(calibratedRed: 0.878, green: 0.353, blue: 0.141, alpha: 1.0).setStroke()
+lowerArm.stroke()
+
+NSGraphicsContext.restoreGraphicsState()
+
+let pngData = rep.representation(using: .png, properties: [:])!
+try! pngData.write(to: URL(fileURLWithPath: CommandLine.arguments[1]))
+SWIFT
 
   for sz in 16 32 128 256 512; do
     sips -z "$sz" "$sz" "$ICONSET/icon_1024.png" --out "$ICONSET/icon_${sz}x${sz}.png" >/dev/null

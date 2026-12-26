@@ -347,14 +347,21 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
     setApplying(true);
     try {
       if (routes.length > 0) {
+        if (engine === 'caddy') {
+          await api.exec(node.id, 'mkdir -p /etc/caddy/conf.d');
+        }
         await api.exec(node.id, `cp -f '${targetConfPath}' '${targetConfPath}.koma.bak' 2>/dev/null || true`);
-        const file = new File([generated + '\n'], 'proxy.conf', { type: 'text/plain' });
+        const bodyText =
+          engine === 'caddy'
+            ? `${generated}\n\nimport /etc/caddy/conf.d/*.caddy\n`
+            : `${generated}\n`;
+        const file = new File([bodyText], 'proxy.conf', { type: 'text/plain' });
         await api.uploadFile(node.id, targetConfPath, file);
 
         const validateAndReload =
           engine === 'nginx'
             ? `if nginx -t 2>&1; then systemctl reload nginx; else cp -f '${targetConfPath}.koma.bak' '${targetConfPath}' 2>/dev/null || rm -f '${targetConfPath}'; exit 1; fi`
-            : `if caddy validate --config /etc/caddy/Caddyfile 2>&1; then systemctl reload caddy || caddy reload --config /etc/caddy/Caddyfile; else cp -f '${targetConfPath}.koma.bak' '${targetConfPath}' 2>/dev/null || true; exit 1; fi`;
+            : `if caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile 2>&1; then systemctl reload caddy || caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile; else cp -f '${targetConfPath}.koma.bak' '${targetConfPath}' 2>/dev/null || true; exit 1; fi`;
 
         const res = await api.exec(node.id, validateAndReload);
         if (res.exit_code === 0) {

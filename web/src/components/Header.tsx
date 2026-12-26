@@ -69,13 +69,13 @@ export function Header({
       <div className="flex items-center gap-3.5 min-w-0">
         <div className="flex items-center gap-2.5 shrink-0">
           <div
-            className="w-7 h-7 rounded-lg flex items-center justify-center"
+            className="w-7 h-7 rounded-lg flex items-center justify-center shadow-xs"
             style={{ background: 'var(--inv-bg)', color: 'var(--inv-ink)' }}
           >
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
-              <circle cx="8" cy="9.5" r="2.6" fill="currentColor" />
-              <circle cx="16" cy="9.5" r="2.6" fill="currentColor" />
-              <rect x="8.5" y="15.5" width="7" height="2.4" fill="var(--accent)" />
+              <rect x="5.2" y="4.5" width="2.9" height="15" rx="1.45" fill="currentColor" />
+              <path d="M10.9 11L17.6 6" stroke="currentColor" strokeWidth="2.9" strokeLinecap="round" />
+              <path d="M13 14.3L17.6 18" stroke="var(--accent)" strokeWidth="2.9" strokeLinecap="round" />
             </svg>
           </div>
           <div className="mono text-sm font-extrabold tracking-[0.2em]">KOMA</div>

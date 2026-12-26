@@ -316,7 +316,19 @@ export function ReleasePage({ nodes, currentNodeId, toast }: ReleasePageProps) {
     const oldSlot = targetSlot === 'blue' ? 'green' : 'blue';
     const newContainer = `${curProj.id}-${curEnv.name}-${targetSlot}`;
     const oldContainer = `${curProj.id}-${curEnv.name}-${oldSlot}`;
-    const safeDomain = curEnv.domain.replace(/'/g, '');
+    const rawDomain = curEnv.domain.trim().replace(/'/g, '');
+    const isLocalOrIp =
+      /^https?:\/\//i.test(rawDomain) ||
+      rawDomain === 'localhost' ||
+      rawDomain.startsWith(':') ||
+      /^\d{1,3}(\.\d{1,3}){3}(:\d+)?$/.test(rawDomain) ||
+      !rawDomain.includes('.');
+    const caddySiteLabel = /^https?:\/\//i.test(rawDomain)
+      ? rawDomain
+      : isLocalOrIp
+        ? `http://${rawDomain}`
+        : rawDomain;
+    const safeDomain = rawDomain.replace(/^https?:\/\//i, '');
     const nginxConf = `/etc/nginx/conf.d/koma-${curProj.id}-${curEnv.name}.conf`;
     const caddyConf = `/etc/caddy/conf.d/koma-${curProj.id}-${curEnv.name}.caddy`;
     const envFlags = curEnv.vars.map((v) => `-e '${v.k}=${v.v.replace(/'/g, `'\\''`)}'`).join(' ');
@@ -349,8 +361,8 @@ export function ReleasePage({ nodes, currentNodeId, toast }: ReleasePageProps) {
          mkdir -p /etc/caddy/conf.d
          grep -q 'import /etc/caddy/conf.d/\\*.caddy' /etc/caddy/Caddyfile 2>/dev/null || printf '\\nimport /etc/caddy/conf.d/*.caddy\\n' >> /etc/caddy/Caddyfile
          cp -f '${caddyConf}' '${caddyConf}.bak' 2>/dev/null || true
-         printf 'http://%s {\\n    reverse_proxy 127.0.0.1:%d\\n}\\n' '${safeDomain}' ${targetPort} > '${caddyConf}'
-         if ! (caddy validate --config /etc/caddy/Caddyfile >/dev/null 2>&1 && systemctl reload caddy); then
+         printf '%s {\\n    reverse_proxy 127.0.0.1:%d\\n}\\n' '${caddySiteLabel}' ${targetPort} > '${caddyConf}'
+         if ! (caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1 && systemctl reload caddy); then
            if [ -f '${caddyConf}.bak' ]; then mv -f '${caddyConf}.bak' '${caddyConf}'; else rm -f '${caddyConf}'; fi
            echo "__STAGE__:switch:failed:$(ts)|Caddy reload failed (rolled back)"
            exit 14
