@@ -565,6 +565,14 @@ impl Store {
                 trimmed_out
             ],
         )?;
+        tx.execute(
+            "DELETE FROM ai_audit WHERE rowid NOT IN (SELECT rowid FROM ai_audit ORDER BY rowid DESC LIMIT 500)",
+            [],
+        )?;
+        tx.execute(
+            "DELETE FROM ai_approvals WHERE status != 'PENDING' AND status != 'EXECUTING' AND rowid NOT IN (SELECT rowid FROM ai_approvals ORDER BY rowid DESC LIMIT 500)",
+            [],
+        )?;
         tx.commit()?;
         Ok(AiAuditEntry {
             id: aud_id,
@@ -603,6 +611,10 @@ impl Store {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![id, now, agent, node, tool, tier, status, ms as i64, cmd, snap, trimmed_out],
         )?;
+        let _ = conn.execute(
+            "DELETE FROM ai_audit WHERE rowid NOT IN (SELECT rowid FROM ai_audit ORDER BY rowid DESC LIMIT 500)",
+            [],
+        );
         Ok(AiAuditEntry {
             id,
             time: now,

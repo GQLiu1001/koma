@@ -184,6 +184,12 @@ final class KomaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
             let logDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".koma")
             try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
             let logFile = logDir.appendingPathComponent("koma.log")
+            // Hard-cap koma.log at 1 MiB so desktop logs can never accumulate unbounded on disk
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: logFile.path),
+               let size = attrs[.size] as? UInt64,
+               size > 1_048_576 {
+                try? Data().write(to: logFile, options: .atomic)
+            }
             if !FileManager.default.fileExists(atPath: logFile.path) {
                 FileManager.default.createFile(atPath: logFile.path, contents: nil)
             }
