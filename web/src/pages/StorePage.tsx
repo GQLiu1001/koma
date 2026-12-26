@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { clearTask, startStreamingTask, useTask } from '../api/tasks';
 import { Modal } from '../components/Modal';
+import { clearRuntimeCache } from './RuntimePage';
 import { nodeSignature, type NodeItem } from '../types/koma';
 
 interface Recipe {
@@ -148,7 +149,7 @@ const RECIPES: Recipe[] = [
     buildCmd: (rt, pw, reinst) =>
       wrapContainerCmd(
         rt,
-        `mkdir -p /srv/data/minio && ${reinst ? `${rt} rm -f minio 2>/dev/null || true && ` : ''}${rt} run -d --restart=always --network koma-net --name minio -v /srv/data/minio:/data -p 127.0.0.1:9000:9000 -p 127.0.0.1:9001:9001 -e MINIO_ROOT_USER=admin -e 'MINIO_ROOT_PASSWORD=${sanitizePassword(pw)}' quay.io/minio/minio:RELEASE server /data --console-address :9001`,
+        `mkdir -p /srv/data/minio && ${reinst ? `${rt} rm -f minio 2>/dev/null || true && ` : ''}${rt} run -d --restart=always --network koma-net --name minio -v /srv/data/minio:/data -p 127.0.0.1:9000:9000 -p 127.0.0.1:9001:9001 -e MINIO_ROOT_USER=admin -e 'MINIO_ROOT_PASSWORD=${sanitizePassword(pw)}' swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/minio/minio:RELEASE.2025-04-22T22-12-26Z server /data --console-address :9001`,
       ),
   },
   {
@@ -245,8 +246,21 @@ export function StorePage({ node, toast }: StorePageProps) {
     probeInstalled();
   }, [sig]);
 
+  // Whenever an active store install task finishes with exitCode 0, refresh installed state immediately
+  useEffect(() => {
+    if (storeTask && !storeTask.running && storeTask.exitCode === 0) {
+      if (sig && storeCache.has(sig)) {
+        const c = storeCache.get(sig)!;
+        setInstalledMap(c.map);
+        setActiveRt(c.rt);
+      }
+      probeInstalled();
+    }
+  }, [storeTask?.running, storeTask?.exitCode]);
+
   const executeRecipe = async (r: Recipe, secret: string, isReinstall: boolean) => {
     if (!node) return;
+    const reqSig = sig;
     const rt = activeRt || 'podman';
     const cmd = r.buildCmd(rt, secret, isReinstall);
     const displayCmd = secret ? cmd.split(secret).join('••••••••') : cmd;
@@ -262,6 +276,17 @@ export function StorePage({ node, toast }: StorePageProps) {
       headerLine: `$ ${displayCmd}\nStreaming live install on ${node.id}…\n\n`,
       onFinish: (res) => {
         if (res.exit_code === 0) {
+          // Optimistically update shared cache immediately so UI flips Install -> Recreate on the spot
+          const prevCache = storeCache.get(reqSig) || { map: {}, rt: activeRt };
+          const nextRt =
+            r.id === 'podman' ? 'podman' : r.id === 'docker' ? 'docker' : prevCache.rt;
+          const nextMap = { ...prevCache.map, [r.id]: true };
+          storeCache.set(reqSig, { map: nextMap, rt: nextRt });
+          if (activeSigRef.current === reqSig) {
+            setInstalledMap(nextMap);
+            setActiveRt(nextRt);
+          }
+          clearRuntimeCache();
           toast(`Installed ${r.name}`);
           probeInstalled();
         } else {

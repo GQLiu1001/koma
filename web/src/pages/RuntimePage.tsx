@@ -58,6 +58,10 @@ const containerLogCache = new Map<string, string>();
 const rawSubTabCache = new Map<string, string>();
 const composeSubTabCache = new Map<string, string[]>();
 
+export function clearRuntimeCache() {
+  runtimeCache.clear();
+}
+
 export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePageProps) {
   const nodeId = node?.id || '';
   const sig = nodeSignature(node);
