@@ -25,6 +25,7 @@ pub struct AppState {
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(serve_index))
+        .route("/app.css", get(serve_css))
         .route("/api/health", get(api_health))
         .route("/api/nodes", get(api_list_nodes).post(api_upsert_node))
         .route("/api/nodes/ssh-config", get(api_ssh_config))
@@ -61,6 +62,17 @@ async fn serve_index() -> Response {
     match WebAssets::get("index.html") {
         Some(content) => Html(String::from_utf8_lossy(content.data.as_ref()).to_string()).into_response(),
         None => (StatusCode::NOT_FOUND, "embedded web/index.html missing").into_response(),
+    }
+}
+
+async fn serve_css() -> Response {
+    match WebAssets::get("app.css") {
+        Some(content) => (
+            [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+            content.data.into_owned(),
+        )
+            .into_response(),
+        None => (StatusCode::NOT_FOUND, "embedded web/app.css missing").into_response(),
     }
 }
 

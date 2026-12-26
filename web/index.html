@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KOMA — SSH Ops &amp; Release Control</title>
-  <script src="https://www.gstatic.com/external_hosted/tailwindcss/tailwind.min.js"></script>
+  <link rel="stylesheet" href="/app.css" />
   <style>
     :root {
       --bg: #F3F3F1;
@@ -252,6 +252,10 @@
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/></svg>
           NODE
         </button>
+        <button data-tab="services" class="nav-item flex items-center gap-2.5 px-3 md:px-4 py-2.5 text-xs mono tracking-[0.14em] uppercase whitespace-nowrap cursor-pointer">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M9 12l2 2 4-4"/></svg>
+          SERVICES
+        </button>
         <button data-tab="podman" class="nav-item flex items-center gap-2.5 px-3 md:px-4 py-2.5 text-xs mono tracking-[0.14em] uppercase whitespace-nowrap cursor-pointer">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 21 7 21 17 12 22 3 17 3 7 12 2"/></svg>
           PODMAN
@@ -260,9 +264,17 @@
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="10" width="5" height="5"/><rect x="9.5" y="10" width="5" height="5"/><rect x="16" y="10" width="5" height="5"/><rect x="9.5" y="4" width="5" height="5"/></svg>
           DOCKER
         </button>
+        <button data-tab="cicd" class="nav-item flex items-center gap-2.5 px-3 md:px-4 py-2.5 text-xs mono tracking-[0.14em] uppercase whitespace-nowrap cursor-pointer">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 6h4v4H4zM16 6h4v4h-4zM10 14h4v4h-4zM8 8h8M12 8v6"/></svg>
+          RELEASE
+        </button>
         <button data-tab="deploy" class="nav-item flex items-center gap-2.5 px-3 md:px-4 py-2.5 text-xs mono tracking-[0.14em] uppercase whitespace-nowrap cursor-pointer">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v12m0 0l-4-4m4 4l4-4"/><path d="M4 17v2a2 2 0 002 2h12a2 2 0 002-2v-2"/></svg>
           DEPLOY
+        </button>
+        <button data-tab="files" class="nav-item flex items-center gap-2.5 px-3 md:px-4 py-2.5 text-xs mono tracking-[0.14em] uppercase whitespace-nowrap cursor-pointer">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z"/></svg>
+          SFTP
         </button>
         <button data-tab="proxy" class="nav-item flex items-center gap-2.5 px-3 md:px-4 py-2.5 text-xs mono tracking-[0.14em] uppercase whitespace-nowrap cursor-pointer">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 12h16M14 6l6 6-6 6"/></svg>
@@ -358,11 +370,31 @@
           </div>
         </section>
 
+        <!-- TAB: SERVICES -->
+        <section id="tab-services" class="tab-panel hidden space-y-5">
+          <div class="flex flex-wrap items-center justify-between gap-4 border-b-2 strong-border pb-3">
+            <h1 class="text-xl font-extrabold tracking-tight">Services</h1>
+            <button type="button" onclick="loadSystemdUnits()" class="btn-ghost px-3 py-1.5 text-[11px] mono uppercase cursor-pointer">REFRESH</button>
+          </div>
+          <div id="servicesBody" class="panel-card p-8 text-center mono text-xs ink-muted">SELECT OR ADD AN SSH NODE TO INSPECT SYSTEMD UNITS</div>
+        </section>
+
         <!-- TAB: PODMAN -->
         <section id="tab-podman" class="tab-panel hidden space-y-5"></section>
 
         <!-- TAB: DOCKER -->
         <section id="tab-docker" class="tab-panel hidden space-y-5"></section>
+
+        <!-- TAB: RELEASE -->
+        <section id="tab-cicd" class="tab-panel hidden space-y-5">
+          <div class="flex flex-wrap items-center justify-between gap-4 border-b-2 strong-border pb-3">
+            <h1 class="text-xl font-extrabold tracking-tight">Release</h1>
+          </div>
+          <div class="panel-card p-8 text-center space-y-2 mono text-xs">
+            <div class="font-extrabold uppercase">BLUE-GREEN RELEASE CENTER</div>
+            <div class="ink-muted">CONNECT AN SSH NODE &amp; REGISTER A GITHUB ACTIONS ARTIFACT TARGET TO ENABLE ZERO-DOWNTIME RELEASES</div>
+          </div>
+        </section>
 
         <!-- TAB: DEPLOY -->
         <section id="tab-deploy" class="tab-panel hidden space-y-5">
@@ -398,6 +430,18 @@
               </div>
             </div>
           </div>
+        </section>
+
+        <!-- TAB: SFTP -->
+        <section id="tab-files" class="tab-panel hidden space-y-5">
+          <div class="flex flex-wrap items-center justify-between gap-4 border-b-2 strong-border pb-3">
+            <div class="flex items-center gap-2 mono text-sm font-extrabold">
+              <span>SFTP</span>
+              <input id="sftpPathInp" value="/srv" class="w-56 px-2.5 py-1 text-xs surface border hairline focus:outline-none focus:border-[var(--accent)]" />
+              <button type="button" onclick="loadSftpDir()" class="btn-ghost px-3 py-1 text-[11px] uppercase cursor-pointer">OPEN</button>
+            </div>
+          </div>
+          <div id="sftpBody" class="panel-card p-8 text-center mono text-xs ink-muted">SELECT OR ADD AN SSH NODE TO BROWSE FILES</div>
         </section>
 
         <!-- TAB: PROXY -->
@@ -690,6 +734,41 @@
       document.getElementById('workspaceScroll').scrollTop = 0;
       updateNavIndicator();
       if ((target === 'podman' || target === 'docker') && currentNodeId) loadRuntime(target);
+      if (target === 'services' && currentNodeId) loadSystemdUnits();
+      if (target === 'files' && currentNodeId) loadSftpDir();
+    };
+
+    window.loadSystemdUnits = async () => {
+      const box = document.getElementById('servicesBody');
+      if (!currentNodeId) { box.innerHTML = 'SELECT OR ADD AN SSH NODE TO INSPECT SYSTEMD UNITS'; return; }
+      box.innerHTML = 'LOADING SYSTEMD UNITS...';
+      const res = await fetch(`/api/nodes/${encodeURIComponent(currentNodeId)}/exec`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command: 'systemctl list-units --type=service --state=running --no-pager --no-legend | head -n 25' })
+      });
+      const d = await res.json().catch(() => ({}));
+      const lines = (d.stdout || '').split('\n').map(l => l.trim()).filter(Boolean);
+      if (!lines.length) { box.innerHTML = esc(d.stderr || 'NO RUNNING UNITS'); return; }
+      box.className = 'panel-card overflow-hidden';
+      box.innerHTML = `<div class="divide-y divide-[var(--line)] mono text-xs">${lines.map(l => {
+        const parts = l.split(/\s+/);
+        return `<div class="px-4 py-2.5 flex items-center justify-between gap-3"><span class="font-bold truncate" title="${esc(l)}">${esc(parts[0])}</span><span class="text-[10px] font-bold accent shrink-0">${esc(parts[3] || 'running')}</span></div>`;
+      }).join('')}</div>`;
+    };
+
+    window.loadSftpDir = async () => {
+      const box = document.getElementById('sftpBody');
+      const p = document.getElementById('sftpPathInp')?.value.trim() || '/srv';
+      if (!currentNodeId) { box.innerHTML = 'SELECT OR ADD AN SSH NODE TO BROWSE FILES'; return; }
+      box.innerHTML = `LISTING ${esc(p)}...`;
+      const safePath = p.replace(/[^a-zA-Z0-9._/+-]/g, '');
+      const res = await fetch(`/api/nodes/${encodeURIComponent(currentNodeId)}/exec`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command: `ls -lhA --time-style=short "${safePath}" 2>&1 | head -n 60` })
+      });
+      const d = await res.json().catch(() => ({}));
+      box.className = 'panel-card overflow-hidden';
+      box.innerHTML = `<pre class="p-4 mono text-xs leading-6 overflow-x-auto text-left">${esc(d.stdout || d.stderr || '(empty)')}</pre>`;
     };
     document.querySelectorAll('.nav-item').forEach(btn => btn.onclick = () => switchTab(btn.dataset.tab));
 
