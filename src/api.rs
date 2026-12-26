@@ -1,5 +1,5 @@
 use crate::mcp::{self, JsonRpcReq};
-use crate::models::{CreateNodeReq, HealthResp, UpdateAiConfigReq};
+use crate::models::{CreateNodeReq, ExecResp, HealthResp, UpdateAiConfigReq};
 use crate::ssh::{self, TunnelManager};
 use crate::store::Store;
 use axum::extract::{Path, Query, State};
@@ -35,6 +35,16 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/nodes/{id}/containers/{runtime}",
             get(api_list_containers),
         )
+        .route(
+            "/api/nodes/{id}/containers/{runtime}/{name}/{action}",
+            post(api_container_action),
+        )
+        .route(
+            "/api/nodes/{id}/containers/{runtime}/{name}/logs",
+            get(api_container_logs),
+        )
+        .route("/api/nodes/{id}/auth-logs", get(api_auth_logs))
+        .route("/api/nodes/{id}/exec", post(api_exec_cmd))
         .route("/api/nodes/{id}/tunnel", post(api_open_tunnel))
         .route("/api/ai/config", get(api_get_ai_config).post(api_set_ai_config))
         .route("/api/ai/token/rotate", post(api_rotate_ai_token))
@@ -141,6 +151,86 @@ async fn api_list_containers(
     match ssh::list_containers(&node, &runtime).await {
         Ok(list) => (StatusCode::OK, Json(json!(list))),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+async fn api_container_action(
+    State(st): State<Arc<AppState>>,
+    Path((id, runtime, name, action)): Path<(String, String, String, String)>,
+) -> impl IntoResponse {
+    let Ok(Some(node)) = st.store.get_node(&id) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "node not found" })));
+    };
+    match ssh::container_action(&node, &runtime, &name, &action).await {
+        Ok(res) => (
+            StatusCode::OK,
+            Json(json!(ExecResp {
+                exit_code: res.exit_code,
+                stdout: res.stdout,
+                stderr: res.stderr,
+                duration_ms: res.duration_ms,
+            })),
+        ),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct LogsQuery {
+    tail: Option<u32>,
+}
+
+async fn api_container_logs(
+    State(st): State<Arc<AppState>>,
+    Path((id, runtime, name)): Path<(String, String, String)>,
+    Query(q): Query<LogsQuery>,
+) -> impl IntoResponse {
+    let Ok(Some(node)) = st.store.get_node(&id) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "node not found" })));
+    };
+    match ssh::container_logs(&node, &runtime, &name, q.tail.unwrap_or(200)).await {
+        Ok(logs) => (StatusCode::OK, Json(json!({ "logs": logs }))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+async fn api_auth_logs(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let Ok(Some(node)) = st.store.get_node(&id) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "node not found" })));
+    };
+    match ssh::collect_auth_logs(&node).await {
+        Ok(rows) => (StatusCode::OK, Json(json!(rows))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct ExecReq {
+    command: String,
+}
+
+async fn api_exec_cmd(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<ExecReq>,
+) -> impl IntoResponse {
+    let Ok(Some(node)) = st.store.get_node(&id) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "node not found" })));
+    };
+    match ssh::exec(&node, &req.command).await {
+        Ok(res) => (
+            StatusCode::OK,
+            Json(json!(ExecResp {
+                exit_code: res.exit_code,
+                stdout: res.stdout,
+                stderr: res.stderr,
+                duration_ms: res.duration_ms,
+            })),
+        ),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
     }
 }
 

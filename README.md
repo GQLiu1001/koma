@@ -7,6 +7,20 @@
 - **极简北欧工业黑白 + 暗橙视觉**：Polar / Obsidian 瞬切，零冗余文案，专注高频真实运维动线
 - **原生 AI 运维通道（MCP + 写前审批 + 审计台账）**：同时支持 HTTP (`POST /mcp` + Bearer Token) 与 Stdio (`koma mcp`)，Claude Code / Cursor / Antigravity 零私钥直连
 
+## 界面预览
+
+### NODE · 实时遥测、进程、端口与服务总览（Polar）
+![NODE Polar](docs/screenshots/01-node-polar.png)
+
+### PODMAN · WEB UI 聚合一键跳转 & Compose 文件夹管理
+![PODMAN Web UI](docs/screenshots/02-podman-webui.png)
+
+### RELEASE · 蓝绿零停机发布中心（Obsidian）
+![RELEASE Obsidian](docs/screenshots/03-release-obsidian.png)
+
+### AI // OPS CHANNEL · 原生 MCP 网关与 L0/L1 写前审批护栏
+![AI MCP Gateway](docs/screenshots/04-ai-mcp.png)
+
 ## 功能模块
 
 1. **NODE**：实时遥测、Top 进程、监听端口（直达防火墙）、守护进程与快捷服务表
@@ -31,6 +45,9 @@ cargo build --release
 # 启动本地 Web 控制台 + HTTP MCP 网关（默认 http://127.0.0.1:9000）
 ./target/release/koma serve --port 9000
 
+# 打包为 macOS KOMA.app 并安装到 /Applications
+./scripts/bundle.sh --install
+
 # 查看已注册节点及本机 ~/.ssh/config 发现的主机
 ./target/release/koma nodes
 
@@ -50,7 +67,7 @@ koma/
 │   ├── ssh.rs       # OpenSSH ControlMaster 执行器、~/.ssh/config 解析与隧道管理
 │   ├── store.rs     # 本地 ~/.koma/koma.db SQLite 持久化层
 │   └── models.rs    # 核心数据结构
-├── web/index.html   # rust-embed 编译进单二进制的前端界面
-├── prototype/       # 可独立双击预览的静态原型副本
-└── docs/            # 架构与协议文档
+├── web/index.html   # rust-embed 编译进单二进制的真实前端（零 mock 数据）
+├── scripts/         # macOS .app 打包与安装脚本
+└── docs/            # 架构文档与 README 展示截图
 ```

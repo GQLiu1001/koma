@@ -63,7 +63,35 @@ pub struct NodeTelemetry {
     pub mem_total_mb: u64,
     pub disk_pct: u64,
     pub uptime: String,
+    #[serde(default)]
+    pub processes: Vec<ProcRow>,
+    #[serde(default)]
+    pub ports: Vec<String>,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProcRow {
+    pub pid: String,
+    pub cmd: String,
+    pub cpu: String,
+    pub rss_mb: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthLogRow {
+    pub ip: String,
+    pub user: String,
+    pub status: String,
+    pub raw: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecResp {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub duration_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,4 +1,4 @@
-use crate::models::{ContainerInfo, Node, NodeTelemetry, NodeTestResult, SshConfigHost};
+use crate::models::{AuthLogRow, ContainerInfo, Node, NodeTelemetry, NodeTestResult, ProcRow, SshConfigHost};
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -168,7 +168,11 @@ pub async fn collect_telemetry(node: &Node) -> NodeTelemetry {
     let script = r#"echo "LOAD:$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null || echo '0 0 0')"
 echo "MEM:$(awk '/MemTotal|MemAvailable/{print $1 $2}' /proc/meminfo 2>/dev/null | tr '\n' ' ')"
 echo "DISK:$(df -P / 2>/dev/null | awk 'NR==2{print $5}')"
-echo "UP:$(uptime -p 2>/dev/null || echo 'up')" "#;
+echo "UP:$(uptime -p 2>/dev/null || echo 'up')"
+echo "---PROCS---"
+ps -eo pid,comm,pcpu,rss --sort=-%cpu 2>/dev/null | head -n 9 | tail -n +2
+echo "---PORTS---"
+ss -tulnH 2>/dev/null | awk '{print $5}' | head -n 12"#;
 
     match exec(node, script).await {
         Ok(res) if res.exit_code == 0 => parse_telemetry(&node.id, &res.stdout),
@@ -181,6 +185,8 @@ echo "UP:$(uptime -p 2>/dev/null || echo 'up')" "#;
             mem_total_mb: 0,
             disk_pct: 0,
             uptime: "OFFLINE".into(),
+            processes: Vec::new(),
+            ports: Vec::new(),
             error: Some(res.stderr.trim().to_string()),
         },
         Err(e) => NodeTelemetry {
@@ -192,6 +198,8 @@ echo "UP:$(uptime -p 2>/dev/null || echo 'up')" "#;
             mem_total_mb: 0,
             disk_pct: 0,
             uptime: "OFFLINE".into(),
+            processes: Vec::new(),
+            ports: Vec::new(),
             error: Some(e.to_string()),
         },
     }
@@ -203,8 +211,39 @@ pub fn parse_telemetry(node_id: &str, raw: &str) -> NodeTelemetry {
     let mut mem_avail_kb: u64 = 0;
     let mut disk_pct: u64 = 0;
     let mut uptime = "—".to_string();
+    let mut processes = Vec::new();
+    let mut ports = Vec::new();
+    let mut section = "";
 
     for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed == "---PROCS---" {
+            section = "procs";
+            continue;
+        }
+        if trimmed == "---PORTS---" {
+            section = "ports";
+            continue;
+        }
+        if section == "procs" {
+            let cols: Vec<&str> = trimmed.split_whitespace().collect();
+            if cols.len() >= 4 {
+                let rss_mb = cols[3].parse::<u64>().unwrap_or(0) / 1024;
+                processes.push(ProcRow {
+                    pid: cols[0].to_string(),
+                    cmd: cols[1].to_string(),
+                    cpu: format!("{}%", cols[2]),
+                    rss_mb: format!("{rss_mb}M"),
+                });
+            }
+            continue;
+        }
+        if section == "ports" {
+            if !trimmed.is_empty() {
+                ports.push(trimmed.to_string());
+            }
+            continue;
+        }
         if let Some(rest) = line.strip_prefix("LOAD:") {
             let parts: Vec<&str> = rest.split_whitespace().collect();
             if parts.len() >= 3 {
@@ -242,8 +281,69 @@ pub fn parse_telemetry(node_id: &str, raw: &str) -> NodeTelemetry {
         mem_total_mb,
         disk_pct,
         uptime,
+        processes,
+        ports,
         error: None,
     }
+}
+
+pub async fn container_action(node: &Node, runtime: &str, name: &str, action: &str) -> Result<SshExecResult> {
+    let rt = validate_runtime(runtime)?;
+    validate_identifier(name)?;
+    let act = match action {
+        a @ ("start" | "stop" | "restart" | "rm") => a,
+        other => bail!("unsupported container action: {other}"),
+    };
+    let cmd = if act == "rm" {
+        format!("{rt} rm -f {name}")
+    } else {
+        format!("{rt} {act} {name}")
+    };
+    exec(node, &cmd).await
+}
+
+pub async fn collect_auth_logs(node: &Node) -> Result<Vec<AuthLogRow>> {
+    let cmd = "journalctl -u ssh -u sshd -n 100 --no-pager 2>/dev/null || tail -n 100 /var/log/auth.log 2>/dev/null";
+    let res = exec(node, cmd).await?;
+    let mut rows = Vec::new();
+    for line in res.stdout.lines().rev() {
+        let is_fail = line.contains("Failed password") || line.contains("Invalid user");
+        let is_ok = line.contains("Accepted publickey") || line.contains("Accepted password");
+        if !is_fail && !is_ok {
+            continue;
+        }
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let ip = tokens
+            .iter()
+            .position(|t| *t == "from")
+            .and_then(|i| tokens.get(i + 1))
+            .copied()
+            .unwrap_or("—")
+            .to_string();
+        let user = tokens
+            .iter()
+            .position(|t| *t == "for")
+            .and_then(|i| {
+                if tokens.get(i + 1) == Some(&"invalid") {
+                    tokens.get(i + 3)
+                } else {
+                    tokens.get(i + 1)
+                }
+            })
+            .copied()
+            .unwrap_or("unknown")
+            .to_string();
+        rows.push(AuthLogRow {
+            ip,
+            user,
+            status: if is_fail { "FAILED".into() } else { "ACCEPTED".into() },
+            raw: line.to_string(),
+        });
+        if rows.len() >= 40 {
+            break;
+        }
+    }
+    Ok(rows)
 }
 
 pub async fn list_containers(node: &Node, runtime: &str) -> Result<Vec<ContainerInfo>> {
