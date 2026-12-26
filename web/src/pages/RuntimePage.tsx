@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
-import { ChevronRight, Copy, ExternalLink, Folder, Plus, RefreshCw } from 'lucide-react';
+import { ChevronRight, Copy, ExternalLink, Folder, KeyRound, Plus, RefreshCw } from 'lucide-react';
 import { api } from '../api/client';
 import { clearTask, startStreamingTask, useTask } from '../api/tasks';
 import { Modal } from '../components/Modal';
 import { TermSkeleton } from '../components/TermSkeleton';
+import { ContainerAccessModal, detectManagedKind } from '../modals/ContainerAccessModal';
 import { nodeSignature, type ContainerInfo, type NodeItem } from '../types/koma';
 
 interface RuntimePageProps {
@@ -76,6 +77,7 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
   const [rawTabMap, setRawTabMap] = useState<Record<string, string>>({});
   const [composeMap, setComposeMap] = useState<Record<string, string[]>>({});
   const [busyOp, setBusyOp] = useState<string | null>(null);
+  const [accessContainer, setAccessContainer] = useState<ContainerInfo | null>(null);
 
   if (boundKey !== cacheKey) {
     setBoundKey(cacheKey);
@@ -83,6 +85,7 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
     setContainers(cached?.containers || []);
     setErrMsg(cached?.errMsg || '');
     setExpandedContainer(null);
+    setAccessContainer(null);
     setSubTab('containers');
   }
 
@@ -543,6 +546,7 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
             containers.map((c) => {
               const guiPort = detectGuiPort(c.ports);
               const hostPorts = extractHostPorts(c.ports);
+              const managedKind = detectManagedKind(c);
               const rmKey = `${cacheKey}:${c.name}`;
               const expanded = expandedContainer === c.name;
 
@@ -568,8 +572,20 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
                       </span>
                     </button>
 
-                    {/* Single consolidated Port / Web UI click target (no duplicates!) */}
+                    {/* Consolidated Port / Web UI / Access targets */}
                     <div className="flex items-center gap-2 shrink-0 mono text-xs">
+                      {managedKind && (
+                        <button
+                          type="button"
+                          onClick={() => setAccessContainer(c)}
+                          title="View credentials, SSH tunnel & manage accounts"
+                          className="btn-ghost px-2 py-0.5 text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <KeyRound size={11} className="accent" />
+                          <span>Access</span>
+                        </button>
+                      )}
+
                       {guiPort ? (
                         <button
                           type="button"
@@ -592,12 +608,21 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
 
                       {/* Fixed-width hover-revealed actions (zero column jump!) */}
                       <div
-                        className={`w-[186px] flex items-center justify-end gap-1 transition-opacity ${
+                        className={`w-[222px] flex items-center justify-end gap-1 transition-opacity ${
                           armedRmKey === rmKey || busyOp?.startsWith(`${cacheKey}:${c.name}:`)
                             ? 'opacity-100'
                             : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100'
                         }`}
                       >
+                        {!managedKind && (
+                          <button
+                            type="button"
+                            onClick={() => setAccessContainer(c)}
+                            className="btn-ghost px-2 py-0.5 text-[11px] cursor-pointer"
+                          >
+                            Env
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() =>
@@ -881,6 +906,16 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
           </div>
         </div>
       </Modal>
+
+      <ContainerAccessModal
+        open={Boolean(accessContainer)}
+        runtime={runtime}
+        node={node}
+        container={accessContainer}
+        onClose={() => setAccessContainer(null)}
+        onChanged={() => loadContainers(false)}
+        toast={toast}
+      />
     </section>
   );
 }
