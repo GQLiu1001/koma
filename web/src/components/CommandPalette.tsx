@@ -87,6 +87,7 @@ export function CommandPalette({
     list.push(
       { id: 'act:add-node', group: 'Actions', label: 'Add or import SSH host', run: onOpenAddNode },
       { id: 'act:ai', group: 'Actions', label: 'AI MCP gateway & approvals', run: onOpenAi },
+      { id: 'act:f2b', group: 'Actions', label: 'Fail2Ban banned IPs & event logs', run: () => onOpenGuard('fail2ban') },
       { id: 'act:fw', group: 'Actions', label: 'Firewall rules (UFW)', run: () => onOpenGuard('firewall') },
       { id: 'act:auth', group: 'Actions', label: 'SSH login & brute-force logs', run: () => onOpenGuard('auth') },
       { id: 'act:alerts', group: 'Actions', label: 'Alerts & server snapshots', run: () => onOpenGuard('alerts') },

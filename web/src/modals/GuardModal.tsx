@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
+import { RefreshCw, ShieldAlert, ShieldCheck } from 'lucide-react';
 import { api } from '../api/client';
 import { Modal } from '../components/Modal';
 import { TermSkeleton } from '../components/TermSkeleton';
 import { nodeSignature, type AuthLogRow, type NodeItem } from '../types/koma';
 
-export type GuardTab = 'alerts' | 'firewall' | 'auth' | 'cron' | 'backup';
+export type GuardTab = 'fail2ban' | 'auth' | 'firewall' | 'alerts' | 'cron' | 'backup';
 
 interface GuardModalProps {
   open: boolean;
@@ -15,11 +16,115 @@ interface GuardModalProps {
   toast: (msg: string) => void;
 }
 
+interface F2bLogEvent {
+  time: string;
+  kind: 'BAN' | 'UNBAN' | 'FOUND' | 'INFO';
+  ip: string;
+  raw: string;
+}
+
+interface Fail2BanSnapshot {
+  state: 'active' | 'inactive' | 'missing';
+  curFailed: number;
+  totalFailed: number;
+  curBanned: number;
+  totalBanned: number;
+  bannedIps: string[];
+  events: F2bLogEvent[];
+}
+
+function parseFail2BanOutput(stdout: string): Fail2BanSnapshot {
+  const lines = stdout.split('\n');
+  const first = (lines[0] || '').trim();
+  if (first === 'STATE:MISSING') {
+    return {
+      state: 'missing',
+      curFailed: 0,
+      totalFailed: 0,
+      curBanned: 0,
+      totalBanned: 0,
+      bannedIps: [],
+      events: [],
+    };
+  }
+  if (first === 'STATE:INACTIVE') {
+    return {
+      state: 'inactive',
+      curFailed: 0,
+      totalFailed: 0,
+      curBanned: 0,
+      totalBanned: 0,
+      bannedIps: [],
+      events: [],
+    };
+  }
+
+  const sepIdx = lines.findIndex((l) => l.trim() === '===F2B_LOG===');
+  const statusLines = sepIdx >= 0 ? lines.slice(1, sepIdx) : lines.slice(1);
+  const logLines = sepIdx >= 0 ? lines.slice(sepIdx + 1) : [];
+
+  let curFailed = 0;
+  let totalFailed = 0;
+  let curBanned = 0;
+  let totalBanned = 0;
+  let bannedIps: string[] = [];
+
+  for (const l of statusLines) {
+    const cf = l.match(/Currently failed:\s*(\d+)/i);
+    if (cf) curFailed = parseInt(cf[1], 10);
+    const tf = l.match(/Total failed:\s*(\d+)/i);
+    if (tf) totalFailed = parseInt(tf[1], 10);
+    const cb = l.match(/Currently banned:\s*(\d+)/i);
+    if (cb) curBanned = parseInt(cb[1], 10);
+    const tb = l.match(/Total banned:\s*(\d+)/i);
+    if (tb) totalBanned = parseInt(tb[1], 10);
+    const bl = l.match(/Banned IP list:\s*(.*)$/i);
+    if (bl) {
+      bannedIps = bl[1]
+        .trim()
+        .split(/\s+/)
+        .filter(Boolean);
+    }
+  }
+
+  const events: F2bLogEvent[] = [];
+  for (const rawLine of logLines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const tsMatch = line.match(/^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})/);
+    const time = tsMatch ? tsMatch[1].slice(5) : '';
+    const banM = line.match(/\b(?:Restore\s+)?Ban\s+([0-9a-fA-F:.]{3,45})/);
+    const unbanM = line.match(/\bUnban\s+([0-9a-fA-F:.]{3,45})/);
+    const foundM = line.match(/\bFound\s+([0-9a-fA-F:.]{3,45})/);
+
+    if (unbanM) {
+      events.push({ time, kind: 'UNBAN', ip: unbanM[1], raw: line });
+    } else if (banM) {
+      events.push({ time, kind: 'BAN', ip: banM[1], raw: line });
+    } else if (foundM) {
+      events.push({ time, kind: 'FOUND', ip: foundM[1], raw: line });
+    } else {
+      events.push({ time, kind: 'INFO', ip: '', raw: line });
+    }
+  }
+  events.reverse();
+
+  return {
+    state: 'active',
+    curFailed,
+    totalFailed,
+    curBanned: Math.max(curBanned, bannedIps.length),
+    totalBanned,
+    bannedIps,
+    events,
+  };
+}
+
 const CHANNELS = [
-  { id: 'bark', label: 'BARK', ph: 'https://api.day.app/YourKey' },
-  { id: 'wecom', label: 'WECOM', ph: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...' },
-  { id: 'feishu', label: 'FEISHU', ph: 'https://open.feishu.cn/open-apis/bot/v2/hook/...' },
-  { id: 'dingtalk', label: 'DINGTALK', ph: 'https://oapi.dingtalk.com/robot/send?access_token=...' },
+  { id: 'bark', label: 'Bark', ph: 'https://api.day.app/YourKey' },
+  { id: 'wecom', label: 'WeCom', ph: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=…' },
+  { id: 'feishu', label: 'Feishu', ph: 'https://open.feishu.cn/open-apis/bot/v2/hook/…' },
+  { id: 'dingtalk', label: 'DingTalk', ph: 'https://oapi.dingtalk.com/robot/send?access_token=…' },
 ];
 
 export function GuardModal({ open, initialTab, node, onClose, onImported, toast }: GuardModalProps) {
@@ -32,7 +137,12 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
   const [rules, setRules] = useState({ down: true, disk: true, mem: true, sshBan: false });
   const [testingPush, setTestingPush] = useState(false);
 
-  // Live Firewall / SSH Auth / Cron / Backup state
+  // Live Fail2Ban / Firewall / SSH Auth / Cron / Backup state
+  const [f2b, setF2b] = useState<Fail2BanSnapshot | null>(null);
+  const [f2bFilter, setF2bFilter] = useState<'all' | 'actions' | 'probes'>('all');
+  const [busyIp, setBusyIp] = useState<string | null>(null);
+  const [enablingF2b, setEnablingF2b] = useState(false);
+
   const [ufwRaw, setUfwRaw] = useState('');
   const [fwPort, setFwPort] = useState('');
   const [fwAction, setFwAction] = useState<'allow' | 'deny'>('allow');
@@ -52,6 +162,7 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
 
   if (boundSig !== sig) {
     setBoundSig(sig);
+    setF2b(null);
     setUfwRaw('');
     setAuthLogs([]);
     setCronLines([]);
@@ -66,8 +177,8 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
   activeSigRef.current = sig;
   const importInputRef = useRef<HTMLInputElement>(null);
 
-  // Immediately wipe per-node cached logs/rules when switching SSH nodes so stale Node A IPs are NEVER shown on Node B!
   useEffect(() => {
+    setF2b(null);
     setUfwRaw('');
     setAuthLogs([]);
     setCronLines([]);
@@ -101,18 +212,18 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
   const persistAlerts = async (nextUrls = urls, nextRules = rules, showToast = false, label = '') => {
     try {
       await api.setState('guard_alerts', { urls: nextUrls, rules: nextRules });
-      if (showToast) toast(`SAVED // ${label}`);
+      if (showToast) toast(`Saved ${label} alert webhook`);
     } catch {
-      toast('ERR // FAILED TO SAVE ALERT SETTINGS');
+      toast('Failed to save alert settings');
     }
   };
 
   const persistBackup = async (target = remoteTarget, path = remotePath) => {
     try {
       await api.setState('guard_backup', { target, path });
-      toast(`SAVED // ${target.toUpperCase()}`);
+      toast(`Saved ${target.toUpperCase()} target`);
     } catch {
-      toast('ERR // FAILED TO SAVE BACKUP SETTINGS');
+      toast('Failed to save backup settings');
     }
   };
 
@@ -123,15 +234,59 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
     const tKey = `${reqSig}:${target}`;
     setLoading(true);
     try {
-      if (target === 'firewall') {
+      if (target === 'fail2ban') {
+        const probeCmd = [
+          'if ! command -v fail2ban-client >/dev/null 2>&1; then',
+          '  echo "STATE:MISSING"',
+          'elif ! systemctl is-active --quiet fail2ban 2>/dev/null; then',
+          '  echo "STATE:INACTIVE"',
+          'else',
+          '  echo "STATE:ACTIVE"',
+          '  fail2ban-client status sshd 2>/dev/null || fail2ban-client status 2>/dev/null || true',
+          '  echo "===F2B_LOG==="',
+          '  if [ -f /var/log/fail2ban.log ]; then',
+          '    tail -n 80 /var/log/fail2ban.log',
+          '  else',
+          '    journalctl -u fail2ban -n 80 --no-pager 2>/dev/null || true',
+          '  fi',
+          'fi',
+        ].join('\n');
+        const res = await api.exec(reqNodeId, probeCmd);
+        if (activeSigRef.current === reqSig) {
+          setF2b(parseFail2BanOutput(res.stdout));
+          setLoadedTabs((m) => ({ ...m, [tKey]: true }));
+        }
+      } else if (target === 'firewall') {
         const res = await api.exec(reqNodeId, 'ufw status numbered 2>&1 || iptables -S INPUT | head -n 30');
         if (activeSigRef.current === reqSig) {
           setUfwRaw((res.stdout || res.stderr || '').trim());
           setLoadedTabs((m) => ({ ...m, [tKey]: true }));
         }
       } else if (target === 'auth') {
-        const rows = await api.authLogs(reqNodeId);
+        const [rows, f2bBanRes] = await Promise.all([
+          api.authLogs(reqNodeId),
+          api
+            .exec(reqNodeId, 'fail2ban-client status sshd 2>/dev/null | grep -i "Banned IP list:" || true')
+            .catch(() => ({ stdout: '', stderr: '', exit_code: 0, duration_ms: 0 })),
+        ]);
         if (activeSigRef.current === reqSig) {
+          const bl = f2bBanRes.stdout.match(/Banned IP list:\s*(.*)$/i);
+          if (bl) {
+            const ips = bl[1].trim().split(/\s+/).filter(Boolean);
+            setF2b((prev) =>
+              prev
+                ? { ...prev, bannedIps: ips, curBanned: ips.length }
+                : {
+                    state: 'active',
+                    curFailed: 0,
+                    totalFailed: 0,
+                    curBanned: ips.length,
+                    totalBanned: ips.length,
+                    bannedIps: ips,
+                    events: [],
+                  },
+            );
+          }
           setAuthLogs(rows);
           setLoadedTabs((m) => ({ ...m, [tKey]: true }));
         }
@@ -182,19 +337,39 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
     if (open && nodeId && tab !== 'alerts') loadTabData(tab);
   }, [open, tab, sig]);
 
+  const handleEnableFail2Ban = async () => {
+    if (!nodeId || enablingF2b) return;
+    setEnablingF2b(true);
+    try {
+      const cmd =
+        f2b?.state === 'inactive'
+          ? 'systemctl enable --now fail2ban'
+          : 'DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y fail2ban && systemctl enable --now fail2ban';
+      const res = await api.exec(nodeId, cmd);
+      if (res.exit_code === 0) {
+        toast('Fail2Ban active on sshd');
+        await loadTabData('fail2ban');
+      } else {
+        toast(`Fail2Ban setup failed: ${(res.stderr || res.stdout).trim().slice(0, 80)}`);
+      }
+    } finally {
+      setEnablingF2b(false);
+    }
+  };
+
   const handleTestPush = async () => {
     const url = (urls[channel] || '').trim();
     if (!url) {
-      toast('ERR // ENTER WEBHOOK URL FIRST');
+      toast('Enter a webhook URL first');
       return;
     }
     setTestingPush(true);
     try {
       await persistAlerts(urls, rules, false);
       await api.testAlert(channel, url);
-      toast(`PUSH SENT // ${channel.toUpperCase()}`);
+      toast(`Test notification sent via ${channel}`);
     } catch (e) {
-      toast(`ERR // ${String(e)}`);
+      toast(`Push failed: ${String(e)}`);
     } finally {
       setTestingPush(false);
     }
@@ -204,18 +379,48 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
     if (!nodeId || !fwPort.trim()) return;
     const clean = fwPort.trim().replace(/[^0-9a-zA-Z/]/g, '');
     const res = await api.exec(nodeId, `ufw ${fwAction} ${clean}`);
-    toast(res.exit_code === 0 ? `UFW ${fwAction.toUpperCase()} // ${clean}` : `ERR // ${res.stderr.trim() || 'UFW FAILED'}`);
+    toast(res.exit_code === 0 ? `UFW ${fwAction}: ${clean}` : `UFW failed: ${res.stderr.trim() || 'error'}`);
     setFwPort('');
     loadTabData('firewall');
   };
 
   const banAddress = async (ip: string) => {
-    if (!nodeId || !ip.trim()) return;
     const clean = ip.trim().replace(/[^0-9a-fA-F:.]/g, '');
-    const res = await api.exec(nodeId, `ufw insert 1 deny from ${clean}`);
-    toast(res.exit_code === 0 ? `BANNED ON ${nodeId.toUpperCase()} // ${clean}` : `ERR // ${res.stderr.trim() || 'BAN FAILED'}`);
-    setBanIp('');
-    if (tab === 'firewall') loadTabData('firewall');
+    if (!nodeId || clean.length < 3 || busyIp) return;
+    setBusyIp(clean);
+    try {
+      const cmd = `if systemctl is-active --quiet fail2ban 2>/dev/null && fail2ban-client status sshd >/dev/null 2>&1; then fail2ban-client set sshd banip '${clean}'; else ufw insert 1 deny from '${clean}'; fi`;
+      const res = await api.exec(nodeId, cmd);
+      if (res.exit_code === 0) {
+        toast(`Banned ${clean} on ${nodeId}`);
+        setBanIp('');
+        if (tab === 'fail2ban' || tab === 'auth' || tab === 'firewall') {
+          await loadTabData(tab);
+        }
+      } else {
+        toast(`Ban failed: ${(res.stderr || res.stdout).trim().slice(0, 80)}`);
+      }
+    } finally {
+      setBusyIp(null);
+    }
+  };
+
+  const unbanAddress = async (ip: string) => {
+    const clean = ip.trim().replace(/[^0-9a-fA-F:.]/g, '');
+    if (!nodeId || clean.length < 3 || busyIp) return;
+    setBusyIp(clean);
+    try {
+      const cmd = `(fail2ban-client set sshd unbanip '${clean}' 2>/dev/null || true); (ufw delete deny from '${clean}' >/dev/null 2>&1 || true)`;
+      const res = await api.exec(nodeId, cmd);
+      if (res.exit_code === 0) {
+        toast(`Unbanned ${clean}`);
+        await loadTabData(tab);
+      } else {
+        toast(`Unban failed: ${(res.stderr || res.stdout).trim().slice(0, 80)}`);
+      }
+    } finally {
+      setBusyIp(null);
+    }
   };
 
   const addCron = async () => {
@@ -223,23 +428,23 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
     const line = `${newCronExpr.trim()} ${newCronCmd.trim()}`;
     const escaped = line.replace(/'/g, `'\\''`);
     const res = await api.exec(nodeId, `(crontab -l 2>/dev/null; echo '${escaped}') | crontab -`);
-    toast(res.exit_code === 0 ? 'CRON REGISTERED' : 'ERR // CRON FAILED');
+    toast(res.exit_code === 0 ? 'Cron job added' : 'Failed to update crontab');
     setNewCronCmd('');
     loadTabData('cron');
   };
 
   const runPrune = async (cmd: string, label: string) => {
     if (!nodeId) {
-      toast('ERR // SELECT AN SSH NODE FIRST');
+      toast('Connect an SSH host first');
       return;
     }
     const res = await api.exec(nodeId, cmd);
-    toast(res.exit_code === 0 ? `PRUNED // ${label}` : `ERR // ${(res.stderr || label).trim().slice(0, 60)}`);
+    toast(res.exit_code === 0 ? `Pruned ${label}` : `Prune failed: ${(res.stderr || label).trim().slice(0, 60)}`);
   };
 
   const runBackupNow = async () => {
     if (!node || runningBackup) {
-      if (!node) toast('ERR // SELECT AN SSH NODE FIRST');
+      if (!node) toast('Connect an SSH host first');
       return;
     }
     setRunningBackup(true);
@@ -251,13 +456,13 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
       const script = `mkdir -p /srv/backups && OUT="/srv/backups/koma-${node.id}-$(date +%Y%m%d-%H%M%S).tar.gz" && tar -czf "$OUT" --ignore-failed-read /etc/caddy /etc/nginx /srv/compose 2>/dev/null || tar -czf "$OUT" -T /dev/null${remoteSync} && echo "CREATED:$OUT"`;
       const res = await api.exec(node.id, script);
       if (res.exit_code === 0) {
-        toast(remoteSync ? `SNAPSHOT + RCLONE SYNC OK` : `SNAPSHOT CREATED IN /srv/backups`);
+        toast(remoteSync ? 'Snapshot created & synced via rclone' : 'Snapshot saved in /srv/backups');
         loadTabData('backup');
       } else if (res.stderr.includes('ERR_NO_RCLONE')) {
-        toast('ERR // INSTALL RCLONE ON NODE FOR REMOTE OFFSITE SYNC');
+        toast('Install rclone on server for remote bucket sync');
         loadTabData('backup');
       } else {
-        toast(`ERR // ${(res.stderr || 'BACKUP FAILED').trim().slice(0, 70)}`);
+        toast(`Backup failed: ${(res.stderr || '').trim().slice(0, 70)}`);
       }
     } finally {
       setRunningBackup(false);
@@ -269,38 +474,45 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
       const txt = await file.text();
       const parsed = JSON.parse(txt);
       const res = await api.importBundle(parsed);
-      toast(`IMPORTED .KOMA // ${res.imported_nodes} NODE(S)`);
+      toast(`Imported ${res.imported_nodes} host(s)`);
       onImported();
     } catch (e) {
-      toast(`ERR // INVALID .KOMA BUNDLE: ${String(e)}`);
+      toast(`Invalid .koma bundle: ${String(e)}`);
     }
   };
 
+  const bannedSet = new Set(f2b?.bannedIps || []);
   const filteredAuth = authLogs.filter((a) =>
     authFilter === 'all' ? true : authFilter === 'failed' ? a.status === 'FAILED' : a.status === 'ACCEPTED',
   );
+  const filteredF2bEvents = (f2b?.events || []).filter((ev) => {
+    if (f2bFilter === 'actions') return ev.kind === 'BAN' || ev.kind === 'UNBAN';
+    if (f2bFilter === 'probes') return ev.kind === 'FOUND';
+    return true;
+  });
 
-  const flexTabs = tab === 'firewall' || tab === 'auth' || tab === 'cron';
+  const flexTabs = tab === 'fail2ban' || tab === 'firewall' || tab === 'auth' || tab === 'cron';
   const curChan = CHANNELS.find((c) => c.id === channel) || CHANNELS[0];
 
   return (
-    <Modal open={open} title={nodeId ? `GUARD // ${nodeId.toUpperCase()}` : 'GUARD'} onClose={onClose}>
-      <div className="flex flex-col flex-1 min-h-0 gap-3.5 mono text-xs">
-        <div className="shrink-0 grid grid-cols-5 gap-1 p-1 rounded-lg border hairline surface-alt w-full">
+    <Modal open={open} title={nodeId ? `Security Guard · ${nodeId}` : 'Security Guard'} onClose={onClose}>
+      <div className="flex flex-col flex-1 min-h-0 gap-3.5 text-xs">
+        <div className="shrink-0 grid grid-cols-6 gap-1 p-1 rounded-lg border hairline surface-alt w-full">
           {(
             [
-              ['alerts', 'ALERTS'],
-              ['firewall', 'FIREWALL'],
-              ['auth', 'SSH AUTH'],
-              ['cron', 'CRON'],
-              ['backup', 'BACKUP'],
+              ['fail2ban', 'Fail2Ban'],
+              ['auth', 'SSH Auth'],
+              ['firewall', 'Firewall'],
+              ['alerts', 'Alerts'],
+              ['cron', 'Cron'],
+              ['backup', 'Backup'],
             ] as [GuardTab, string][]
           ).map(([k, lbl]) => (
             <button
               key={k}
               type="button"
               onClick={() => switchTab(k)}
-              className={`${tab === k ? 'btn-primary' : 'seg-off'} w-full py-1.5 text-center text-[11px] cursor-pointer`}
+              className={`${tab === k ? 'btn-primary' : 'seg-off'} w-full py-1.5 text-center text-xs cursor-pointer`}
             >
               {lbl}
             </button>
@@ -314,156 +526,228 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
               : 'sub-anim flex-1 overflow-y-auto space-y-3 min-h-0 pr-1'
           }
         >
-          {tab === 'alerts' && (
+          {/* ---------- FAIL2BAN BANNED IPS & LIVE ACTION LOG ---------- */}
+          {tab === 'fail2ban' && (
             <>
-              <div className="space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-1.5">
-                  <div className="flex flex-wrap gap-1.5">
-                    {CHANNELS.map((c) => (
-                      <button
-                        key={c.id}
-                        type="button"
-                        onClick={() => setChannel(c.id)}
-                        className={`${channel === c.id ? 'btn-primary' : 'btn-ghost'} w-20 py-1.5 text-center text-[10px] cursor-pointer`}
-                      >
-                        {c.label}
-                      </button>
-                    ))}
-                  </div>
-                  <span className="text-[10px] ink-muted font-bold">DAEMON LOOP: 60S</span>
-                </div>
-                <div className="flex gap-2">
-                  <input
-                    value={urls[channel] || ''}
-                    onChange={(e) => setUrls({ ...urls, [channel]: e.target.value })}
-                    placeholder={curChan.ph}
-                    className="flex-1 px-3 py-1.5 surface border hairline focus:outline-none focus:border-[var(--accent)]"
-                  />
-                  <button
-                    type="button"
-                    disabled={testingPush}
-                    onClick={handleTestPush}
-                    className="btn-ghost px-2.5 py-1.5 text-center text-[10px] shrink-0 cursor-pointer disabled:opacity-50"
-                  >
-                    {testingPush ? '...' : 'TEST'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => persistAlerts(urls, rules, true, curChan.label)}
-                    className="btn-accent w-20 py-1.5 text-center text-[11px] shrink-0 cursor-pointer"
-                  >
-                    SAVE
-                  </button>
-                </div>
-              </div>
-              <div className="border hairline rounded-xl px-3.5 divide-y divide-[var(--line)]">
-                {(
-                  [
-                    ['down', 'SSH HEALTHCHECK FAIL (3x)', '60S'],
-                    ['disk', 'DISK USAGE > 85%', '60S'],
-                    ['mem', 'MEM USAGE > 90% (3x)', '60S'],
-                    ['sshBan', 'SSH FAILED LOGINS >= 5', '60S'],
-                  ] as const
-                ).map(([k, desc, freq]) => (
-                  <div key={k} className="py-2.5 flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <span className="font-bold">{desc}</span>
-                      <span className="text-[10px] ink-muted">{freq}</span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const next = { ...rules, [k]: !rules[k] };
-                        setRules(next);
-                        persistAlerts(urls, next, false);
-                      }}
-                      className={`${rules[k] ? 'btn-accent' : 'btn-ghost'} w-14 py-1 text-center text-[10px] cursor-pointer`}
-                    >
-                      {rules[k] ? 'ON' : 'OFF'}
-                    </button>
-                  </div>
-                ))}
-              </div>
-            </>
-          )}
-
-          {tab === 'firewall' && (
-            <>
-              <div className="shrink-0 p-3 rounded-xl surface-alt border hairline flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5">
-                  <input
-                    value={fwPort}
-                    onChange={(e) => setFwPort(e.target.value)}
-                    placeholder="8080/tcp"
-                    className="w-28 px-2.5 py-1 text-[11px] surface border hairline focus:outline-none focus:border-[var(--accent)]"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setFwAction((a) => (a === 'allow' ? 'deny' : 'allow'))}
-                    className={`${fwAction === 'allow' ? 'btn-primary' : 'btn-accent'} w-16 py-1 text-center text-[10px] uppercase cursor-pointer`}
-                  >
-                    {fwAction}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={applyUfwRule}
-                    className="btn-ghost w-14 py-1 text-center text-[10px] cursor-pointer"
-                  >
-                    + RULE
-                  </button>
-                </div>
-                <div className="flex items-center gap-1.5">
-                  <input
-                    value={banIp}
-                    onChange={(e) => setBanIp(e.target.value)}
-                    placeholder="IP to ban"
-                    className="w-28 px-2.5 py-1 text-[11px] surface border hairline focus:outline-none focus:border-[var(--accent)]"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => banAddress(banIp)}
-                    className="btn-accent w-14 py-1 text-center text-[10px] cursor-pointer"
-                  >
-                    BAN
-                  </button>
-                </div>
-              </div>
               {!nodeId ? (
-                <pre
-                  className="flex-1 min-h-0 p-3.5 rounded-xl border hairline overflow-y-auto text-[11px] leading-5 whitespace-pre-wrap"
-                  style={{ background: 'var(--term-bg)', color: 'var(--term-ink)' }}
-                >
-                  SELECT OR ADD AN SSH NODE TO INSPECT LIVE UFW / IPTABLES RULES
-                </pre>
-              ) : isTabLoading && !ufwRaw ? (
-                <TermSkeleton lines={7} className="flex-1 min-h-0 p-4 rounded-xl border hairline" />
+                <div className="flex-1 flex items-center justify-center text-center ink-muted border hairline rounded-xl">
+                  Connect an SSH host to inspect Fail2Ban jails and logs
+                </div>
+              ) : isTabLoading && !f2b ? (
+                <TermSkeleton lines={8} className="flex-1 min-h-0" />
+              ) : f2b && f2b.state !== 'active' ? (
+                <div className="flex-1 border hairline rounded-xl p-6 flex flex-col items-center justify-center text-center space-y-3">
+                  <ShieldAlert size={22} className="accent" />
+                  <div className="space-y-1">
+                    <div className="font-semibold text-sm">
+                      {f2b.state === 'missing' ? `Fail2Ban is not installed on ${nodeId}` : 'Fail2Ban daemon is stopped'}
+                    </div>
+                    <div className="ink-muted max-w-sm">
+                      Automatically bans brute-force SSH scanners at the kernel firewall layer after repeated failed login attempts.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={enablingF2b}
+                    onClick={handleEnableFail2Ban}
+                    className="btn-accent px-4 py-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    {enablingF2b
+                      ? 'Enabling…'
+                      : f2b.state === 'missing'
+                        ? 'Install & Enable Fail2Ban'
+                        : 'Start Fail2Ban'}
+                  </button>
+                </div>
               ) : (
-                <pre
-                  className="flex-1 min-h-0 p-3.5 rounded-xl border hairline overflow-y-auto text-[11px] leading-5 whitespace-pre-wrap"
-                  style={{ background: 'var(--term-bg)', color: 'var(--term-ink)' }}
-                >
-                  {ufwRaw || 'UFW inactive or no rules'}
-                </pre>
+                <>
+                  {/* Top Summary Strip + Manual Ban Input */}
+                  <div className="shrink-0 p-3 rounded-xl surface-alt border hairline flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-4 flex-wrap">
+                      <span className="inline-flex items-center gap-1.5 font-semibold">
+                        <ShieldCheck size={14} className="text-ok" />
+                        <span>sshd jail</span>
+                      </span>
+                      <span className="mono text-[11px] ink-soft">
+                        Banned now: <b className="ink">{f2b?.curBanned ?? 0}</b>
+                      </span>
+                      <span className="mono text-[11px] ink-soft">
+                        Total banned: <b className="ink">{f2b?.totalBanned ?? 0}</b>
+                      </span>
+                      <span className="mono text-[11px] ink-soft">
+                        Probes caught: <b className="ink">{f2b?.totalFailed ?? 0}</b>
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        value={banIp}
+                        onChange={(e) => setBanIp(e.target.value)}
+                        placeholder="Ban IP…"
+                        className="w-32 px-2.5 py-1 rounded-lg mono text-[11px] surface border hairline focus:outline-none focus:border-[var(--accent)]"
+                      />
+                      <button
+                        type="button"
+                        disabled={!banIp.trim() || Boolean(busyIp)}
+                        onClick={() => banAddress(banIp)}
+                        className="btn-accent px-2.5 py-1 text-[11px] cursor-pointer disabled:opacity-45"
+                      >
+                        Ban
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => loadTabData('fail2ban')}
+                        title="Refresh Fail2Ban status & logs"
+                        className="btn-ghost p-1.5 cursor-pointer"
+                      >
+                        <RefreshCw size={12} className={loading ? 'animate-spin' : ''} />
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Active Banned IP Chips + Unban */}
+                  <div className="shrink-0 p-3 rounded-xl border hairline surface space-y-2">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="font-semibold">Currently Banned IPs ({f2b?.bannedIps.length ?? 0})</span>
+                      <span className="ink-muted">Auto-bans after 5 failed attempts within 10 min</span>
+                    </div>
+                    {!f2b || f2b.bannedIps.length === 0 ? (
+                      <div className="text-[11px] ink-muted py-1">
+                        No active IP bans right now — click <b>Ban</b> on any probe below to block immediately.
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap gap-1.5 max-h-20 overflow-y-auto">
+                        {f2b.bannedIps.map((ip) => (
+                          <span
+                            key={ip}
+                            className="inline-flex items-center gap-2 px-2.5 py-1 rounded-lg surface-alt border hairline mono text-[11px]"
+                          >
+                            <span className="dot-danger" />
+                            <span className="font-semibold">{ip}</span>
+                            <button
+                              type="button"
+                              disabled={busyIp === ip}
+                              onClick={() => unbanAddress(ip)}
+                              className="text-[10px] ink-muted hover:ink underline cursor-pointer"
+                            >
+                              {busyIp === ip ? '…' : 'Unban'}
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Live /var/log/fail2ban.log Event & Action Stream */}
+                  <div className="flex-1 min-h-0 border hairline rounded-xl flex flex-col overflow-hidden surface">
+                    <div className="shrink-0 px-3.5 py-2 surface-alt border-b hairline flex items-center justify-between gap-2">
+                      <span className="font-semibold text-[11px]">Fail2Ban Log &amp; Ban History (/var/log/fail2ban.log)</span>
+                      <div className="inline-flex items-center gap-1 text-[11px]">
+                        {(
+                          [
+                            ['all', 'All'],
+                            ['actions', 'Ban / Unban'],
+                            ['probes', 'Probes'],
+                          ] as const
+                        ).map(([k, lbl]) => (
+                          <button
+                            key={k}
+                            type="button"
+                            onClick={() => setF2bFilter(k)}
+                            className={`${f2bFilter === k ? 'btn-primary' : 'seg-off'} px-2 py-0.5 rounded text-[10px] cursor-pointer`}
+                          >
+                            {lbl}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-[var(--line)] mono text-[11px]">
+                      {filteredF2bEvents.length === 0 ? (
+                        <div className="py-8 text-center ink-muted">No matching Fail2Ban log entries yet</div>
+                      ) : (
+                        filteredF2bEvents.map((ev, idx) => {
+                          const isBanned = ev.ip ? bannedSet.has(ev.ip) : false;
+                          return (
+                            <div
+                              key={`${ev.time}-${ev.ip}-${idx}`}
+                              className="px-3.5 py-2 flex items-center justify-between gap-3 hover:bg-[var(--surface-alt)]"
+                            >
+                              <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                                <span className="ink-muted shrink-0 w-28">{ev.time || '—'}</span>
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[10px] font-semibold shrink-0 ${
+                                    ev.kind === 'BAN'
+                                      ? 'btn-danger'
+                                      : ev.kind === 'UNBAN'
+                                        ? 'bg-ok-soft'
+                                        : ev.kind === 'FOUND'
+                                          ? 'bg-accent-soft'
+                                          : 'surface-alt ink-muted'
+                                  }`}
+                                >
+                                  {ev.kind}
+                                </span>
+                                {ev.ip ? (
+                                  <span className="font-semibold shrink-0">{ev.ip}</span>
+                                ) : (
+                                  <span className="ink-soft truncate" title={ev.raw}>
+                                    {ev.raw}
+                                  </span>
+                                )}
+                              </div>
+
+                              {ev.ip && (
+                                <div className="shrink-0">
+                                  {isBanned ? (
+                                    <button
+                                      type="button"
+                                      disabled={busyIp === ev.ip}
+                                      onClick={() => unbanAddress(ev.ip)}
+                                      className="btn-ghost px-2 py-0.5 text-[10px] cursor-pointer"
+                                    >
+                                      {busyIp === ev.ip ? '…' : 'Unban'}
+                                    </button>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      disabled={busyIp === ev.ip}
+                                      onClick={() => banAddress(ev.ip)}
+                                      className="btn-ghost px-2 py-0.5 text-[10px] cursor-pointer"
+                                    >
+                                      {busyIp === ev.ip ? '…' : 'Ban'}
+                                    </button>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
+                </>
               )}
             </>
           )}
 
+          {/* ---------- SSH AUTH LOGIN & BRUTE-FORCE LOGS ---------- */}
           {tab === 'auth' && (
             <>
               <div className="shrink-0 p-3 rounded-xl surface-alt border hairline flex flex-wrap items-center justify-between gap-2">
                 <div className="inline-flex items-center gap-1 p-1 rounded-lg border hairline surface">
                   {(
                     [
-                      ['all', 'ALL'],
-                      ['failed', 'FAILED'],
-                      ['accepted', 'ACCEPTED'],
+                      ['all', 'All'],
+                      ['failed', 'Failed'],
+                      ['accepted', 'Accepted'],
                     ] as const
                   ).map(([k, lbl]) => (
                     <button
                       key={k}
                       type="button"
                       onClick={() => setAuthFilter(k)}
-                      className={`${authFilter === k ? 'btn-primary' : 'seg-off'} w-20 py-1 text-center text-[10px] cursor-pointer`}
+                      className={`${authFilter === k ? 'btn-primary' : 'seg-off'} px-3 py-1 text-center text-xs cursor-pointer`}
                     >
                       {lbl}
                     </button>
@@ -472,12 +756,13 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
                 <button
                   type="button"
                   onClick={() => loadTabData('auth')}
-                  className="btn-ghost px-2.5 py-1 text-[10px] cursor-pointer"
+                  className="btn-ghost px-2.5 py-1 text-xs inline-flex items-center gap-1 cursor-pointer"
                 >
-                  REFRESH
+                  <RefreshCw size={11} className={loading ? 'animate-spin' : ''} />
+                  <span>Refresh</span>
                 </button>
               </div>
-              <div className="flex-1 min-h-0 border hairline rounded-xl divide-y divide-[var(--line)] overflow-y-auto">
+              <div className="flex-1 min-h-0 border hairline rounded-xl divide-y divide-[var(--line)] overflow-y-auto mono text-[11px]">
                 {isTabLoading && authLogs.length === 0 ? (
                   [0, 1, 2, 3, 4].map((i) => (
                     <div key={i} className="px-3.5 py-3 flex items-center justify-between gap-3">
@@ -489,46 +774,198 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
                     </div>
                   ))
                 ) : filteredAuth.length === 0 ? (
-                  <div className="py-10 text-center ink-muted text-[11px]">
-                    {!nodeId ? 'ADD AN SSH NODE TO INSPECT AUTH LOGS' : 'NO AUTH RECORDS'}
+                  <div className="py-10 text-center ink-muted">
+                    {!nodeId ? 'Connect an SSH host to inspect auth logs' : 'No SSH authentication records'}
                   </div>
                 ) : (
-                  filteredAuth.map((a, idx) => (
-                    <div key={`${a.ip}-${idx}`} className="px-3.5 py-2.5 flex items-center justify-between gap-3">
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2">
-                          <span className={a.status === 'FAILED' ? 'dot-live' : 'dot-ok'} />
-                          <span className="font-extrabold">{a.ip}</span>
-                          <span
-                            className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
-                              a.status === 'FAILED' ? 'bg-accent-soft' : 'surface-alt ink-soft'
-                            }`}
+                  filteredAuth.map((a, idx) => {
+                    const alreadyBanned = bannedSet.has(a.ip);
+                    return (
+                      <div key={`${a.ip}-${idx}`} className="px-3.5 py-2.5 flex items-center justify-between gap-3">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2">
+                            <span className={a.status === 'FAILED' ? 'dot-focus' : 'dot-healthy'} />
+                            <span className="font-semibold">{a.ip}</span>
+                            <span
+                              className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${
+                                a.status === 'FAILED' ? 'bg-accent-soft' : 'bg-ok-soft'
+                              }`}
+                            >
+                              {a.status === 'FAILED' ? 'Failed' : 'Accepted'}
+                            </span>
+                            <span className="text-[11px] ink-muted">{a.user}</span>
+                          </div>
+                          <div className="text-[10px] ink-muted pl-4 mt-0.5 truncate" title={a.raw}>
+                            {a.raw}
+                          </div>
+                        </div>
+                        {alreadyBanned ? (
+                          <button
+                            type="button"
+                            disabled={busyIp === a.ip}
+                            onClick={() => unbanAddress(a.ip)}
+                            className="btn-ghost px-2.5 py-1 text-[11px] shrink-0 cursor-pointer"
                           >
-                            {a.status}
-                          </span>
-                          <span className="text-[10px] ink-muted">{a.user}</span>
-                        </div>
-                        <div className="text-[10px] ink-muted pl-4 mt-0.5 truncate" title={a.raw}>
-                          {a.raw}
-                        </div>
+                            Unban
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={busyIp === a.ip}
+                            onClick={() => banAddress(a.ip)}
+                            className={`${a.status === 'FAILED' ? 'btn-accent' : 'btn-ghost'} px-3 py-1 text-[11px] shrink-0 cursor-pointer`}
+                          >
+                            {busyIp === a.ip ? '…' : 'Ban'}
+                          </button>
+                        )}
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => banAddress(a.ip)}
-                        className={`${a.status === 'FAILED' ? 'btn-accent' : 'btn-ghost'} w-16 py-1 text-center text-[10px] shrink-0 cursor-pointer`}
-                      >
-                        BAN
-                      </button>
-                    </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
             </>
           )}
 
+          {/* ---------- UFW / IPTABLES FIREWALL ---------- */}
+          {tab === 'firewall' && (
+            <>
+              <div className="shrink-0 p-3 rounded-xl surface-alt border hairline flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <input
+                    value={fwPort}
+                    onChange={(e) => setFwPort(e.target.value)}
+                    placeholder="8080/tcp"
+                    className="w-28 px-2.5 py-1 rounded-lg mono text-[11px] surface border hairline focus:outline-none focus:border-[var(--accent)]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setFwAction((a) => (a === 'allow' ? 'deny' : 'allow'))}
+                    className={`${fwAction === 'allow' ? 'btn-primary' : 'btn-accent'} px-2.5 py-1 text-[11px] capitalize cursor-pointer`}
+                  >
+                    {fwAction}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={applyUfwRule}
+                    className="btn-ghost px-2.5 py-1 text-[11px] cursor-pointer"
+                  >
+                    + Rule
+                  </button>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    value={banIp}
+                    onChange={(e) => setBanIp(e.target.value)}
+                    placeholder="IP to ban"
+                    className="w-32 px-2.5 py-1 rounded-lg mono text-[11px] surface border hairline focus:outline-none focus:border-[var(--accent)]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => banAddress(banIp)}
+                    className="btn-accent px-3 py-1 text-[11px] cursor-pointer"
+                  >
+                    Ban
+                  </button>
+                </div>
+              </div>
+              {!nodeId ? (
+                <pre
+                  className="flex-1 min-h-0 p-3.5 rounded-xl border hairline overflow-y-auto mono text-[11px] leading-5 whitespace-pre-wrap"
+                  style={{ background: 'var(--term-bg)', color: 'var(--term-ink)' }}
+                >
+                  Connect an SSH host to inspect live UFW / iptables rules
+                </pre>
+              ) : isTabLoading && !ufwRaw ? (
+                <TermSkeleton lines={7} className="flex-1 min-h-0 p-4 rounded-xl border hairline" />
+              ) : (
+                <pre
+                  className="flex-1 min-h-0 p-3.5 rounded-xl border hairline overflow-y-auto mono text-[11px] leading-5 whitespace-pre-wrap"
+                  style={{ background: 'var(--term-bg)', color: 'var(--term-ink)' }}
+                >
+                  {ufwRaw || 'UFW inactive (cloud Security Group & Fail2Ban handle inbound filtering)'}
+                </pre>
+              )}
+            </>
+          )}
+
+          {/* ---------- WEBHOOK ALERTS ---------- */}
+          {tab === 'alerts' && (
+            <>
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <div className="flex flex-wrap gap-1.5">
+                    {CHANNELS.map((c) => (
+                      <button
+                        key={c.id}
+                        type="button"
+                        onClick={() => setChannel(c.id)}
+                        className={`${channel === c.id ? 'btn-primary' : 'btn-ghost'} px-3 py-1.5 text-xs cursor-pointer`}
+                      >
+                        {c.label}
+                      </button>
+                    ))}
+                  </div>
+                  <span className="mono text-[11px] ink-muted">60s monitor loop</span>
+                </div>
+                <div className="flex gap-2">
+                  <input
+                    value={urls[channel] || ''}
+                    onChange={(e) => setUrls({ ...urls, [channel]: e.target.value })}
+                    placeholder={curChan.ph}
+                    className="flex-1 px-3 py-1.5 rounded-lg mono surface border hairline focus:outline-none focus:border-[var(--accent)]"
+                  />
+                  <button
+                    type="button"
+                    disabled={testingPush}
+                    onClick={handleTestPush}
+                    className="btn-ghost px-3 py-1.5 text-xs shrink-0 cursor-pointer disabled:opacity-50"
+                  >
+                    {testingPush ? 'Sending…' : 'Test'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => persistAlerts(urls, rules, true, curChan.label)}
+                    className="btn-accent px-4 py-1.5 text-xs shrink-0 cursor-pointer"
+                  >
+                    Save
+                  </button>
+                </div>
+              </div>
+              <div className="border hairline rounded-xl px-3.5 divide-y divide-[var(--line)]">
+                {(
+                  [
+                    ['down', 'SSH health check failure (3 consecutive)', '60s'],
+                    ['disk', 'Disk usage > 85%', '60s'],
+                    ['mem', 'Memory usage > 90% (3 consecutive)', '60s'],
+                    ['sshBan', 'SSH failed logins ≥ 5 in window', '60s'],
+                  ] as const
+                ).map(([k, desc, freq]) => (
+                  <div key={k} className="py-2.5 flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className="font-medium">{desc}</span>
+                      <span className="mono text-[11px] ink-muted">{freq}</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = { ...rules, [k]: !rules[k] };
+                        setRules(next);
+                        persistAlerts(urls, next, false);
+                      }}
+                      className={`${rules[k] ? 'btn-accent' : 'btn-ghost'} w-14 py-1 text-center text-xs cursor-pointer`}
+                    >
+                      {rules[k] ? 'On' : 'Off'}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </>
+          )}
+
+          {/* ---------- CRONTAB ---------- */}
           {tab === 'cron' && (
             <>
-              <div className="flex-1 min-h-0 border hairline rounded-xl divide-y divide-[var(--line)] overflow-y-auto">
+              <div className="flex-1 min-h-0 border hairline rounded-xl divide-y divide-[var(--line)] overflow-y-auto mono text-[11px]">
                 {isTabLoading && cronLines.length === 0 ? (
                   [0, 1, 2, 3].map((i) => (
                     <div key={i} className="px-3.5 py-3">
@@ -536,55 +973,56 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
                     </div>
                   ))
                 ) : cronLines.length === 0 ? (
-                  <div className="py-10 text-center ink-muted text-[11px]">
-                    {!nodeId ? 'SELECT AN SSH NODE FIRST' : 'NO CRONTAB ENTRIES ON NODE'}
+                  <div className="py-10 text-center ink-muted">
+                    {!nodeId ? 'Connect an SSH host first' : 'No crontab entries on host'}
                   </div>
                 ) : (
                   cronLines.map((line, i) => (
-                    <div key={i} className="px-3.5 py-2.5 flex items-center justify-between gap-2 text-[11px]">
-                      <span className="font-bold truncate" title={line}>
+                    <div key={i} className="px-3.5 py-2.5 flex items-center justify-between gap-2">
+                      <span className="font-medium truncate" title={line}>
                         {line}
                       </span>
                     </div>
                   ))
                 )}
               </div>
-              <div className="shrink-0 p-3 rounded-xl surface-alt border hairline grid grid-cols-12 gap-2">
+              <div className="shrink-0 p-3 rounded-xl surface-alt border hairline grid grid-cols-12 gap-2 mono">
                 <input
                   value={newCronExpr}
                   onChange={(e) => setNewCronExpr(e.target.value)}
                   placeholder="0 3 * * *"
-                  className="col-span-3 px-2.5 py-1.5 text-[11px] font-bold surface border hairline focus:outline-none focus:border-[var(--accent)]"
+                  className="col-span-3 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold surface border hairline focus:outline-none focus:border-[var(--accent)]"
                 />
                 <input
                   value={newCronCmd}
                   onChange={(e) => setNewCronCmd(e.target.value)}
                   placeholder="/usr/bin/command"
-                  className="col-span-7 px-2.5 py-1.5 text-[11px] surface border hairline focus:outline-none focus:border-[var(--accent)]"
+                  className="col-span-7 px-2.5 py-1.5 rounded-lg text-[11px] surface border hairline focus:outline-none focus:border-[var(--accent)]"
                 />
                 <button
                   type="button"
                   onClick={addCron}
-                  className="col-span-2 btn-accent py-1.5 text-center text-[10px] cursor-pointer"
+                  className="col-span-2 btn-accent py-1.5 text-center text-xs cursor-pointer"
                 >
-                  + ADD
+                  + Add
                 </button>
               </div>
             </>
           )}
 
+          {/* ---------- BACKUP & CLEANUP ---------- */}
           {tab === 'backup' && (
             <>
               <div className="p-3 rounded-xl surface-alt border hairline space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="font-extrabold">SERVER SNAPSHOT &amp; RCLONE TARGET</span>
+                  <span className="font-semibold">Server Snapshot &amp; Offsite Sync</span>
                   <div className="inline-flex gap-1">
                     {(['local', 'r2', 's3', 'oss', 'cos'] as const).map((k) => (
                       <button
                         key={k}
                         type="button"
                         onClick={() => setRemoteTarget(k)}
-                        className={`${remoteTarget === k ? 'btn-primary' : 'btn-ghost'} w-14 py-0.5 text-center text-[10px] uppercase cursor-pointer`}
+                        className={`${remoteTarget === k ? 'btn-primary' : 'btn-ghost'} px-2.5 py-0.5 text-[11px] uppercase cursor-pointer`}
                       >
                         {k}
                       </button>
@@ -596,30 +1034,30 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
                     value={remotePath}
                     onChange={(e) => setRemotePath(e.target.value)}
                     placeholder={remoteTarget === 'local' ? '/srv/backups' : 'rclone-remote:bucket/koma'}
-                    className="flex-1 px-2.5 py-1.5 text-[11px] surface border hairline focus:outline-none focus:border-[var(--accent)]"
+                    className="flex-1 px-2.5 py-1.5 rounded-lg mono text-[11px] surface border hairline focus:outline-none focus:border-[var(--accent)]"
                   />
                   <button
                     type="button"
                     onClick={() => persistBackup(remoteTarget, remotePath)}
-                    className="btn-ghost w-16 py-1.5 text-center text-[10px] cursor-pointer"
+                    className="btn-ghost px-3 py-1.5 text-xs cursor-pointer"
                   >
-                    SAVE
+                    Save
                   </button>
                   <button
                     type="button"
                     disabled={runningBackup || !nodeId}
                     onClick={runBackupNow}
-                    className="btn-accent px-3 py-1.5 text-center text-[10px] cursor-pointer disabled:opacity-45"
+                    className="btn-accent px-3 py-1.5 text-xs cursor-pointer disabled:opacity-45"
                   >
-                    {runningBackup ? 'RUNNING...' : 'RUN SNAPSHOT'}
+                    {runningBackup ? 'Running…' : 'Run Snapshot'}
                   </button>
                 </div>
               </div>
 
               <div className="p-3 rounded-xl surface-alt border hairline flex items-center justify-between gap-2">
                 <div>
-                  <span className="font-extrabold block">.KOMA MIGRATION BUNDLE</span>
-                  <span className="text-[10px] ink-muted">EXPORT / IMPORT NODES, PROJECTS &amp; ROUTES</span>
+                  <span className="font-semibold block">KOMA Migration Bundle (.koma)</span>
+                  <span className="text-[11px] ink-muted">Export or import hosts, release projects &amp; routes</span>
                 </div>
                 <div className="flex items-center gap-1.5">
                   <input
@@ -636,40 +1074,40 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
                   <button
                     type="button"
                     onClick={() => importInputRef.current?.click()}
-                    className="btn-ghost px-2.5 py-1 text-[10px] cursor-pointer"
+                    className="btn-ghost px-2.5 py-1 text-xs cursor-pointer"
                   >
-                    IMPORT
+                    Import
                   </button>
                   <a
                     href={api.exportBundleUrl()}
                     download="koma-migration.koma.json"
-                    className="btn-primary px-2.5 py-1 text-[10px] cursor-pointer"
+                    className="btn-primary px-2.5 py-1 text-xs cursor-pointer"
                   >
-                    EXPORT
+                    Export
                   </a>
                 </div>
               </div>
 
               <div className="p-3 rounded-xl surface-alt border hairline space-y-2">
-                <span className="font-extrabold block">PRUNE TARGETS</span>
+                <span className="font-semibold block">Disk Cleanup</span>
                 <div className="divide-y divide-[var(--line)] border-t hairline">
                   {[
-                    ['JOURNALD LOGS', 'journalctl --vacuum-size=100M'],
-                    ['PODMAN IMAGES', 'podman image prune -f'],
-                    ['DOCKER IMAGES', 'docker image prune -f'],
-                    ['APT CACHE', 'apt-get clean'],
+                    ['Systemd journal logs', 'journalctl --vacuum-size=100M'],
+                    ['Unused Podman images', 'podman image prune -f'],
+                    ['Unused Docker images', 'docker image prune -f'],
+                    ['APT package cache', 'apt-get clean'],
                   ].map(([lbl, cmd]) => (
-                    <div key={lbl} className="py-1.5 flex items-center justify-between gap-2 text-[11px]">
+                    <div key={lbl} className="py-1.5 flex items-center justify-between gap-2 text-xs">
                       <div className="min-w-0">
-                        <span className="font-bold">{lbl}</span>
-                        <span className="text-[10px] ink-muted ml-2">{cmd}</span>
+                        <span className="font-medium">{lbl}</span>
+                        <span className="mono text-[11px] ink-muted ml-2">{cmd}</span>
                       </div>
                       <button
                         type="button"
                         onClick={() => runPrune(cmd, lbl)}
-                        className="btn-ghost w-16 py-0.5 text-center text-[10px] cursor-pointer shrink-0"
+                        className="btn-ghost px-2.5 py-0.5 text-xs cursor-pointer shrink-0"
                       >
-                        PRUNE
+                        Prune
                       </button>
                     </div>
                   ))}
@@ -678,16 +1116,16 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
 
               <div className="p-3 rounded-xl surface-alt border hairline space-y-2">
                 <div className="flex items-center justify-between">
-                  <span className="font-extrabold">/srv/backups ({backupFiles.length})</span>
+                  <span className="font-semibold mono text-xs">/srv/backups ({backupFiles.length})</span>
                   <button
                     type="button"
                     onClick={() => loadTabData('backup')}
-                    className="btn-ghost px-2.5 py-0.5 text-[10px] cursor-pointer"
+                    className="btn-ghost px-2.5 py-0.5 text-xs cursor-pointer"
                   >
-                    REFRESH
+                    Refresh
                   </button>
                 </div>
-                <div className="divide-y divide-[var(--line)] border-t hairline">
+                <div className="divide-y divide-[var(--line)] border-t hairline mono">
                   {isTabLoading && backupFiles.length === 0 ? (
                     [0, 1].map((i) => (
                       <div key={i} className="py-2">
@@ -695,7 +1133,7 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
                       </div>
                     ))
                   ) : backupFiles.length === 0 ? (
-                    <div className="py-4 text-center ink-muted text-[10px]">NO SNAPSHOTS IN /srv/backups</div>
+                    <div className="py-4 text-center ink-muted text-[11px]">No snapshots in /srv/backups</div>
                   ) : (
                     backupFiles.map((f, i) => (
                       <div key={i} className="py-1.5 text-[11px] truncate" title={f}>

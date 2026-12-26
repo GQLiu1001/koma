@@ -46,7 +46,7 @@ export default function App() {
   const [editingNode, setEditingNode] = useState<NodeItem | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [aiOpen, setAiOpen] = useState(false);
-  const [guardState, setGuardState] = useState<{ open: boolean; tab: GuardTab }>({ open: false, tab: 'alerts' });
+  const [guardState, setGuardState] = useState<{ open: boolean; tab: GuardTab }>({ open: false, tab: 'fail2ban' });
   const [certsOpen, setCertsOpen] = useState(false);
   const [logModal, setLogModal] = useState<{
     open: boolean;
@@ -172,7 +172,7 @@ export default function App() {
         }}
         onOpenPalette={() => setPaletteOpen(true)}
         onOpenAi={() => setAiOpen(true)}
-        onOpenGuard={() => setGuardState({ open: true, tab: 'alerts' })}
+        onOpenGuard={() => setGuardState({ open: true, tab: 'fail2ban' })}
         onToggleTheme={handleToggleTheme}
         toast={toast}
       />
