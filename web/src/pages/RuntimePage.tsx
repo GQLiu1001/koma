@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Folder } from 'lucide-react';
+import { ChevronRight, ExternalLink, Folder, Plus, RefreshCw } from 'lucide-react';
 import { api } from '../api/client';
 import { clearTask, startStreamingTask, useTask } from '../api/tasks';
 import { Modal } from '../components/Modal';
@@ -28,6 +28,17 @@ const RUN_PRESETS = [
   { key: 'uptime', name: 'uptime-kuma', img: 'louislam/uptime-kuma:1', port: '127.0.0.1:3001:3001', env: '' },
 ];
 
+function extractHostPorts(portsStr: string): number[] {
+  if (!portsStr || portsStr === '—') return [];
+  const matches = portsStr.matchAll(/(?::|\b)(\d{2,5})->/g);
+  const set = new Set<number>();
+  for (const m of matches) {
+    const n = parseInt(m[1], 10);
+    if (n > 0 && n <= 65535) set.add(n);
+  }
+  return Array.from(set);
+}
+
 function detectGuiPort(ports: string): number | null {
   for (const p of KNOWN_UI_PORTS) {
     if (new RegExp(`:${p}\\b`).test(ports || '')) return p;
@@ -47,6 +58,7 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
   const sig = nodeSignature(node);
   const cacheKey = `${sig}:${runtime}`;
   const cached = sig ? runtimeCache.get(cacheKey) : undefined;
+  const titleLabel = runtime === 'podman' ? 'Podman' : 'Docker';
 
   const [subTab, setSubTab] = useState<SubTab>('containers');
   const [status, setStatus] = useState<'idle' | 'loading' | 'ready' | 'missing' | 'error'>(
@@ -54,24 +66,25 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
   );
   const [errMsg, setErrMsg] = useState(cached?.errMsg || '');
   const [containers, setContainers] = useState<ContainerInfo[]>(cached?.containers || []);
+  const [expandedContainer, setExpandedContainer] = useState<string | null>(null);
+  const [inlineLog, setInlineLog] = useState<Record<string, string>>({});
   const [rawTabOut, setRawTabOut] = useState('');
   const [composeDirs, setComposeDirs] = useState<string[]>([]);
   const [busyOp, setBusyOp] = useState<string | null>(null);
   const [armedRmKey, setArmedRmKey] = useState<string | null>(null);
+
   const installTaskKey = `rt-install:${cacheKey}`;
   const installTask = useTask(installTaskKey);
   const installing = Boolean(installTask?.running);
   const installLog = installTask?.log || '';
   const installPreRef = useRef<HTMLPreElement>(null);
 
-  // Quick + RUN modal
   const [runOpen, setRunOpen] = useState(false);
   const [rName, setRName] = useState('redis7');
   const [rImg, setRImg] = useState('redis:7.4-alpine');
   const [rPort, setRPort] = useState('127.0.0.1:6379:6379');
   const [rEnv, setREnv] = useState('');
 
-  // + COMPOSE modal
   const [composeOpen, setComposeOpen] = useState(false);
   const [stackName, setStackName] = useState('web-stack');
   const [composeYaml, setComposeYaml] = useState(
@@ -137,7 +150,7 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
       );
       return;
     }
-    setRawTabOut('Loading...');
+    setRawTabOut('Loading…');
     const cmd =
       tab === 'images'
         ? `${runtime} images`
@@ -158,8 +171,8 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
 
   useEffect(() => {
     setArmedRmKey(null);
+    setExpandedContainer(null);
     setSubTab('containers');
-    // If an install is actively running in background for this node+runtime, stay on install view!
     if (installTask?.running) {
       setStatus('missing');
       return;
@@ -177,6 +190,22 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
     if (status === 'ready' && subTab !== 'containers') loadSubTab(subTab);
   }, [subTab, status, cacheKey]);
 
+  const toggleExpandContainer = async (name: string) => {
+    if (expandedContainer === name) {
+      setExpandedContainer(null);
+      return;
+    }
+    setExpandedContainer(name);
+    if (!node) return;
+    setInlineLog((m) => ({ ...m, [name]: 'Loading recent logs…' }));
+    try {
+      const res = await api.containerLogs(node.id, runtime, name, 25);
+      setInlineLog((m) => ({ ...m, [name]: res.logs.trim() || '(no log output)' }));
+    } catch (e) {
+      setInlineLog((m) => ({ ...m, [name]: `Error: ${String(e)}` }));
+    }
+  };
+
   const handleInstall = async () => {
     if (!node || installing) return;
     const reqNodeId = node.id;
@@ -184,10 +213,10 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
     await startStreamingTask({
       key: installTaskKey,
       tab: runtime,
-      label: `${runtime.toUpperCase()} · ${reqNodeId}`,
+      label: `Install ${titleLabel} · ${reqNodeId}`,
       nodeId: reqNodeId,
       command: INSTALL_CMDS[runtime],
-      headerLine: `$ ${INSTALL_CMDS[runtime]}\nStreaming live install output from ${reqNodeId}...\n\n`,
+      headerLine: `$ ${INSTALL_CMDS[runtime]}\nStreaming live installation on ${reqNodeId}…\n\n`,
       onFinish: async (res) => {
         if (res.exit_code === 0) {
           try {
@@ -202,9 +231,9 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
             runtimeCache.delete(reqKey);
           }
           clearTask(installTaskKey);
-          toast(`INSTALLED // ${runtime.toUpperCase()} ON ${reqNodeId.toUpperCase()}`);
+          toast(`Installed ${titleLabel} on ${reqNodeId}`);
         } else {
-          toast(`ERR // ${runtime.toUpperCase()} INSTALL FAILED`);
+          toast(`${titleLabel} installation failed`);
         }
       },
     });
@@ -224,14 +253,12 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
     setBusyOp(opKey);
     try {
       const res = await api.containerAction(node.id, runtime, name, act);
-      if (res.exit_code === 0) {
-        toast(`${runtime.toUpperCase()} ${act.toUpperCase()} // ${name}`);
-      } else {
-        toast(`ERR // ${(res.stderr || res.stdout || 'ACTION FAILED').trim().slice(0, 80)}`);
+      if (res.exit_code !== 0) {
+        toast(`Failed: ${(res.stderr || res.stdout || act).trim().slice(0, 80)}`);
       }
       await loadContainers(false);
     } catch (e) {
-      toast(`ERR // ${String(e)}`);
+      toast(`Failed: ${String(e)}`);
     } finally {
       setBusyOp(null);
     }
@@ -240,16 +267,14 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
   const launchGui = async (name: string, port: number, up: boolean) => {
     if (!node) return;
     if (!up) {
-      toast(`ERR // ${name.toUpperCase()} IS STOPPED`);
+      toast(`${name} is stopped`);
       return;
     }
-    toast(`OPENING SSH TUNNEL :${port}...`);
     try {
       const { url } = await api.openTunnel(node.id, port, port);
       window.open(url, '_blank', 'noopener');
-      toast(`SSH TUNNEL → ${url}`);
     } catch (e) {
-      toast(`ERR // ${String(e)}`);
+      toast(`Tunnel failed: ${String(e)}`);
     }
   };
 
@@ -266,19 +291,17 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
     if (!node) return;
     const cmd = buildRunCmd();
     setRunOpen(false);
-    toast(`RUNNING // ${rName}`);
     const res = await api.exec(node.id, cmd);
-    toast(res.exit_code === 0 ? `STARTED // ${rName}` : `ERR // ${(res.stderr || res.stdout).trim().slice(0, 70)}`);
+    if (res.exit_code !== 0) {
+      toast(`Failed: ${(res.stderr || res.stdout).trim().slice(0, 70)}`);
+    }
     loadContainers();
   };
 
   const deployComposeStack = async () => {
     if (!node || deployingCompose) return;
     const cleanStack = stackName.trim().replace(/[^a-zA-Z0-9._-]/g, '');
-    if (!cleanStack) {
-      toast('ERR // STACK NAME REQUIRED');
-      return;
-    }
+    if (!cleanStack) return;
     setDeployingCompose(true);
     try {
       const dir = `/srv/compose/${cleanStack}`;
@@ -291,15 +314,14 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
           : `cd '${dir}' && (docker compose up -d || docker-compose up -d)`;
       const res = await api.exec(node.id, composeCmd);
       if (res.exit_code === 0) {
-        toast(`COMPOSE UP // ${cleanStack}`);
         setComposeOpen(false);
         loadContainers(false);
         if (subTab === 'compose') loadSubTab('compose');
       } else {
-        toast(`ERR // ${(res.stderr || res.stdout).trim().slice(0, 80)}`);
+        toast(`Compose failed: ${(res.stderr || res.stdout).trim().slice(0, 80)}`);
       }
     } catch (e) {
-      toast(`ERR // ${String(e)}`);
+      toast(`Compose failed: ${String(e)}`);
     } finally {
       setDeployingCompose(false);
     }
@@ -313,17 +335,19 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
         ? `cd '${dir}' && (podman-compose ${op} || podman compose ${op})`
         : `cd '${dir}' && (docker compose ${op} || docker-compose ${op})`;
     const res = await api.exec(node.id, cmd);
-    toast(res.exit_code === 0 ? `COMPOSE ${op.toUpperCase()} // ${dir}` : `ERR // ${(res.stderr || res.stdout).trim().slice(0, 70)}`);
+    if (res.exit_code !== 0) {
+      toast(`Failed: ${(res.stderr || res.stdout).trim().slice(0, 70)}`);
+    }
     loadContainers(false);
   };
 
   if (!nodeId) {
     return (
       <section className="page-enter space-y-5">
-        <div className="flex flex-wrap items-center justify-between gap-4 border-b-2 strong-border pb-3 min-h-[52px]">
-          <h1 className="text-xl font-extrabold tracking-tight uppercase">{runtime}</h1>
+        <div className="flex items-center justify-between border-b hairline pb-3 min-h-[48px]">
+          <h1 className="text-lg font-bold tracking-tight">{titleLabel}</h1>
         </div>
-        <div className="panel-card p-8 text-center mono text-xs ink-muted">SELECT OR ADD AN SSH NODE FIRST</div>
+        <div className="panel-card p-10 text-center text-xs ink-muted">Connect an SSH host first</div>
       </section>
     );
   }
@@ -331,12 +355,9 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
   if (status === 'idle' || status === 'loading') {
     return (
       <section className="page-enter space-y-5">
-        <div className="flex flex-wrap items-center justify-between gap-4 border-b-2 strong-border pb-3 min-h-[52px]">
-          <h1 className="text-xl font-extrabold tracking-tight uppercase">{runtime}</h1>
-          <span className="mono text-[11px] font-bold ink-muted inline-flex items-center gap-1.5">
-            <span className="dot-live" />
-            CHECKING
-          </span>
+        <div className="flex items-center justify-between border-b hairline pb-3 min-h-[48px]">
+          <h1 className="text-lg font-bold tracking-tight">{titleLabel}</h1>
+          <span className="text-xs ink-muted">Checking…</span>
         </div>
         <div className="panel-card p-8 max-w-2xl mx-auto mt-4 space-y-5">
           <div className="flex items-center justify-between gap-4">
@@ -358,38 +379,38 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
   if (status === 'missing' || status === 'error') {
     return (
       <section className="page-enter space-y-5">
-        <div className="flex flex-wrap items-center justify-between gap-4 border-b-2 strong-border pb-3 min-h-[52px]">
-          <h1 className="text-xl font-extrabold tracking-tight uppercase">{runtime}</h1>
-          <span className="mono text-[11px] font-bold ink-muted inline-flex items-center gap-1.5">
-            <span className="dot-off" />
-            {status === 'missing' ? 'NOT INSTALLED' : 'SSH / DAEMON ERROR'}
+        <div className="flex items-center justify-between border-b hairline pb-3 min-h-[48px]">
+          <h1 className="text-lg font-bold tracking-tight">{titleLabel}</h1>
+          <span className="text-xs ink-muted inline-flex items-center gap-1.5">
+            <span className={status === 'error' ? 'dot-danger' : 'dot-off'} />
+            {status === 'missing' ? 'Not installed' : 'Connection error'}
           </span>
         </div>
 
-        <div className="panel-card p-8 max-w-2xl mx-auto mt-4 space-y-5 mono">
+        <div className="panel-card p-8 max-w-2xl mx-auto mt-4 space-y-5">
           <div className="flex items-center justify-between gap-4">
             <div>
-              <div className="text-lg font-extrabold tracking-tight uppercase">{runtime}</div>
+              <div className="text-base font-bold">{titleLabel}</div>
               <div className="text-xs ink-muted mt-1">
-                {status === 'missing' ? `NOT DETECTED ON ${nodeId.toUpperCase()}` : errMsg}
+                {status === 'missing' ? `Not installed on ${nodeId}` : errMsg}
               </div>
             </div>
             <div className="flex items-center gap-2 shrink-0">
               <button
                 type="button"
                 onClick={() => loadContainers(true)}
-                className="btn-ghost px-3 py-2 text-xs uppercase cursor-pointer"
+                className="btn-ghost px-3 py-2 text-xs cursor-pointer"
               >
-                RETRY
+                Retry
               </button>
               {status === 'missing' && (
                 <button
                   type="button"
                   disabled={installing}
                   onClick={handleInstall}
-                  className="btn-accent w-40 py-2 text-center text-xs uppercase cursor-pointer disabled:opacity-75"
+                  className="btn-accent w-40 py-2 text-center text-xs cursor-pointer disabled:opacity-80"
                 >
-                  {installing ? `INSTALLING · ${installTask?.elapsedSec ?? 0}S` : 'INSTALL'}
+                  {installing ? `Installing · ${installTask?.elapsedSec ?? 0}s` : `Install ${titleLabel}`}
                 </button>
               )}
             </div>
@@ -397,7 +418,7 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
 
           {status === 'missing' && !installLog && (
             <div
-              className="rounded-lg p-3.5 text-xs break-all"
+              className="rounded-lg p-3.5 mono text-xs break-all"
               style={{ background: 'var(--term-bg)', color: 'var(--term-ink)' }}
             >
               <span style={{ color: 'var(--accent)', fontWeight: 700 }}>$ </span>
@@ -408,7 +429,7 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
           {installLog && (
             <pre
               ref={installPreRef}
-              className="rounded-lg p-3.5 text-[11px] leading-5 max-h-72 overflow-y-auto whitespace-pre-wrap break-all"
+              className="rounded-lg p-3.5 mono text-[11px] leading-5 max-h-72 overflow-y-auto whitespace-pre-wrap break-all"
               style={{ background: 'var(--term-bg)', color: 'var(--term-ink)' }}
             >
               {installLog}
@@ -419,55 +440,60 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
     );
   }
 
-  const guiItems = containers
-    .map((c) => ({ ...c, guiPort: detectGuiPort(c.ports) }))
-    .filter((c): c is ContainerInfo & { guiPort: number } => c.guiPort !== null);
-  const guiLiveCnt = guiItems.filter((c) => c.up).length;
+  const upCount = containers.filter((c) => c.up).length;
 
   return (
     <section className="page-enter space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-4 border-b-2 strong-border pb-3 min-h-[52px]">
-        <h1 className="text-xl font-extrabold tracking-tight uppercase">{runtime}</h1>
-        <div className="flex items-center gap-2 mono text-xs">
-          <button
-            type="button"
-            onClick={handleRefresh}
-            className="btn-ghost w-24 py-1.5 text-center text-[11px] uppercase cursor-pointer"
-          >
-            REFRESH
-          </button>
+      <div className="flex flex-wrap items-center justify-between gap-4 border-b hairline pb-3 min-h-[48px]">
+        <div className="flex items-center gap-3">
+          <h1 className="text-lg font-bold tracking-tight">{titleLabel}</h1>
+          <span className="mono text-xs ink-muted">
+            {upCount} / {containers.length} running
+          </span>
+        </div>
+        <div className="flex items-center gap-2 text-xs">
           <button
             type="button"
             onClick={() => setComposeOpen(true)}
-            className="btn-ghost px-3 py-1.5 text-center text-[11px] uppercase cursor-pointer"
+            className="btn-ghost px-2.5 py-1.5 inline-flex items-center gap-1 cursor-pointer"
           >
-            + COMPOSE
+            <Plus size={12} />
+            <span>Compose</span>
           </button>
           <button
             type="button"
             onClick={() => setRunOpen(true)}
-            className="btn-accent w-24 py-1.5 text-center text-[11px] uppercase cursor-pointer"
+            className="btn-accent px-3 py-1.5 inline-flex items-center gap-1 cursor-pointer"
           >
-            + RUN
+            <Plus size={12} />
+            <span>Run</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleRefresh}
+            title="Refresh"
+            className="btn-ghost p-1.5 cursor-pointer"
+          >
+            <RefreshCw size={12} />
           </button>
         </div>
       </div>
 
-      <div className="grid grid-cols-2 sm:grid-cols-5 gap-1 p-1 rounded-xl border hairline surface mono text-xs w-full">
+      <div className="inline-flex items-center gap-1 p-1 rounded-lg border hairline surface text-xs">
         {(
           [
-            ['containers', `CONTAINERS (${containers.length})`],
-            ['compose', 'COMPOSE'],
-            ['images', 'IMAGES'],
-            ['networks', 'NETWORKS'],
-            ['volumes', 'VOLUMES'],
+            ['containers', `Containers (${containers.length})`],
+            ['compose', 'Compose'],
+            ['images', 'Images'],
+            ['networks', 'Networks'],
+            ['volumes', 'Volumes'],
           ] as const
         ).map(([k, lbl]) => (
           <button
             key={k}
             type="button"
             onClick={() => setSubTab(k)}
-            className={`${subTab === k ? 'btn-primary' : 'seg-off'} w-full py-2 text-center text-[11px] cursor-pointer`}
+            className={`${subTab === k ? 'btn-primary' : 'seg-off'} px-3 py-1 text-xs cursor-pointer`}
           >
             {lbl}
           </button>
@@ -475,155 +501,158 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
       </div>
 
       {subTab === 'containers' ? (
-        <div className="sub-anim space-y-4">
-          {guiItems.length > 0 && (
-            <div className="panel-card overflow-hidden mono text-xs">
-              <div className="px-4 py-2 border-b hairline surface-alt flex items-center justify-between">
-                <span className="text-[10px] font-extrabold tracking-[0.14em] uppercase accent">WEB UI</span>
-                <span className="text-[10px] font-bold ink-muted">
-                  {guiLiveCnt} / {guiItems.length} LIVE
-                </span>
-              </div>
-              <div className="p-2.5 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2 max-h-[132px] overflow-y-auto">
-                {guiItems.map((c) => (
-                  <button
-                    key={c.name}
-                    type="button"
-                    onClick={() => launchGui(c.name, c.guiPort, c.up)}
-                    title={`${c.name} · :${c.guiPort}`}
-                    className={`${c.up ? 'gui-pill' : 'gui-pill-off'} h-8 justify-between px-2.5 text-[11px] min-w-0 cursor-pointer`}
-                  >
-                    <span className="flex items-center gap-1.5 min-w-0">
-                      <span className={`${c.up ? 'dot-live' : 'dot-off'} shrink-0`} />
-                      <span className="truncate">{c.name}</span>
-                    </span>
-                    <span className="shrink-0 text-[10px] opacity-80">:{c.guiPort} ↗</span>
-                  </button>
-                ))}
-              </div>
+        <div className="sub-anim panel-card divide-y divide-[var(--line)]">
+          {containers.length === 0 ? (
+            <div className="py-12 text-center text-xs ink-muted">
+              No containers yet — click <b>+ Run</b> or <b>+ Compose</b> to start one.
             </div>
-          )}
+          ) : (
+            containers.map((c) => {
+              const guiPort = detectGuiPort(c.ports);
+              const hostPorts = extractHostPorts(c.ports);
+              const rmKey = `${cacheKey}:${c.name}`;
+              const expanded = expandedContainer === c.name;
 
-          <div className="panel-card overflow-hidden">
-            <table className="w-full table-fixed text-left border-collapse mono text-xs">
-              <thead>
-                <tr className="border-b hairline text-[10px] uppercase ink-muted surface-alt">
-                  <th className="py-2.5 px-3 font-bold w-[28%]">NAME</th>
-                  <th className="py-2.5 px-2.5 font-bold">IMAGE</th>
-                  <th className="py-2.5 px-2.5 font-bold hidden lg:table-cell w-[20%]">PORTS</th>
-                  <th className="py-2.5 px-2.5 font-bold w-[72px]">STATE</th>
-                  <th className="py-2.5 px-3 font-bold text-right w-[264px]">ACTION</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[var(--line)]">
-                {containers.length === 0 ? (
-                  <tr>
-                    <td colSpan={5} className="py-8 text-center ink-muted">
-                      NO CONTAINERS RUNNING — CLICK + RUN OR + COMPOSE TO LAUNCH ONE
-                    </td>
-                  </tr>
-                ) : (
-                  containers.map((c) => {
-                    const gp = detectGuiPort(c.ports);
-                    const rmKey = `${cacheKey}:${c.name}`;
-                    return (
-                      <tr
-                        key={c.name}
-                        className="hover:bg-[var(--surface-alt)]"
-                        style={gp && c.up ? { boxShadow: 'inset 3px 0 0 var(--accent)' } : undefined}
+              return (
+                <div key={c.name} className="group">
+                  <div className="px-4 py-3 flex items-center justify-between gap-3 hover:bg-[var(--surface-alt)] transition-colors">
+                    {/* Clickable left identity -> expands inline logs */}
+                    <button
+                      type="button"
+                      onClick={() => toggleExpandContainer(c.name)}
+                      className="flex items-center gap-3 min-w-0 flex-1 text-left cursor-pointer"
+                    >
+                      <ChevronRight
+                        size={13}
+                        className={`ink-muted shrink-0 transition-transform ${expanded ? 'rotate-90' : ''}`}
+                      />
+                      <span className={`${c.up ? 'dot-healthy' : 'dot-off'} shrink-0`} />
+                      <span className="font-semibold text-sm truncate" title={c.name}>
+                        {c.name}
+                      </span>
+                      <span className="mono text-xs ink-muted truncate hidden sm:inline" title={c.image}>
+                        {c.image}
+                      </span>
+                    </button>
+
+                    {/* Single consolidated Port / Web UI click target (no duplicates!) */}
+                    <div className="flex items-center gap-2 shrink-0 mono text-xs">
+                      {guiPort ? (
+                        <button
+                          type="button"
+                          onClick={() => launchGui(c.name, guiPort, c.up)}
+                          title={`Open Web UI over SSH tunnel (:${guiPort})`}
+                          className={`${c.up ? 'gui-pill' : 'gui-pill-off'} px-2 py-0.5 text-[11px] cursor-pointer`}
+                        >
+                          <span>:{guiPort}</span>
+                          <ExternalLink size={10} />
+                        </button>
+                      ) : hostPorts.length > 0 ? (
+                        <span className="ink-muted text-[11px]">
+                          {hostPorts.map((p) => `:${p}`).join(' ')}
+                        </span>
+                      ) : null}
+
+                      <span className="text-[11px] ink-muted w-24 text-right truncate hidden md:inline" title={c.status}>
+                        {c.status}
+                      </span>
+
+                      {/* Fixed-width hover-revealed actions (zero column jump!) */}
+                      <div
+                        className={`w-[186px] flex items-center justify-end gap-1 transition-opacity ${
+                          armedRmKey === rmKey || busyOp?.startsWith(`${cacheKey}:${c.name}:`)
+                            ? 'opacity-100'
+                            : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100'
+                        }`}
                       >
-                        <td className="py-2.5 px-3 font-bold overflow-hidden">
-                          <div className="flex items-center gap-1.5 min-w-0">
-                            <span className="truncate" title={c.name}>
-                              {c.name}
-                            </span>
-                            {gp && (
-                              <button
-                                type="button"
-                                onClick={() => launchGui(c.name, gp, c.up)}
-                                className={`${c.up ? 'gui-pill' : 'gui-pill-off'} text-[10px] px-1.5 py-0.5 shrink-0 cursor-pointer`}
-                              >
-                                UI :{gp} ↗
-                              </button>
-                            )}
-                          </div>
-                        </td>
-                        <td className="py-2.5 px-2.5 ink-soft truncate" title={c.image}>
-                          {c.image}
-                        </td>
-                        <td className="py-2.5 px-2.5 ink-muted hidden lg:table-cell truncate" title={c.ports}>
-                          {c.ports || '—'}
-                        </td>
-                        <td className="py-2.5 px-2.5 whitespace-nowrap">
-                          <span className="inline-flex items-center gap-1.5 font-bold">
-                            <span className={c.up ? 'dot-live' : 'dot-off'} />
-                            {c.up ? 'UP' : 'EXIT'}
-                          </span>
-                        </td>
-                        <td className="py-2.5 px-3 text-right whitespace-nowrap">
-                          <div className="inline-flex items-center justify-end gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                onOpenLogs(`${runtime.toUpperCase()} // ${nodeId}:${c.name}`, async (tail) => {
-                                  const d = await api.containerLogs(nodeId, runtime, c.name, tail);
-                                  return d.logs;
-                                })
-                              }
-                              className="btn-ghost w-12 py-1 text-center text-[10px] uppercase cursor-pointer"
-                            >
-                              LOGS
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busyOp === `${cacheKey}:${c.name}:restart`}
-                              onClick={() => handleAction(c.name, 'restart')}
-                              className="btn-ghost w-16 py-1 text-center text-[10px] uppercase cursor-pointer disabled:opacity-50"
-                            >
-                              {busyOp === `${cacheKey}:${c.name}:restart` ? '...' : 'RESTART'}
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busyOp === `${cacheKey}:${c.name}:${c.up ? 'stop' : 'start'}`}
-                              onClick={() => handleAction(c.name, c.up ? 'stop' : 'start')}
-                              className={`${c.up ? 'btn-ghost' : 'btn-accent'} w-14 py-1 text-center text-[10px] uppercase cursor-pointer disabled:opacity-50`}
-                            >
-                              {busyOp === `${cacheKey}:${c.name}:${c.up ? 'stop' : 'start'}`
-                                ? '...'
-                                : c.up
-                                  ? 'STOP'
-                                  : 'START'}
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busyOp === `${cacheKey}:${c.name}:rm`}
-                              onClick={() => handleAction(c.name, 'rm')}
-                              className={`${armedRmKey === rmKey ? 'btn-accent' : 'btn-ghost'} w-13 py-1 text-center text-[10px] uppercase cursor-pointer disabled:opacity-50`}
-                            >
-                              {busyOp === `${cacheKey}:${c.name}:rm` ? '...' : armedRmKey === rmKey ? 'SURE?' : 'RM'}
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
-          </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onOpenLogs(`${titleLabel} · ${c.name}`, async (tail) => {
+                              const d = await api.containerLogs(nodeId, runtime, c.name, tail);
+                              return d.logs;
+                            })
+                          }
+                          className="btn-ghost px-2 py-0.5 text-[11px] cursor-pointer"
+                        >
+                          Logs
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyOp === `${cacheKey}:${c.name}:restart`}
+                          onClick={() => handleAction(c.name, 'restart')}
+                          className="btn-ghost px-2 py-0.5 text-[11px] cursor-pointer disabled:opacity-50"
+                        >
+                          {busyOp === `${cacheKey}:${c.name}:restart` ? '…' : 'Restart'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyOp === `${cacheKey}:${c.name}:${c.up ? 'stop' : 'start'}`}
+                          onClick={() => handleAction(c.name, c.up ? 'stop' : 'start')}
+                          className="btn-ghost px-2 py-0.5 text-[11px] cursor-pointer disabled:opacity-50"
+                        >
+                          {busyOp === `${cacheKey}:${c.name}:${c.up ? 'stop' : 'start'}`
+                            ? '…'
+                            : c.up
+                              ? 'Stop'
+                              : 'Start'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyOp === `${cacheKey}:${c.name}:rm`}
+                          onClick={() => handleAction(c.name, 'rm')}
+                          className={`${
+                            armedRmKey === rmKey ? 'btn-danger' : 'btn-ghost text-danger'
+                          } px-2 py-0.5 text-[11px] cursor-pointer disabled:opacity-50`}
+                        >
+                          {busyOp === `${cacheKey}:${c.name}:rm` ? '…' : armedRmKey === rmKey ? 'Sure?' : '×'}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  {expanded && (
+                    <div className="px-9 pb-3.5 pt-1 surface-alt border-t hairline space-y-2 sub-anim">
+                      <div className="flex items-center justify-between text-[11px] ink-muted">
+                        <span className="mono">{c.image} · {c.ports || 'no published ports'}</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onOpenLogs(`${titleLabel} · ${c.name}`, async (tail) => {
+                              const d = await api.containerLogs(nodeId, runtime, c.name, tail);
+                              return d.logs;
+                            })
+                          }
+                          className="hover:ink underline cursor-pointer"
+                        >
+                          Open full log viewer →
+                        </button>
+                      </div>
+                      <pre
+                        className="p-3 rounded-lg mono text-[11px] leading-5 max-h-44 overflow-y-auto whitespace-pre-wrap break-all"
+                        style={{ background: 'var(--term-bg)', color: 'var(--term-ink)' }}
+                      >
+                        {inlineLog[c.name] || 'Loading…'}
+                      </pre>
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
         </div>
       ) : subTab === 'compose' ? (
-        <div className="sub-anim panel-card divide-y divide-[var(--line)] mono text-xs">
+        <div className="sub-anim panel-card divide-y divide-[var(--line)] text-xs">
           {composeDirs.length === 0 ? (
-            <div className="p-8 text-center ink-muted">
-              NO COMPOSE STACKS IN /srv/compose — CLICK + COMPOSE TO CREATE ONE
+            <div className="p-10 text-center ink-muted">
+              No Compose stacks in <code className="mono">/srv/compose</code> — click <b>+ Compose</b> to deploy one.
             </div>
           ) : (
             composeDirs.map((fp) => (
               <div key={fp} className="px-4 py-3 flex items-center justify-between gap-3">
                 <div className="flex items-center gap-2.5 min-w-0">
                   <Folder size={14} className="accent shrink-0" />
-                  <span className="font-bold truncate" title={fp}>
+                  <span className="mono font-semibold truncate" title={fp}>
                     {fp}
                   </span>
                 </div>
@@ -631,16 +660,16 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
                   <button
                     type="button"
                     onClick={() => actComposeFile(fp, 'up -d')}
-                    className="btn-accent px-2.5 py-1 text-[10px] uppercase cursor-pointer"
+                    className="btn-ghost px-2.5 py-1 text-xs cursor-pointer"
                   >
-                    UP -D
+                    Up
                   </button>
                   <button
                     type="button"
                     onClick={() => actComposeFile(fp, 'down')}
-                    className="btn-ghost px-2.5 py-1 text-[10px] uppercase cursor-pointer"
+                    className="btn-ghost px-2.5 py-1 text-xs text-danger cursor-pointer"
                   >
-                    DOWN
+                    Down
                   </button>
                 </div>
               </div>
@@ -658,8 +687,8 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
         </div>
       )}
 
-      <Modal open={runOpen} title={`${runtime.toUpperCase()} // QUICK RUN`} onClose={() => setRunOpen(false)}>
-        <div className="flex flex-col flex-1 min-h-0 gap-3 mono text-xs">
+      <Modal open={runOpen} title={`${titleLabel} · Quick Run`} onClose={() => setRunOpen(false)}>
+        <div className="flex flex-col flex-1 min-h-0 gap-3 text-xs">
           <div className="shrink-0 flex flex-wrap gap-1.5">
             {RUN_PRESETS.map((p) => (
               <button
@@ -671,7 +700,7 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
                   setRPort(p.port);
                   setREnv(p.env);
                 }}
-                className="btn-ghost px-2.5 py-1 text-[10px] uppercase cursor-pointer"
+                className="btn-ghost px-2.5 py-1 text-xs capitalize cursor-pointer"
               >
                 {p.key}
               </button>
@@ -680,43 +709,43 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
           <div className="flex-1 overflow-y-auto space-y-3 min-h-0">
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className="text-[10px] font-bold ink-muted block mb-1">NAME</label>
+                <label className="text-[11px] font-medium ink-muted block mb-1">Container Name</label>
                 <input
                   value={rName}
                   onChange={(e) => setRName(e.target.value)}
-                  className="w-full px-3 py-2 font-bold surface border hairline focus:outline-none focus:border-[var(--accent)]"
+                  className="w-full px-3 py-2 mono font-semibold surface border hairline focus:outline-none focus:border-[var(--accent)]"
                 />
               </div>
               <div>
-                <label className="text-[10px] font-bold ink-muted block mb-1">IMAGE</label>
+                <label className="text-[11px] font-medium ink-muted block mb-1">Image</label>
                 <input
                   value={rImg}
                   onChange={(e) => setRImg(e.target.value)}
-                  className="w-full px-3 py-2 font-bold surface border hairline focus:outline-none focus:border-[var(--accent)]"
+                  className="w-full px-3 py-2 mono font-semibold surface border hairline focus:outline-none focus:border-[var(--accent)]"
                 />
               </div>
             </div>
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className="text-[10px] font-bold ink-muted block mb-1">PORTS</label>
+                <label className="text-[11px] font-medium ink-muted block mb-1">Port Mapping</label>
                 <input
                   value={rPort}
                   onChange={(e) => setRPort(e.target.value)}
-                  className="w-full px-3 py-2 surface border hairline focus:outline-none focus:border-[var(--accent)]"
+                  className="w-full px-3 py-2 mono surface border hairline focus:outline-none focus:border-[var(--accent)]"
                 />
               </div>
               <div>
-                <label className="text-[10px] font-bold ink-muted block mb-1">ENV</label>
+                <label className="text-[11px] font-medium ink-muted block mb-1">Environment</label>
                 <input
                   value={rEnv}
                   onChange={(e) => setREnv(e.target.value)}
                   placeholder="KEY=VALUE"
-                  className="w-full px-3 py-2 surface border hairline focus:outline-none focus:border-[var(--accent)]"
+                  className="w-full px-3 py-2 mono surface border hairline focus:outline-none focus:border-[var(--accent)]"
                 />
               </div>
             </div>
             <pre
-              className="rounded-lg p-3 text-[11px] whitespace-pre-wrap break-all"
+              className="rounded-lg p-3 mono text-[11px] whitespace-pre-wrap break-all"
               style={{ background: 'var(--term-bg)', color: 'var(--term-ink)' }}
             >
               $ {buildRunCmd()}
@@ -726,48 +755,48 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
             <button
               type="button"
               onClick={() => setRunOpen(false)}
-              className="btn-ghost w-20 py-1.5 text-center cursor-pointer"
+              className="btn-ghost px-3 py-1.5 cursor-pointer"
             >
-              CANCEL
+              Cancel
             </button>
-            <button type="button" onClick={execQuickRun} className="btn-accent w-24 py-1.5 text-center cursor-pointer">
-              RUN
+            <button type="button" onClick={execQuickRun} className="btn-accent px-4 py-1.5 cursor-pointer">
+              Run
             </button>
           </div>
         </div>
       </Modal>
 
-      <Modal open={composeOpen} title={`${runtime.toUpperCase()} // NEW COMPOSE STACK`} onClose={() => setComposeOpen(false)}>
-        <div className="flex flex-col flex-1 min-h-0 gap-3 mono text-xs">
+      <Modal open={composeOpen} title={`${titleLabel} · New Compose Stack`} onClose={() => setComposeOpen(false)}>
+        <div className="flex flex-col flex-1 min-h-0 gap-3 text-xs">
           <div className="shrink-0">
-            <label className="text-[10px] font-bold ink-muted block mb-1">STACK FOLDER (/srv/compose/&lt;name&gt;)</label>
+            <label className="text-[11px] font-medium ink-muted block mb-1">Stack Directory (/srv/compose/&lt;name&gt;)</label>
             <input
               value={stackName}
               onChange={(e) => setStackName(e.target.value)}
               placeholder="web-stack"
-              className="w-full px-3 py-2 font-bold surface border hairline focus:outline-none focus:border-[var(--accent)]"
+              className="w-full px-3 py-2 mono font-semibold surface border hairline focus:outline-none focus:border-[var(--accent)]"
             />
           </div>
           <textarea
             value={composeYaml}
             onChange={(e) => setComposeYaml(e.target.value)}
-            className="flex-1 min-h-0 w-full p-3 surface-alt border hairline focus:outline-none focus:border-[var(--accent)] resize-none"
+            className="flex-1 min-h-0 w-full p-3 mono surface-alt border hairline focus:outline-none focus:border-[var(--accent)] resize-none"
           />
           <div className="shrink-0 flex justify-end gap-2 pt-2 border-t hairline">
             <button
               type="button"
               onClick={() => setComposeOpen(false)}
-              className="btn-ghost w-20 py-1.5 text-center cursor-pointer"
+              className="btn-ghost px-3 py-1.5 cursor-pointer"
             >
-              CANCEL
+              Cancel
             </button>
             <button
               type="button"
               disabled={deployingCompose}
               onClick={deployComposeStack}
-              className="btn-accent w-32 py-1.5 text-center cursor-pointer disabled:opacity-50"
+              className="btn-accent px-4 py-1.5 cursor-pointer disabled:opacity-50"
             >
-              {deployingCompose ? 'DEPLOYING...' : 'DEPLOY STACK'}
+              {deployingCompose ? 'Deploying…' : 'Deploy Stack'}
             </button>
           </div>
         </div>

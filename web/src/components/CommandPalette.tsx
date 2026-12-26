@@ -29,16 +29,16 @@ interface CommandPaletteProps {
 }
 
 const TAB_LIST: { id: TabId; label: string; shortcut: string }[] = [
-  { id: 'node', label: 'NODE', shortcut: '⌘1' },
-  { id: 'services', label: 'SERVICES', shortcut: '⌘2' },
-  { id: 'podman', label: 'PODMAN', shortcut: '⌘3' },
-  { id: 'docker', label: 'DOCKER', shortcut: '⌘4' },
-  { id: 'release', label: 'RELEASE', shortcut: '⌘5' },
-  { id: 'deploy', label: 'DEPLOY', shortcut: '⌘6' },
-  { id: 'proxy', label: 'PROXY', shortcut: '⌘7' },
+  { id: 'node', label: 'Node', shortcut: '⌘1' },
+  { id: 'services', label: 'Services', shortcut: '⌘2' },
+  { id: 'podman', label: 'Podman', shortcut: '⌘3' },
+  { id: 'docker', label: 'Docker', shortcut: '⌘4' },
+  { id: 'release', label: 'Release', shortcut: '⌘5' },
+  { id: 'deploy', label: 'Deploy', shortcut: '⌘6' },
+  { id: 'proxy', label: 'Proxy', shortcut: '⌘7' },
   { id: 'sftp', label: 'SFTP', shortcut: '⌘8' },
-  { id: 'store', label: 'STORE', shortcut: '⌘9' },
-  { id: 'shell', label: 'SHELL', shortcut: '⌘0' },
+  { id: 'store', label: 'Store', shortcut: '⌘9' },
+  { id: 'shell', label: 'Shell', shortcut: '⌘0' },
 ];
 
 export function CommandPalette({
@@ -85,13 +85,13 @@ export function CommandPalette({
     }
 
     list.push(
-      { id: 'act:add-node', group: 'ACTIONS', label: 'ADD / IMPORT SSH NODE', run: onOpenAddNode },
-      { id: 'act:ai', group: 'ACTIONS', label: 'AI // MCP GATEWAY & APPROVALS', run: onOpenAi },
-      { id: 'act:fw', group: 'ACTIONS', label: 'GUARD // FIREWALL (UFW)', run: () => onOpenGuard('firewall') },
-      { id: 'act:auth', group: 'ACTIONS', label: 'GUARD // SSH AUTH LOGS', run: () => onOpenGuard('auth') },
-      { id: 'act:alerts', group: 'ACTIONS', label: 'GUARD // ALERTS & BACKUP', run: () => onOpenGuard('alerts') },
-      { id: 'act:certs', group: 'ACTIONS', label: 'PROXY // SSL CERTIFICATES', run: onOpenCerts },
-      { id: 'act:theme', group: 'ACTIONS', label: 'TOGGLE DARK / LIGHT THEME', run: onToggleTheme },
+      { id: 'act:add-node', group: 'Actions', label: 'Add or import SSH host', run: onOpenAddNode },
+      { id: 'act:ai', group: 'Actions', label: 'AI MCP gateway & approvals', run: onOpenAi },
+      { id: 'act:fw', group: 'Actions', label: 'Firewall rules (UFW)', run: () => onOpenGuard('firewall') },
+      { id: 'act:auth', group: 'Actions', label: 'SSH login & brute-force logs', run: () => onOpenGuard('auth') },
+      { id: 'act:alerts', group: 'Actions', label: 'Alerts & server snapshots', run: () => onOpenGuard('alerts') },
+      { id: 'act:certs', group: 'Actions', label: 'TLS certificates & DNS-01', run: onOpenCerts },
+      { id: 'act:theme', group: 'Actions', label: 'Toggle dark / light theme', run: onToggleTheme },
     );
 
     return list;

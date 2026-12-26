@@ -10,7 +10,7 @@ import { CertsModal } from './modals/CertsModal';
 import { GuardModal, type GuardTab } from './modals/GuardModal';
 import { DeployPage } from './pages/DeployPage';
 import { NodePage } from './pages/NodePage';
-import { ProxyPage } from './pages/ProxyPage';
+import { ProxyPage, type ProxyEngine } from './pages/ProxyPage';
 import { ReleasePage } from './pages/ReleasePage';
 import { RuntimePage } from './pages/RuntimePage';
 import { ServicesPage } from './pages/ServicesPage';
@@ -39,7 +39,7 @@ export default function App() {
   const [currentNodeId, setCurrentNodeId] = useState('');
   const [version, setVersion] = useState('0.1.0');
   const [pendingApprovals, setPendingApprovals] = useState(0);
-  const [proxyEngine, setProxyEngine] = useState<'caddy' | 'nginx'>('caddy');
+  const [proxyEngine, setProxyEngine] = useState<ProxyEngine>('caddy');
   const [obsidian, setObsidian] = useState(() => document.documentElement.classList.contains('obsidian'));
 
   const [addNodeOpen, setAddNodeOpen] = useState(false);
@@ -294,7 +294,7 @@ export default function App() {
       <CertsModal
         open={certsOpen}
         nodeId={currentNodeId}
-        engine={proxyEngine}
+        engine={proxyEngine === 'nginx' ? 'nginx' : 'caddy'}
         onClose={() => setCertsOpen(false)}
         toast={toast}
       />

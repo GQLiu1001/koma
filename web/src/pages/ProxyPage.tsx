@@ -1,8 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
+import { ArrowRight, Copy, Globe, KeyRound, Lock, Plus, RefreshCw, ShieldCheck, Terminal } from 'lucide-react';
 import { api } from '../api/client';
 import { clearTask, startStreamingTask, useTask } from '../api/tasks';
 import { Modal } from '../components/Modal';
 import { nodeSignature, type NodeItem } from '../types/koma';
+
+export type ProxyEngine = 'caddy' | 'nginx' | 'singbox';
 
 interface RouteRow {
   host: string;
@@ -10,10 +13,20 @@ interface RouteRow {
   https: boolean;
 }
 
+interface RealityMeta {
+  port: number;
+  sni: string;
+  uuid: string;
+  public_key: string;
+  short_id: string;
+  bbr: boolean;
+  running: boolean;
+}
+
 interface ProxyPageProps {
   node: NodeItem | null;
-  engine: 'caddy' | 'nginx';
-  onChangeEngine: (eng: 'caddy' | 'nginx') => void;
+  engine: ProxyEngine;
+  onChangeEngine: (eng: ProxyEngine) => void;
   onOpenCerts: () => void;
   toast: (msg: string) => void;
 }
@@ -25,7 +38,78 @@ const INSTALL_CMDS: Record<'caddy' | 'nginx', string> = {
     'DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y nginx && systemctl enable --now nginx',
 };
 
-type ProxyCacheEntry = { status: 'ready' | 'missing' | 'error'; raw: string; ver: string; err: string };
+const SNI_PRESETS = ['www.apple.com', 'www.microsoft.com', 'dl.google.com', 'www.cloudflare.com'];
+
+function buildSingboxProvisionScript(port: number, sni: string): string {
+  const safePort = Math.max(1, Math.min(65535, port || 443));
+  const safeSni = sni.replace(/[^a-zA-Z0-9.-]/g, '') || 'www.apple.com';
+  return [
+    'set -e',
+    'echo "[1/4] Enabling Linux TCP BBR congestion control..."',
+    'mkdir -p /etc/sysctl.d',
+    'printf "net.core.default_qdisc=fq\\nnet.ipv4.tcp_congestion_control=bbr\\n" > /etc/sysctl.d/99-koma-bbr.conf',
+    'sysctl --system >/dev/null 2>&1 || true',
+    'if ! command -v sing-box >/dev/null 2>&1; then',
+    '  echo "[2/4] Installing official sing-box package..."',
+    '  curl -fsSL https://sing-box.app/install.sh | sh',
+    'else',
+    '  echo "[2/4] sing-box already installed ($(sing-box version | head -n1))"',
+    'fi',
+    'echo "[3/4] Generating VLESS + Reality x25519 keys & UUID..."',
+    'UUID=$(sing-box generate uuid)',
+    'KP=$(sing-box generate reality-keypair)',
+    'PRIV=$(echo "$KP" | awk "/PrivateKey:/ {print \\$2}")',
+    'PUB=$(echo "$KP" | awk "/PublicKey:/ {print \\$2}")',
+    'SID=$(sing-box generate rand --hex 8)',
+    'mkdir -p /etc/sing-box',
+    `cat > /etc/sing-box/config.json <<EOF
+{
+  "log": { "level": "warn", "timestamp": true },
+  "inbounds": [
+    {
+      "type": "vless",
+      "tag": "vless-reality-in",
+      "listen": "::",
+      "listen_port": ${safePort},
+      "users": [
+        { "uuid": "$UUID", "flow": "xtls-rprx-vision" }
+      ],
+      "tls": {
+        "enabled": true,
+        "server_name": "${safeSni}",
+        "reality": {
+          "enabled": true,
+          "handshake": { "server": "${safeSni}", "server_port": 443 },
+          "private_key": "$PRIV",
+          "short_id": ["$SID"]
+        }
+      }
+    }
+  ],
+  "outbounds": [
+    { "type": "direct", "tag": "direct" }
+  ]
+}
+EOF`,
+    `cat > /etc/sing-box/koma-client.json <<EOF
+{"port":${safePort},"sni":"${safeSni}","uuid":"$UUID","public_key":"$PUB","short_id":"$SID"}
+EOF`,
+    'chmod 600 /etc/sing-box/config.json /etc/sing-box/koma-client.json',
+    'sing-box check -c /etc/sing-box/config.json',
+    `if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then ufw allow ${safePort}/tcp >/dev/null 2>&1 || true; fi`,
+    'echo "[4/4] Starting sing-box systemd service..."',
+    'systemctl enable --now sing-box && systemctl restart sing-box',
+    'echo "DONE: VLESS + Reality is live!"',
+  ].join('\n');
+}
+
+type ProxyCacheEntry = {
+  status: 'ready' | 'missing' | 'error';
+  raw: string;
+  ver: string;
+  err: string;
+  reality?: RealityMeta | null;
+};
 const proxyCache = new Map<string, ProxyCacheEntry>();
 let persistedRoutesMap: Record<string, RouteRow[]> | null = null;
 
@@ -41,10 +125,17 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
   );
   const [ver, setVer] = useState(hit?.ver || '');
   const [errMsg, setErrMsg] = useState(hit?.err || '');
+  const [realityMeta, setRealityMeta] = useState<RealityMeta | null>(hit?.reality ?? null);
   const [routesMap, setRoutesMap] = useState<Record<string, RouteRow[]>>(persistedRoutesMap ?? {});
   const routes = routesMap[stateKey] ?? [];
   const [remoteRaw, setRemoteRaw] = useState(hit?.raw || '');
   const [applying, setApplying] = useState(false);
+  const [rawConfigOpen, setRawConfigOpen] = useState(false);
+
+  // Sing-box Reality setup state
+  const [sbPort, setSbPort] = useState('443');
+  const [sbSni, setSbSni] = useState('www.apple.com');
+
   const installTaskKey = `proxy-install:${cacheKey}`;
   const installTask = useTask(installTaskKey);
   const installing = Boolean(installTask?.running);
@@ -77,14 +168,13 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
     return () => window.removeEventListener('focus', onFocus);
   }, []);
 
-  // Atomic per-(nodeId:engine) patch so multi-window edits never clobber other nodes!
   const saveRoutesForKey = async (nextList: RouteRow[]) => {
     try {
       const res = await api.patchState<Record<string, RouteRow[]>>('proxy_routes', stateKey, nextList);
       persistedRoutesMap = res.value;
       setRoutesMap(res.value);
     } catch {
-      toast('ERR // SAVE ROUTES FAILED');
+      toast('Failed to save routes');
     }
   };
 
@@ -100,14 +190,17 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
       setRemoteRaw(c.raw);
       setVer(c.ver);
       setErrMsg(c.err);
+      setRealityMeta(c.reality ?? null);
     } else {
       setStatus('loading');
     }
 
     const checkCmd =
-      engine === 'caddy'
-        ? 'if command -v caddy >/dev/null 2>&1; then echo "OK:$(caddy version | head -n1)"; cat /etc/caddy/Caddyfile /etc/caddy/conf.d/*.caddy 2>/dev/null || true; else echo "MISSING"; fi'
-        : 'if command -v nginx >/dev/null 2>&1; then echo "OK:$(nginx -v 2>&1)"; cat /etc/nginx/conf.d/*.conf /etc/nginx/sites-enabled/* 2>/dev/null || true; else echo "MISSING"; fi';
+      engine === 'singbox'
+        ? 'if command -v sing-box >/dev/null 2>&1 && [ -f /etc/sing-box/koma-client.json ]; then echo "OK:$(sing-box version | head -n1)"; echo "ACTIVE:$(systemctl is-active sing-box 2>/dev/null || echo inactive)"; echo "BBR:$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo cubic)"; cat /etc/sing-box/koma-client.json; else echo "MISSING"; fi'
+        : engine === 'caddy'
+          ? 'if command -v caddy >/dev/null 2>&1; then echo "OK:$(caddy version | head -n1)"; cat /etc/caddy/Caddyfile /etc/caddy/conf.d/*.caddy 2>/dev/null || true; else echo "MISSING"; fi'
+          : 'if command -v nginx >/dev/null 2>&1; then echo "OK:$(nginx -v 2>&1)"; cat /etc/nginx/conf.d/*.conf /etc/nginx/sites-enabled/* 2>/dev/null || true; else echo "MISSING"; fi';
 
     try {
       const res = await api.exec(node.id, checkCmd);
@@ -123,20 +216,48 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
       const first = (lines[0] || '').trim();
       if (first.startsWith('OK:')) {
         const version = first.slice(3).trim();
-        const raw = lines.slice(1).join('\n').trim();
-        proxyCache.set(reqCacheKey, { status: 'ready', raw, ver: version, err: '' });
-        setVer(version);
-        setRemoteRaw(raw);
-        setErrMsg('');
-        setStatus('ready');
+        if (engine === 'singbox') {
+          const activeLine = lines.find((l) => l.startsWith('ACTIVE:')) || '';
+          const bbrLine = lines.find((l) => l.startsWith('BBR:')) || '';
+          const jsonLine = lines.find((l) => l.trim().startsWith('{')) || '{}';
+          const parsed = JSON.parse(jsonLine) as {
+            port?: number;
+            sni?: string;
+            uuid?: string;
+            public_key?: string;
+            short_id?: string;
+          };
+          const meta: RealityMeta = {
+            port: parsed.port || 443,
+            sni: parsed.sni || 'www.apple.com',
+            uuid: parsed.uuid || '',
+            public_key: parsed.public_key || '',
+            short_id: parsed.short_id || '',
+            bbr: bbrLine.includes('bbr'),
+            running: activeLine.trim() === 'ACTIVE:active',
+          };
+          proxyCache.set(reqCacheKey, { status: 'ready', raw: jsonLine, ver: version, err: '', reality: meta });
+          setVer(version);
+          setRealityMeta(meta);
+          setErrMsg('');
+          setStatus('ready');
+        } else {
+          const raw = lines.slice(1).join('\n').trim();
+          proxyCache.set(reqCacheKey, { status: 'ready', raw, ver: version, err: '' });
+          setVer(version);
+          setRemoteRaw(raw);
+          setErrMsg('');
+          setStatus('ready');
+        }
       } else if (first === 'MISSING') {
         proxyCache.set(reqCacheKey, { status: 'missing', raw: '', ver: '', err: '' });
         setVer('');
         setRemoteRaw('');
+        setRealityMeta(null);
         setErrMsg('');
         setStatus('missing');
       } else {
-        const err = res.stderr.trim() || 'Probe returned unexpected output';
+        const err = res.stderr.trim() || 'Unexpected probe output';
         proxyCache.set(reqCacheKey, { status: 'error', raw: '', ver: '', err });
         setErrMsg(err);
         setStatus('error');
@@ -162,26 +283,41 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
     if (!node || installing) return;
     const reqNodeId = node.id;
     const reqCacheKey = cacheKey;
+    const cmd =
+      engine === 'singbox'
+        ? buildSingboxProvisionScript(parseInt(sbPort, 10) || 443, sbSni)
+        : INSTALL_CMDS[engine];
+    const labelName = engine === 'singbox' ? 'Sing-box Reality' : engine === 'caddy' ? 'Caddy' : 'Nginx';
+
     await startStreamingTask({
       key: installTaskKey,
       tab: 'proxy',
-      label: `${engine.toUpperCase()} · ${reqNodeId}`,
+      label: `${labelName} · ${reqNodeId}`,
       nodeId: reqNodeId,
-      command: INSTALL_CMDS[engine],
-      headerLine: `$ ${INSTALL_CMDS[engine]}\nStreaming live install output from ${reqNodeId}...\n\n`,
+      command: cmd,
+      headerLine: `Provisioning ${labelName} on ${reqNodeId}…\n\n`,
       onFinish: async (res) => {
         if (res.exit_code === 0) {
           proxyCache.delete(reqCacheKey);
           clearTask(installTaskKey);
-          toast(`INSTALLED // ${engine.toUpperCase()} ON ${reqNodeId.toUpperCase()}`);
+          toast(`${labelName} ready on ${reqNodeId}`);
           if (activeKeyRef.current === reqCacheKey) {
             probeEngine(true);
           }
         } else {
-          toast(`ERR // ${engine.toUpperCase()} INSTALL FAILED`);
+          toast(`${labelName} setup failed`);
         }
       },
     });
+  };
+
+  const copyToClipboard = async (text: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast(`Copied ${label}`);
+    } catch {
+      toast('Clipboard permission denied');
+    }
   };
 
   const generated = routes
@@ -193,14 +329,13 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
     .join('\n\n');
 
   const targetConfPath = engine === 'nginx' ? '/etc/nginx/conf.d/koma-routes.conf' : '/etc/caddy/Caddyfile';
-  const previewText = routes.length > 0 ? `#AGED_ROUTES (${targetConfPath})\n${generated}` : remoteRaw || '# Empty configuration';
+  const previewText = routes.length > 0 ? generated : remoteRaw || '# Empty configuration';
 
   const applyAndReload = async () => {
-    if (!node || applying) return;
+    if (!node || applying || engine === 'singbox') return;
     setApplying(true);
     try {
       if (routes.length > 0) {
-        // Backup existing file, upload atomically, validate config, reload, or rollback on validation error!
         await api.exec(node.id, `cp -f '${targetConfPath}' '${targetConfPath}.koma.bak' 2>/dev/null || true`);
         const file = new File([generated + '\n'], 'proxy.conf', { type: 'text/plain' });
         await api.uploadFile(node.id, targetConfPath, file);
@@ -212,10 +347,10 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
 
         const res = await api.exec(node.id, validateAndReload);
         if (res.exit_code === 0) {
-          toast(`APPLIED & RELOADED // ${engine.toUpperCase()}`);
+          toast(`Applied & reloaded ${engine}`);
           await probeEngine(false);
         } else {
-          toast(`ERR // VALIDATION FAILED (ROLLED BACK): ${(res.stdout || res.stderr).trim().slice(0, 80)}`);
+          toast(`Validation failed (rolled back): ${(res.stdout || res.stderr).trim().slice(0, 80)}`);
         }
       } else {
         const cmd =
@@ -223,14 +358,10 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
             ? 'nginx -t && systemctl reload nginx'
             : 'systemctl reload caddy || caddy reload --config /etc/caddy/Caddyfile';
         const res = await api.exec(node.id, cmd);
-        toast(
-          res.exit_code === 0
-            ? `${engine.toUpperCase()} RELOADED`
-            : `ERR // ${(res.stderr || res.stdout).trim().slice(0, 70)}`,
-        );
+        toast(res.exit_code === 0 ? `Reloaded ${engine}` : `Reload failed: ${(res.stderr || res.stdout).trim().slice(0, 70)}`);
       }
     } catch (e) {
-      toast(`ERR // ${String(e)}`);
+      toast(`Failed: ${String(e)}`);
     } finally {
       setApplying(false);
     }
@@ -243,63 +374,86 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
     await saveRoutesForKey([...routes, { host: cleanHost, upstream: cleanUp, https }]);
     setHost('');
     setAddOpen(false);
-    toast(`DRAFT ADDED — CLICK APPLY & RELOAD TO PUSH TO ${nodeId.toUpperCase()}`);
   };
 
   const headerBar = (
-    <div className="flex flex-wrap items-center justify-between gap-4 border-b-2 strong-border pb-3 min-h-[52px]">
-      <div className="flex items-center gap-3">
-        <h1 className="text-xl font-extrabold tracking-tight uppercase">PROXY</h1>
-        <div className="inline-flex items-center gap-1 p-1 rounded-lg border hairline surface mono text-xs">
-          <button
-            type="button"
-            onClick={() => onChangeEngine('caddy')}
-            className={`w-20 py-1 text-center text-[11px] cursor-pointer ${engine === 'caddy' ? 'btn-primary' : 'seg-off'}`}
-          >
-            CADDY
-          </button>
-          <button
-            type="button"
-            onClick={() => onChangeEngine('nginx')}
-            className={`w-20 py-1 text-center text-[11px] cursor-pointer ${engine === 'nginx' ? 'btn-primary' : 'seg-off'}`}
-          >
-            NGINX
-          </button>
+    <div className="flex flex-wrap items-center justify-between gap-4 border-b hairline pb-3 min-h-[48px]">
+      <div className="flex items-center gap-3 flex-wrap">
+        <h1 className="text-lg font-bold tracking-tight">Proxy</h1>
+        <div className="inline-flex items-center gap-1 p-1 rounded-lg border hairline surface text-xs">
+          {(
+            [
+              ['caddy', 'Caddy'],
+              ['nginx', 'Nginx'],
+              ['singbox', 'Sing-box Reality'],
+            ] as const
+          ).map(([k, lbl]) => (
+            <button
+              key={k}
+              type="button"
+              onClick={() => onChangeEngine(k)}
+              className={`px-3 py-1 text-xs cursor-pointer ${engine === k ? 'btn-primary' : 'seg-off'}`}
+            >
+              {lbl}
+            </button>
+          ))}
         </div>
         {status === 'ready' && ver && (
-          <span className="hidden sm:inline mono text-[11px] font-bold ink-muted truncate max-w-44" title={ver}>
+          <span className="hidden sm:inline mono text-[11px] ink-muted truncate max-w-48" title={ver}>
             {ver}
           </span>
         )}
       </div>
-      {status === 'ready' ? (
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => probeEngine(false)}
-            className="btn-ghost w-20 py-1.5 text-center text-xs mono uppercase cursor-pointer"
-          >
-            PULL
-          </button>
+
+      {status === 'ready' && engine !== 'singbox' ? (
+        <div className="flex items-center gap-2 text-xs">
           <button
             type="button"
             onClick={onOpenCerts}
-            className="btn-ghost w-24 py-1.5 text-center text-xs mono tracking-[0.12em] uppercase cursor-pointer"
+            className="btn-ghost px-3 py-1.5 cursor-pointer"
           >
-            CERTS
+            Certificates
           </button>
           <button
             type="button"
             onClick={() => setAddOpen(true)}
-            className="btn-accent w-24 py-1.5 text-center text-xs mono tracking-[0.12em] uppercase cursor-pointer"
+            className="btn-ghost px-3 py-1.5 inline-flex items-center gap-1 cursor-pointer"
           >
-            + ROUTE
+            <Plus size={12} />
+            <span>Route</span>
+          </button>
+          <button
+            type="button"
+            disabled={applying}
+            onClick={applyAndReload}
+            className={`${routes.length > 0 ? 'btn-accent' : 'btn-ghost'} px-3 py-1.5 cursor-pointer disabled:opacity-50`}
+          >
+            {applying ? 'Applying…' : routes.length > 0 ? 'Apply & Reload' : 'Reload'}
+          </button>
+          <button
+            type="button"
+            onClick={() => probeEngine(false)}
+            title="Refresh from server"
+            className="btn-ghost p-1.5 cursor-pointer"
+          >
+            <RefreshCw size={12} />
+          </button>
+        </div>
+      ) : status === 'ready' && engine === 'singbox' ? (
+        <div className="flex items-center gap-2 text-xs">
+          <button
+            type="button"
+            onClick={() => probeEngine(true)}
+            className="btn-ghost px-2.5 py-1.5 inline-flex items-center gap-1 cursor-pointer"
+          >
+            <RefreshCw size={12} />
+            <span>Refresh</span>
           </button>
         </div>
       ) : (
-        <span className="mono text-[11px] font-bold ink-muted inline-flex items-center gap-1.5">
-          <span className={status === 'loading' ? 'dot-live' : 'dot-off'} />
-          {status === 'loading' ? 'CHECKING' : status === 'error' ? 'SSH ERROR' : 'NOT INSTALLED'}
+        <span className="text-xs ink-muted inline-flex items-center gap-1.5">
+          <span className={status === 'loading' ? 'dot-focus' : status === 'error' ? 'dot-danger' : 'dot-off'} />
+          {status === 'loading' ? 'Checking…' : status === 'error' ? 'SSH error' : 'Not configured'}
         </span>
       )}
     </div>
@@ -309,7 +463,7 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
     return (
       <section className="page-enter space-y-5">
         {headerBar}
-        <div className="panel-card p-8 text-center mono text-xs ink-muted">SELECT OR ADD AN SSH NODE FIRST</div>
+        <div className="panel-card p-10 text-center text-xs ink-muted">Connect an SSH host first</div>
       </section>
     );
   }
@@ -321,55 +475,248 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
         <div className="panel-card p-8 max-w-2xl mx-auto mt-4 space-y-5">
           <div className="flex items-center justify-between gap-4">
             <div className="space-y-2">
-              <span className="skel block h-5 w-24" />
-              <span className="skel block h-3.5 w-48" />
+              <span className="skel block h-5 w-32" />
+              <span className="skel block h-3.5 w-52" />
             </div>
-            <div className="flex items-center gap-2">
-              <span className="skel h-9 w-20" />
-              <span className="skel h-9 w-32" />
-            </div>
+            <span className="skel h-9 w-36" />
           </div>
-          <span className="skel block h-12 w-full rounded-lg" />
+          <span className="skel block h-16 w-full rounded-lg" />
         </div>
       </section>
     );
   }
 
-  if (status === 'missing' || status === 'error') {
-    return (
-      <section className="page-enter space-y-5">
-        {headerBar}
-        <div className="panel-card p-8 max-w-2xl mx-auto mt-4 space-y-5 mono">
-          <div className="flex items-center justify-between gap-4">
-            <div>
-              <div className="text-lg font-extrabold tracking-tight uppercase">{engine}</div>
-              <div className="text-xs ink-muted mt-1">
-                {status === 'missing' ? `NOT DETECTED ON ${nodeId.toUpperCase()}` : errMsg}
+  // ---------- SING-BOX VLESS + REALITY + BBR OVERSEAS TUNNEL MODE ----------
+  if (engine === 'singbox') {
+    if (status === 'missing' || status === 'error' || !realityMeta) {
+      return (
+        <section className="page-enter space-y-5">
+          {headerBar}
+          <div className="panel-card p-6 max-w-2xl mx-auto mt-2 space-y-5 text-xs">
+            <div className="flex items-start justify-between gap-4">
+              <div className="space-y-1">
+                <div className="text-base font-bold flex items-center gap-2">
+                  <Globe size={16} className="accent" />
+                  <span>Sing-box · VLESS + Reality + TCP BBR</span>
+                </div>
+                <div className="ink-muted leading-relaxed">
+                  {status === 'error'
+                    ? errMsg
+                    : 'Agentless 1-click encrypted outbound tunnel for overseas VPS hosts. No domain name, no certificate setup, and zero web admin panel exposed on the server.'}
+                </div>
               </div>
             </div>
-            <div className="flex items-center gap-2 shrink-0">
+
+            {status === 'missing' && (
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
+                <div>
+                  <label className="text-[11px] font-medium ink-muted block mb-1">Listen Port</label>
+                  <input
+                    value={sbPort}
+                    onChange={(e) => setSbPort(e.target.value)}
+                    placeholder="443"
+                    className="w-full px-3 py-2 mono font-semibold surface-alt border hairline focus:outline-none focus:border-[var(--accent)]"
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="text-[11px] font-medium ink-muted block mb-1">TLS Handshake Camouflage SNI</label>
+                  <div className="flex gap-2">
+                    <input
+                      value={sbSni}
+                      onChange={(e) => setSbSni(e.target.value)}
+                      className="flex-1 px-3 py-2 mono font-semibold surface-alt border hairline focus:outline-none focus:border-[var(--accent)]"
+                    />
+                  </div>
+                  <div className="flex flex-wrap gap-1.5 mt-2">
+                    {SNI_PRESETS.map((s) => (
+                      <button
+                        key={s}
+                        type="button"
+                        onClick={() => setSbSni(s)}
+                        className={`px-2 py-0.5 rounded text-[10px] mono border cursor-pointer ${
+                          sbSni === s ? 'strong-border font-bold' : 'hairline ink-muted'
+                        }`}
+                      >
+                        {s}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t hairline">
               <button
                 type="button"
                 onClick={() => probeEngine(true)}
-                className="btn-ghost px-3 py-2 text-xs uppercase cursor-pointer"
+                className="btn-ghost px-3 py-2 cursor-pointer"
               >
-                RETRY
+                Retry Probe
               </button>
               {status === 'missing' && (
                 <button
                   type="button"
                   disabled={installing}
                   onClick={handleInstall}
-                  className="btn-accent w-40 py-2 text-center text-xs uppercase cursor-pointer disabled:opacity-75"
+                  className="btn-accent px-4 py-2 cursor-pointer disabled:opacity-80"
                 >
-                  {installing ? `INSTALLING · ${installTask?.elapsedSec ?? 0}S` : 'INSTALL'}
+                  {installing ? `Provisioning · ${installTask?.elapsedSec ?? 0}s` : 'Provision Reality + BBR'}
+                </button>
+              )}
+            </div>
+
+            {installLog && (
+              <pre
+                className="rounded-lg p-3.5 mono text-[11px] leading-5 max-h-64 overflow-y-auto whitespace-pre-wrap break-all"
+                style={{ background: 'var(--term-bg)', color: 'var(--term-ink)' }}
+              >
+                {installLog}
+              </pre>
+            )}
+          </div>
+        </section>
+      );
+    }
+
+    const serverHost = node?.host || '';
+    const tagLabel = encodeURIComponent(`${nodeId}-reality`);
+    const vlessUri = `vless://${realityMeta.uuid}@${serverHost}:${realityMeta.port}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${realityMeta.sni}&fp=chrome&pbk=${realityMeta.public_key}&sid=${realityMeta.short_id}&type=tcp&headerType=none#${tagLabel}`;
+
+    const clashYaml = [
+      `proxies:`,
+      `  - name: "${nodeId}-reality"`,
+      `    type: vless`,
+      `    server: ${serverHost}`,
+      `    port: ${realityMeta.port}`,
+      `    uuid: ${realityMeta.uuid}`,
+      `    network: tcp`,
+      `    udp: true`,
+      `    tls: true`,
+      `    flow: xtls-rprx-vision`,
+      `    servername: ${realityMeta.sni}`,
+      `    client-fingerprint: chrome`,
+      `    reality-opts:`,
+      `      public-key: ${realityMeta.public_key}`,
+      `      short-id: "${realityMeta.short_id}"`,
+    ].join('\n');
+
+    return (
+      <section className="page-enter space-y-5">
+        {headerBar}
+
+        <div className="panel-card topology-canvas p-6 space-y-5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-center gap-3">
+              <span className={realityMeta.running ? 'dot-healthy' : 'dot-danger'} />
+              <div>
+                <div className="text-sm font-bold flex items-center gap-2">
+                  <span>VLESS + xtls-rprx-vision + Reality</span>
+                  {realityMeta.bbr && (
+                    <span className="px-2 py-0.5 rounded bg-ok-soft text-[10px] mono font-semibold">
+                      TCP BBR
+                    </span>
+                  )}
+                </div>
+                <div className="mono text-[11px] ink-muted mt-0.5">
+                  {serverHost}:{realityMeta.port}  ·  SNI {realityMeta.sni}  ·  ShortID {realityMeta.short_id}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => copyToClipboard(vlessUri, 'vless:// link')}
+                className="btn-accent px-3 py-1.5 inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Copy size={12} />
+                <span>Copy vless:// Link</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => copyToClipboard(clashYaml, 'Clash Meta YAML')}
+                className="btn-ghost px-3 py-1.5 inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Copy size={12} />
+                <span>Copy Clash YAML</span>
+              </button>
+              <button
+                type="button"
+                disabled={installing}
+                onClick={() => {
+                  setSbPort(String(realityMeta.port));
+                  setSbSni(realityMeta.sni);
+                  handleInstall();
+                }}
+                title="Regenerate UUID, Reality x25519 keys & ShortID"
+                className="btn-ghost px-2.5 py-1.5 inline-flex items-center gap-1 cursor-pointer"
+              >
+                <KeyRound size={12} />
+                <span>{installing ? 'Rotating…' : 'Rotate Keys'}</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div className="p-3.5 rounded-xl surface border hairline space-y-1.5">
+              <div className="text-[11px] font-medium ink-muted flex items-center gap-1.5">
+                <ShieldCheck size={12} className="text-ok" />
+                <span>Shadowrocket / v2rayNG / NekoBox / Hiddify URI</span>
+              </div>
+              <div className="mono text-[11px] break-all select-all p-2 rounded surface-alt border hairline">
+                {vlessUri}
+              </div>
+            </div>
+
+            <div className="p-3.5 rounded-xl surface border hairline space-y-1.5">
+              <div className="text-[11px] font-medium ink-muted">Clash Verge Rev / Mihomo / Stash Snippet</div>
+              <pre className="mono text-[10.5px] leading-4 select-all p-2 rounded surface-alt border hairline overflow-x-auto">
+                {clashYaml}
+              </pre>
+            </div>
+          </div>
+        </div>
+      </section>
+    );
+  }
+
+  // ---------- CADDY / NGINX MISSING OR ERROR ----------
+  if (status === 'missing' || status === 'error') {
+    const label = engine === 'caddy' ? 'Caddy' : 'Nginx';
+    return (
+      <section className="page-enter space-y-5">
+        {headerBar}
+        <div className="panel-card p-8 max-w-2xl mx-auto mt-4 space-y-5">
+          <div className="flex items-center justify-between gap-4">
+            <div>
+              <div className="text-base font-bold">{label}</div>
+              <div className="text-xs ink-muted mt-1">
+                {status === 'missing' ? `Not installed on ${nodeId}` : errMsg}
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => probeEngine(true)}
+                className="btn-ghost px-3 py-2 text-xs cursor-pointer"
+              >
+                Retry
+              </button>
+              {status === 'missing' && (
+                <button
+                  type="button"
+                  disabled={installing}
+                  onClick={handleInstall}
+                  className="btn-accent w-40 py-2 text-center text-xs cursor-pointer disabled:opacity-80"
+                >
+                  {installing ? `Installing · ${installTask?.elapsedSec ?? 0}s` : `Install ${label}`}
                 </button>
               )}
             </div>
           </div>
-          {status === 'missing' && (
+          {status === 'missing' && !installLog && (
             <div
-              className="rounded-lg p-3.5 text-xs break-all"
+              className="rounded-lg p-3.5 mono text-xs break-all"
               style={{ background: 'var(--term-bg)', color: 'var(--term-ink)' }}
             >
               <span style={{ color: 'var(--accent)', fontWeight: 700 }}>$ </span>
@@ -378,7 +725,7 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
           )}
           {installLog && (
             <pre
-              className="rounded-lg p-3.5 text-[11px] leading-5 max-h-56 overflow-y-auto whitespace-pre-wrap break-all"
+              className="rounded-lg p-3.5 mono text-[11px] leading-5 max-h-64 overflow-y-auto whitespace-pre-wrap break-all"
               style={{ background: 'var(--term-bg)', color: 'var(--term-ink)' }}
             >
               {installLog}
@@ -389,127 +736,129 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
     );
   }
 
+  // ---------- CADDY / NGINX VISUAL CONNECTION TOPOLOGY ----------
   return (
-    <section className="page-enter space-y-5">
+    <section className="page-enter space-y-4">
       {headerBar}
 
-      <div className="panel-card overflow-hidden">
-        <table className="w-full table-fixed text-left border-collapse mono text-xs">
-          <thead>
-            <tr className="border-b hairline text-[10px] uppercase ink-muted surface-alt">
-              <th className="py-2.5 px-3 font-bold w-[30%]">HOST</th>
-              <th className="py-2.5 px-3 font-bold">UPSTREAM</th>
-              <th className="py-2.5 px-3 font-bold hidden sm:table-cell w-[124px]">TLS</th>
-              <th className="py-2.5 px-3 font-bold text-right w-[100px]">OP</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-[var(--line)]">
-            {routes.length === 0 ? (
-              <tr>
-                <td colSpan={4} className="py-6 text-center ink-muted">
-                  NO STAGED ROUTES — SHOWING LIVE SERVER CONFIG BELOW
-                </td>
-              </tr>
-            ) : (
-              routes.map((r, idx) => (
-                <tr key={`${r.host}-${idx}`} className="hover:bg-[var(--surface-alt)]">
-                  <td className="py-2.5 px-3 font-bold truncate" title={r.host}>
-                    {r.host}
-                  </td>
-                  <td className="py-2.5 px-3 ink-soft truncate" title={r.upstream}>
-                    {r.upstream}
-                  </td>
-                  <td className="py-2.5 px-3 font-bold hidden sm:table-cell">
-                    <span className="inline-flex items-center gap-1.5">
-                      <span className={r.https && engine === 'caddy' ? 'dot-live' : 'dot-off'} />
-                      {r.https && engine === 'caddy' ? 'AUTO HTTPS' : 'HTTP :80'}
-                    </span>
-                  </td>
-                  <td className="py-2.5 px-3 text-right">
-                    <button
-                      type="button"
-                      onClick={() => saveRoutesForKey(routes.filter((_, i) => i !== idx))}
-                      className="btn-ghost w-14 py-1 text-center text-[11px] uppercase cursor-pointer"
-                    >
-                      DEL
-                    </button>
-                  </td>
-                </tr>
-              ))
-            )}
-          </tbody>
-        </table>
+      {/* Visual Domain -> Proxy -> Upstream Connection Rows */}
+      <div className="panel-card divide-y divide-[var(--line)] text-xs">
+        {routes.length === 0 ? (
+          <div className="py-10 px-6 text-center space-y-2">
+            <div className="font-medium">No staged visual routes</div>
+            <div className="ink-muted">
+              Click <b>+ Route</b> to map a domain to a local container port, or inspect the live server configuration below.
+            </div>
+          </div>
+        ) : (
+          routes.map((r, idx) => (
+            <div key={`${r.host}-${idx}`} className="px-4 py-3 flex items-center justify-between gap-3 group hover:bg-[var(--surface-alt)]">
+              <div className="flex items-center gap-3 min-w-0 flex-1 mono">
+                <span className="inline-flex items-center gap-1.5 font-semibold truncate">
+                  {r.https && engine === 'caddy' ? (
+                    <Lock size={12} className="text-ok shrink-0" />
+                  ) : (
+                    <Globe size={12} className="ink-muted shrink-0" />
+                  )}
+                  <span>{r.host}</span>
+                </span>
+                <ArrowRight size={13} className="ink-muted shrink-0" />
+                <span className="px-2 py-0.5 rounded surface-alt border hairline text-[11px] capitalize shrink-0">
+                  {engine}
+                </span>
+                <ArrowRight size={13} className="ink-muted shrink-0" />
+                <span className="ink-soft truncate">{r.upstream}</span>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => saveRoutesForKey(routes.filter((_, i) => i !== idx))}
+                className="btn-ghost px-2 py-0.5 text-[11px] text-danger opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity cursor-pointer"
+              >
+                Remove
+              </button>
+            </div>
+          ))
+        )}
       </div>
 
-      <div
-        className="border strong-border rounded-xl overflow-hidden"
-        style={{ background: 'var(--term-bg)', color: 'var(--term-ink)' }}
-      >
-        <div className="px-4 py-2 border-b border-white/10 flex items-center justify-between gap-3 mono text-[11px]">
-          <span className="font-bold truncate" style={{ color: 'var(--term-muted)' }}>
-            {routes.length > 0 ? `STAGED → ${targetConfPath}` : engine === 'nginx' ? '/etc/nginx/conf.d/*.conf' : '/etc/caddy/Caddyfile'}
-          </span>
-          <div className="flex items-center gap-3 shrink-0">
+      {/* Collapsible Server Configuration Drawer */}
+      <div className="panel-card overflow-hidden text-xs">
+        <div className="px-4 py-2.5 flex items-center justify-between surface-alt border-b hairline">
+          <button
+            type="button"
+            onClick={() => setRawConfigOpen((v) => !v)}
+            className="inline-flex items-center gap-2 font-medium cursor-pointer"
+          >
+            <Terminal size={12} className="ink-muted" />
+            <span className="mono text-[11px]">
+              {routes.length > 0 ? `Staged → ${targetConfPath}` : targetConfPath}
+            </span>
+          </button>
+          <div className="flex items-center gap-3">
             {routes.length > 0 && (
               <button
                 type="button"
                 onClick={() => saveRoutesForKey([])}
-                className="font-bold hover:underline cursor-pointer"
-                style={{ color: 'var(--term-muted)' }}
+                className="text-[11px] ink-muted hover:ink cursor-pointer"
               >
-                CLEAR STAGED
+                Discard staged
               </button>
             )}
             <button
               type="button"
-              disabled={applying}
-              onClick={applyAndReload}
-              className="font-bold accent underline cursor-pointer disabled:opacity-50"
+              onClick={() => setRawConfigOpen((v) => !v)}
+              className="text-[11px] ink-muted hover:ink cursor-pointer"
             >
-              {applying ? 'APPLYING...' : routes.length > 0 ? 'APPLY & RELOAD' : 'RELOAD'}
+              {rawConfigOpen || routes.length > 0 ? 'Hide' : 'Inspect config'}
             </button>
           </div>
         </div>
-        <pre className="p-4 mono text-xs leading-6 h-72 overflow-y-auto whitespace-pre-wrap break-all">
-          {previewText}
-        </pre>
+        {(rawConfigOpen || routes.length > 0) && (
+          <pre
+            className="p-4 mono text-xs leading-6 max-h-72 overflow-y-auto whitespace-pre-wrap break-all"
+            style={{ background: 'var(--term-bg)', color: 'var(--term-ink)' }}
+          >
+            {previewText}
+          </pre>
+        )}
       </div>
 
-      <Modal open={addOpen} title="ROUTE // NEW" compact onClose={() => setAddOpen(false)}>
-        <div className="space-y-4 mono text-xs">
+      <Modal open={addOpen} title="New Reverse Proxy Route" compact onClose={() => setAddOpen(false)}>
+        <div className="space-y-4 text-xs">
           <div>
-            <label className="text-[10px] font-bold ink-muted block mb-1">DOMAIN</label>
+            <label className="text-[11px] font-medium ink-muted block mb-1">Domain</label>
             <input
               value={host}
               onChange={(e) => setHost(e.target.value)}
               placeholder="api.example.com"
-              className="w-full px-3 py-2 font-bold surface border hairline focus:outline-none focus:border-[var(--accent)]"
+              className="w-full px-3 py-2 mono font-semibold surface border hairline focus:outline-none focus:border-[var(--accent)]"
             />
           </div>
           <div>
-            <label className="text-[10px] font-bold ink-muted block mb-1">UPSTREAM</label>
+            <label className="text-[11px] font-medium ink-muted block mb-1">Target Upstream</label>
             <input
               value={upstream}
               onChange={(e) => setUpstream(e.target.value)}
-              className="w-full px-3 py-2 surface border hairline focus:outline-none focus:border-[var(--accent)]"
+              className="w-full px-3 py-2 mono surface border hairline focus:outline-none focus:border-[var(--accent)]"
             />
           </div>
           {engine === 'caddy' && (
             <label className="flex items-center gap-2 cursor-pointer">
               <input type="checkbox" checked={https} onChange={(e) => setHttps(e.target.checked)} />
-              <span className="font-bold">AUTO HTTPS (CADDY ACME)</span>
+              <span className="font-medium">Automatic HTTPS (Let&apos;s Encrypt / ZeroSSL)</span>
             </label>
           )}
           <div className="flex justify-end gap-2 pt-3 border-t hairline">
             <button
               type="button"
               onClick={() => setAddOpen(false)}
-              className="btn-ghost w-20 py-1.5 text-center cursor-pointer"
+              className="btn-ghost px-3 py-1.5 cursor-pointer"
             >
-              CANCEL
+              Cancel
             </button>
-            <button type="button" onClick={saveRoute} className="btn-accent w-24 py-1.5 text-center cursor-pointer">
-              STAGE
+            <button type="button" onClick={saveRoute} className="btn-accent px-4 py-1.5 cursor-pointer">
+              Add Route
             </button>
           </div>
         </div>

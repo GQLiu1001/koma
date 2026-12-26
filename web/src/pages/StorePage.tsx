@@ -246,8 +246,8 @@ export function StorePage({ node, toast }: StorePageProps) {
 
   return (
     <section className="page-enter space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-4 border-b-2 strong-border pb-3 min-h-[52px]">
-        <h1 className="text-xl font-extrabold tracking-tight uppercase">STORE</h1>
+      <div className="flex flex-wrap items-center justify-between gap-4 border-b hairline pb-3 min-h-[48px]">
+        <h1 className="text-lg font-bold tracking-tight">Store</h1>
         <div className="flex flex-wrap items-center gap-2 mono text-xs">
           <input
             value={query}

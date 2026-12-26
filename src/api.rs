@@ -587,7 +587,7 @@ async fn api_exec_stream(
 fn async_stream_from_rx(
     rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
 ) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> + use<> {
-    let mut owned = std::mem::replace(rx, tokio::sync::mpsc::channel(1).1);
+    let owned = std::mem::replace(rx, tokio::sync::mpsc::channel(1).1);
     futures_util::stream::unfold(owned, |mut r| async move {
         r.recv().await.map(|chunk| (Ok(Bytes::from(chunk)), r))
     })

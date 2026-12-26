@@ -254,9 +254,9 @@ export function SftpPage({ node, toast }: SftpPageProps) {
       }}
       onDrop={handleDrop}
     >
-      <div className="flex flex-wrap items-center justify-between gap-4 border-b-2 strong-border pb-3 min-h-[52px]">
+      <div className="flex flex-wrap items-center justify-between gap-4 border-b hairline pb-3 min-h-[48px]">
         <div className="flex items-center gap-3 min-w-0 flex-1">
-          <h1 className="text-xl font-extrabold tracking-tight uppercase shrink-0">SFTP</h1>
+          <h1 className="text-lg font-bold tracking-tight shrink-0">SFTP</h1>
 
           {editingPath ? (
             <div className="flex items-center gap-1.5 mono text-xs">

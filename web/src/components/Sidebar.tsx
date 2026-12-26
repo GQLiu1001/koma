@@ -1,14 +1,14 @@
 import { useLayoutEffect, useRef } from 'react';
 import {
-  ArrowRight,
+  Activity,
+  ArrowLeftRight,
   Box,
-  CheckCircle2,
   Container,
-  Download,
   Folder,
   GitBranch,
   Hexagon,
-  LayoutGrid,
+  Layers,
+  Rocket,
   Terminal,
 } from 'lucide-react';
 import type { TabId } from '../types/koma';
@@ -18,30 +18,30 @@ interface SidebarProps {
   onSelectTab: (tab: TabId) => void;
 }
 
-const GROUPS: { title: string; items: { id: TabId; label: string; icon: typeof LayoutGrid }[] }[] = [
+const GROUPS: { title: string; items: { id: TabId; label: string; icon: typeof Activity }[] }[] = [
   {
-    title: 'HOST',
+    title: 'Host',
     items: [
-      { id: 'node', label: 'NODE', icon: LayoutGrid },
-      { id: 'services', label: 'SERVICES', icon: CheckCircle2 },
-      { id: 'podman', label: 'PODMAN', icon: Hexagon },
-      { id: 'docker', label: 'DOCKER', icon: Container },
+      { id: 'node', label: 'Node', icon: Activity },
+      { id: 'services', label: 'Services', icon: Layers },
+      { id: 'podman', label: 'Podman', icon: Hexagon },
+      { id: 'docker', label: 'Docker', icon: Container },
     ],
   },
   {
-    title: 'SHIP',
+    title: 'Delivery',
     items: [
-      { id: 'release', label: 'RELEASE', icon: GitBranch },
-      { id: 'deploy', label: 'DEPLOY', icon: Download },
-      { id: 'proxy', label: 'PROXY', icon: ArrowRight },
+      { id: 'release', label: 'Release', icon: GitBranch },
+      { id: 'deploy', label: 'Deploy', icon: Rocket },
+      { id: 'proxy', label: 'Proxy', icon: ArrowLeftRight },
     ],
   },
   {
-    title: 'TOOLS',
+    title: 'Workspace',
     items: [
       { id: 'sftp', label: 'SFTP', icon: Folder },
-      { id: 'store', label: 'STORE', icon: Box },
-      { id: 'shell', label: 'SHELL', icon: Terminal },
+      { id: 'store', label: 'Store', icon: Box },
+      { id: 'shell', label: 'Shell', icon: Terminal },
     ],
   },
 ];
@@ -75,8 +75,8 @@ export function Sidebar({ activeTab, onSelectTab }: SidebarProps) {
         {GROUPS.map((g, gi) => (
           <div key={g.title} className="contents md:block">
             <div
-              className={`hidden md:block mono text-[9px] font-bold tracking-[0.18em] ink-muted px-4 ${
-                gi === 0 ? 'pt-0.5 pb-1' : 'pt-3 pb-1 mt-1 border-t hairline'
+              className={`hidden md:block text-[10px] font-medium tracking-wide ink-muted px-4 ${
+                gi === 0 ? 'pt-0.5 pb-1' : 'pt-3 pb-1 mt-1.5 border-t hairline'
               }`}
             >
               {g.title}
@@ -89,9 +89,9 @@ export function Sidebar({ activeTab, onSelectTab }: SidebarProps) {
                 onClick={() => onSelectTab(id)}
                 className={`nav-item ${
                   activeTab === id ? 'active' : ''
-                } w-auto md:w-full flex items-center gap-2.5 px-3 md:px-4 py-2 text-xs mono tracking-[0.14em] uppercase whitespace-nowrap cursor-pointer`}
+                } w-auto md:w-full flex items-center gap-2.5 px-3 md:px-4 py-2 text-[13px] whitespace-nowrap cursor-pointer`}
               >
-                <Icon size={14} strokeWidth={2} className="shrink-0" />
+                <Icon size={14} strokeWidth={1.85} className="shrink-0" />
                 {label}
               </button>
             ))}

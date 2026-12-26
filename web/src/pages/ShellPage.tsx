@@ -147,9 +147,9 @@ export function ShellPage({ node, toast }: ShellPageProps) {
 
   return (
     <section className="page-enter space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-4 border-b-2 strong-border pb-3 min-h-[52px]">
+      <div className="flex flex-wrap items-center justify-between gap-4 border-b hairline pb-3 min-h-[48px]">
         <div className="flex items-center gap-3 min-w-0">
-          <h1 className="text-xl font-extrabold tracking-tight uppercase shrink-0">SHELL</h1>
+          <h1 className="text-lg font-bold tracking-tight shrink-0">Shell</h1>
           <span className="mono text-xs ink-muted truncate">
             {node ? `${node.id} · ${node.user}@${node.host}:${node.port}` : 'NO NODE'}
           </span>
