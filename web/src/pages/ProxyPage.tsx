@@ -113,6 +113,117 @@ type ProxyCacheEntry = {
 const proxyCache = new Map<string, ProxyCacheEntry>();
 let persistedRoutesMap: Record<string, RouteRow[]> | null = null;
 
+export function clearProxyCache() {
+  proxyCache.clear();
+}
+
+interface LiveRouteRow {
+  host: string;
+  upstream: string;
+  https: boolean;
+  sourceFile: string;
+  managedByRelease: boolean;
+}
+
+function parseLiveRoutes(raw: string, engine: 'caddy' | 'nginx'): LiveRouteRow[] {
+  if (!raw.trim()) return [];
+  const results: LiveRouteRow[] = [];
+  const seen = new Set<string>();
+
+  const sections: { file: string; body: string }[] = [];
+  const markerRe = /^# --- (.+?) ---$/gm;
+  let lastIdx = 0;
+  let lastFile = engine === 'caddy' ? '/etc/caddy/Caddyfile' : '/etc/nginx/nginx.conf';
+  let m: RegExpExecArray | null;
+  while ((m = markerRe.exec(raw)) !== null) {
+    if (m.index > lastIdx) {
+      sections.push({ file: lastFile, body: raw.slice(lastIdx, m.index) });
+    }
+    lastFile = m[1].trim();
+    lastIdx = m.index + m[0].length;
+  }
+  if (lastIdx < raw.length) {
+    sections.push({ file: lastFile, body: raw.slice(lastIdx) });
+  }
+
+  for (const sec of sections) {
+    const baseName = sec.file.split('/').pop() || sec.file;
+    const cleaned = sec.body
+      .split('\n')
+      .map((line) => line.replace(/^\s*#.*$/, ''))
+      .join('\n');
+
+    if (engine === 'caddy') {
+      const managedByRelease = /^koma-.+\.caddy$/i.test(baseName);
+      const blockRe = /([^\s{#][^\n{#]*?)\s*\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}/g;
+      let bm: RegExpExecArray | null;
+      while ((bm = blockRe.exec(cleaned)) !== null) {
+        const rawLabel = bm[1].trim();
+        const body = bm[2];
+        const rp = body.match(/reverse_proxy\s+([^\s;#\n}]+)/);
+        if (!rp) continue;
+        const upstream = rp[1].trim().replace(/^https?:\/\//i, '');
+        for (const part of rawLabel.split(',')) {
+          const site = part.trim();
+          if (!site || site.startsWith('(')) continue;
+          const isHttpOnly =
+            /^http:\/\//i.test(site) ||
+            site.startsWith(':') ||
+            site === 'localhost' ||
+            /^\d{1,3}(\.\d{1,3}){3}(:\d+)?$/.test(site) ||
+            !site.includes('.');
+          const displayHost = site.replace(/^https?:\/\//i, '');
+          const key = `${displayHost}->${upstream}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            results.push({
+              host: displayHost,
+              upstream,
+              https: !isHttpOnly,
+              sourceFile: baseName,
+              managedByRelease,
+            });
+          }
+        }
+      }
+    } else {
+      const managedByRelease = /^koma-(?!routes\.conf$).+\.conf$/i.test(baseName);
+      const serverRe = /server\s*\{([\s\S]*?\n\s*\})/g;
+      let sm: RegExpExecArray | null;
+      const candidates = cleaned.includes('server {') || cleaned.includes('server{')
+        ? (() => {
+            const blocks: string[] = [];
+            while ((sm = serverRe.exec(cleaned + '\n')) !== null) blocks.push(sm[1]);
+            return blocks.length > 0 ? blocks : [cleaned];
+          })()
+        : [];
+      for (const blk of candidates) {
+        const sn = blk.match(/server_name\s+([^;]+);/);
+        const pp = blk.match(/proxy_pass\s+https?:\/\/([^;\s/]+)[^;]*;/);
+        if (!sn || !pp) continue;
+        const isHttps = /listen\s+[^\n;]*443/.test(blk);
+        const upstream = pp[1].trim();
+        for (const h of sn[1].trim().split(/\s+/)) {
+          if (!h || h === '_') continue;
+          const key = `${h}->${upstream}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            results.push({
+              host: h,
+              upstream,
+              https: isHttps,
+              sourceFile: baseName,
+              managedByRelease,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  return results;
+}
+
 export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: ProxyPageProps) {
   const nodeId = node?.id || '';
   const sig = nodeSignature(node);
@@ -210,8 +321,8 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
       engine === 'singbox'
         ? 'if command -v sing-box >/dev/null 2>&1 && [ -f /etc/sing-box/koma-client.json ]; then echo "OK:$(sing-box version | head -n1)"; echo "ACTIVE:$(systemctl is-active sing-box 2>/dev/null || echo inactive)"; echo "BBR:$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo cubic)"; cat /etc/sing-box/koma-client.json; else echo "MISSING"; fi'
         : engine === 'caddy'
-          ? 'if command -v caddy >/dev/null 2>&1; then echo "OK:$(caddy version | head -n1)"; cat /etc/caddy/Caddyfile /etc/caddy/conf.d/*.caddy 2>/dev/null || true; else echo "MISSING"; fi'
-          : 'if command -v nginx >/dev/null 2>&1; then echo "OK:$(nginx -v 2>&1)"; cat /etc/nginx/conf.d/*.conf /etc/nginx/sites-enabled/* 2>/dev/null || true; else echo "MISSING"; fi';
+          ? 'if command -v caddy >/dev/null 2>&1; then echo "OK:$(caddy version | head -n1)"; for f in /etc/caddy/Caddyfile /etc/caddy/conf.d/*.caddy; do [ -f "$f" ] && echo "# --- $f ---" && cat "$f"; done; else echo "MISSING"; fi'
+          : 'if command -v nginx >/dev/null 2>&1; then echo "OK:$(nginx -v 2>&1)"; for f in /etc/nginx/conf.d/*.conf /etc/nginx/sites-enabled/*; do [ -f "$f" ] && echo "# --- $f ---" && cat "$f"; done; else echo "MISSING"; fi';
 
     try {
       const res = await api.exec(node.id, checkCmd);
@@ -340,7 +451,11 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
     .join('\n\n');
 
   const targetConfPath = engine === 'nginx' ? '/etc/nginx/conf.d/koma-routes.conf' : '/etc/caddy/Caddyfile';
+  const liveConfigLabel =
+    engine === 'nginx' ? '/etc/nginx/conf.d/*.conf' : '/etc/caddy/Caddyfile + conf.d/*.caddy';
   const previewText = routes.length > 0 ? generated : remoteRaw || '# Empty configuration';
+  const liveRoutes = engine === 'singbox' ? [] : parseLiveRoutes(remoteRaw, engine);
+  const stagedHostSet = new Set(routes.map((r) => `${r.host}->${r.upstream}`));
 
   const applyAndReload = async () => {
     if (!node || applying || engine === 'singbox') return;
@@ -759,42 +874,89 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
 
       {/* Visual Domain -> Proxy -> Upstream Connection Rows */}
       <div className="panel-card divide-y divide-[var(--line)] text-xs">
-        {routes.length === 0 ? (
+        {liveRoutes.length === 0 && routes.length === 0 ? (
           <div className="py-10 px-6 text-center space-y-2">
-            <div className="font-medium">No staged visual routes</div>
+            <div className="font-medium">No active reverse proxy routes</div>
             <div className="ink-muted">
-              Click <b>+ Route</b> to map a domain to a local container port, or inspect the live server configuration below.
+              Click <b>+ Route</b> to map a domain to a local container port, or deploy via <b>Release</b>.
             </div>
           </div>
         ) : (
-          routes.map((r, idx) => (
-            <div key={`${r.host}-${idx}`} className="px-4 py-3 flex items-center justify-between gap-3 group hover:bg-[var(--surface-alt)]">
-              <div className="flex items-center gap-3 min-w-0 flex-1 mono">
-                <span className="inline-flex items-center gap-1.5 font-semibold truncate">
-                  {r.https && engine === 'caddy' ? (
-                    <Lock size={12} className="text-ok shrink-0" />
-                  ) : (
-                    <Globe size={12} className="ink-muted shrink-0" />
-                  )}
-                  <span>{r.host}</span>
-                </span>
-                <ArrowRight size={13} className="ink-muted shrink-0" />
-                <span className="px-2 py-0.5 rounded surface-alt border hairline text-[11px] capitalize shrink-0">
-                  {engine}
-                </span>
-                <ArrowRight size={13} className="ink-muted shrink-0" />
-                <span className="ink-soft truncate">{r.upstream}</span>
-              </div>
-
-              <button
-                type="button"
-                onClick={() => saveRoutesForKey(routes.filter((_, i) => i !== idx))}
-                className="btn-ghost px-2 py-0.5 text-[11px] text-danger opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity cursor-pointer"
+          <>
+            {liveRoutes.map((r) => (
+              <div
+                key={`live-${r.host}-${r.upstream}`}
+                className="px-4 py-3 flex items-center justify-between gap-3 hover:bg-[var(--surface-alt)]"
               >
-                Remove
-              </button>
-            </div>
-          ))
+                <div className="flex items-center gap-3 min-w-0 flex-1 mono">
+                  <span className="inline-flex items-center gap-1.5 font-semibold truncate">
+                    {r.https ? (
+                      <Lock size={12} className="text-ok shrink-0" />
+                    ) : (
+                      <Globe size={12} className="ink-muted shrink-0" />
+                    )}
+                    <span>{r.host}</span>
+                  </span>
+                  <ArrowRight size={13} className="ink-muted shrink-0" />
+                  <span className="px-2 py-0.5 rounded surface-alt border hairline text-[11px] capitalize shrink-0">
+                    {engine}
+                  </span>
+                  <ArrowRight size={13} className="ink-muted shrink-0" />
+                  <span className="ink-soft truncate">{r.upstream}</span>
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  <span className="hidden sm:inline mono text-[11px] ink-muted">{r.sourceFile}</span>
+                  <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-ok-soft text-[11px] font-medium">
+                    <span className="dot-healthy" />
+                    <span>{r.managedByRelease ? 'Release · Live' : 'Live'}</span>
+                  </span>
+                </div>
+              </div>
+            ))}
+
+            {routes
+              .map((r, idx) => ({ r, idx }))
+              .filter(({ r }) => !liveRoutes.some((lr) => lr.host === r.host && lr.upstream === r.upstream))
+              .map(({ r, idx }) => (
+                <div
+                  key={`staged-${r.host}-${idx}`}
+                  className="px-4 py-3 flex items-center justify-between gap-3 group hover:bg-[var(--surface-alt)]"
+                >
+                  <div className="flex items-center gap-3 min-w-0 flex-1 mono">
+                    <span className="inline-flex items-center gap-1.5 font-semibold truncate">
+                      {r.https && engine === 'caddy' ? (
+                        <Lock size={12} className="text-ok shrink-0" />
+                      ) : (
+                        <Globe size={12} className="ink-muted shrink-0" />
+                      )}
+                      <span>{r.host}</span>
+                    </span>
+                    <ArrowRight size={13} className="ink-muted shrink-0" />
+                    <span className="px-2 py-0.5 rounded surface-alt border hairline text-[11px] capitalize shrink-0">
+                      {engine}
+                    </span>
+                    <ArrowRight size={13} className="ink-muted shrink-0" />
+                    <span className="ink-soft truncate">{r.upstream}</span>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    {!stagedHostSet.has(`${r.host}->${r.upstream}`) ? null : (
+                      <span className="px-2 py-0.5 rounded surface-alt border hairline text-[11px] ink-muted">
+                        Staged
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => saveRoutesForKey(routes.filter((_, i) => i !== idx))}
+                      className="btn-ghost px-2 py-0.5 text-[11px] text-danger opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity cursor-pointer"
+                    >
+                      Remove
+                    </button>
+                  </div>
+                </div>
+              ))}
+          </>
         )}
       </div>
 
@@ -808,7 +970,7 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
           >
             <Terminal size={12} className="ink-muted" />
             <span className="mono text-[11px]">
-              {routes.length > 0 ? `Staged → ${targetConfPath}` : targetConfPath}
+              {routes.length > 0 ? `Staged → ${targetConfPath}` : liveConfigLabel}
             </span>
           </button>
           <div className="flex items-center gap-3">

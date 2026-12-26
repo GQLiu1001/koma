@@ -4,6 +4,7 @@ import { api } from '../api/client';
 import { startStreamingTask, useTask } from '../api/tasks';
 import { Modal } from '../components/Modal';
 import { PortalDropdown } from '../components/PortalDropdown';
+import { clearProxyCache } from './ProxyPage';
 import type { NodeItem } from '../types/koma';
 
 interface EnvVar {
@@ -406,6 +407,7 @@ export function ReleasePage({ nodes, currentNodeId, toast }: ReleasePageProps) {
             ),
           };
           await saveProject(nextProj);
+          clearProxyCache();
           toast(`Live on ${targetSlot} (:${targetPort})`);
         } else {
           setRawLogOpen(true);
