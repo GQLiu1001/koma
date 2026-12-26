@@ -111,6 +111,19 @@ export function AddNodeModal({ open, editNode, existingNodes, onClose, onAdded, 
     }
   };
 
+  const resolvePreservedSpec = (cleanHost: string, numPort: number, cleanUser: string): string => {
+    if (
+      editNode &&
+      editNode.spec.startsWith('ssh-config:') &&
+      editNode.host === cleanHost &&
+      editNode.port === numPort &&
+      editNode.user === cleanUser
+    ) {
+      return editNode.spec;
+    }
+    return '';
+  };
+
   const handleManualSave = async () => {
     const cleanHost = host.trim();
     const cleanId = id.trim() || cleanHost.replace(/[^a-zA-Z0-9._-]/g, '-');
@@ -118,22 +131,17 @@ export function AddNodeModal({ open, editNode, existingNodes, onClose, onAdded, 
       toast('Host alias and IP/domain are required');
       return;
     }
+    const numPort = parseInt(port, 10) || 22;
+    const cleanUser = user.trim() || 'root';
     setBusy(true);
     try {
       const node = await api.upsertNode({
         id: cleanId,
         host: cleanHost,
-        port: parseInt(port, 10) || 22,
-        user: user.trim() || 'root',
+        port: numPort,
+        user: cleanUser,
         key_path: keyPath.trim(),
-        spec:
-          editNode &&
-          editNode.spec.startsWith('ssh-config:') &&
-          editNode.host === cleanHost &&
-          editNode.port === (parseInt(port, 10) || 22) &&
-          editNode.user === (user.trim() || 'root')
-            ? editNode.spec
-            : '',
+        spec: resolvePreservedSpec(cleanHost, numPort, cleanUser),
         overwrite: Boolean(editNode),
       });
       onAdded(node);
@@ -153,14 +161,17 @@ export function AddNodeModal({ open, editNode, existingNodes, onClose, onAdded, 
       toast('Enter a host or IP first');
       return;
     }
+    const numPort = parseInt(port, 10) || 22;
+    const cleanUser = user.trim() || 'root';
     setTesting(true);
     setTestOut('Testing SSH handshake…');
     try {
       const res = await api.testRawNode({
         host: cleanHost,
-        port: parseInt(port, 10) || 22,
-        user: user.trim() || 'root',
+        port: numPort,
+        user: cleanUser,
         key_path: keyPath.trim(),
+        spec: resolvePreservedSpec(cleanHost, numPort, cleanUser),
       });
       if (res.ok) {
         setTestOut(`OK · ${res.latency_ms}ms · ${res.hostname} (${res.kernel})`);

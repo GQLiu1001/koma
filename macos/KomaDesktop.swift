@@ -3,11 +3,22 @@ import Darwin
 import Foundation
 import WebKit
 
-final class KomaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelegate, WKNavigationDelegate, WKDownloadDelegate {
+final class KomaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelegate, WKNavigationDelegate, WKDownloadDelegate, WKScriptMessageHandler {
     private var window: NSWindow!
     private var webView: WKWebView!
-    private let preferredPort: Int = Int(ProcessInfo.processInfo.environment["KOMA_PORT"] ?? "9000") ?? 9000
+    private let preferredPort: Int = {
+        if let raw = ProcessInfo.processInfo.environment["KOMA_PORT"],
+           let parsed = Int(raw),
+           (1024...65535).contains(parsed) {
+            return parsed
+        }
+        return 9000
+    }()
     private var activePort: Int = 9000
+    private let daemonLock = NSLock()
+    private var isEnsuringDaemon: Bool = false
+    private var isTerminating: Bool = false
+    private var launchingDaemon: Process?
     private var ownedDaemon: Process?
     private var baseURL: URL { URL(string: "http://127.0.0.1:\(activePort)")! }
 
@@ -32,16 +43,29 @@ final class KomaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        if let proc = ownedDaemon, proc.isRunning {
+        daemonLock.lock()
+        isTerminating = true
+        let procs = [launchingDaemon, ownedDaemon].compactMap { $0 }
+        launchingDaemon = nil
+        ownedDaemon = nil
+        daemonLock.unlock()
+
+        for proc in procs where proc.isRunning {
             proc.terminate()
             proc.waitUntilExit()
         }
-        ownedDaemon = nil
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        if message.name == "komaHost", (message.body as? String) == "retry" {
+            showInlineStatus(title: "STARTING KOMA", detail: "Retrying local Rust SSH & MCP engine...")
+            ensureDaemonAndLoadAsync(forceReload: false)
+        }
     }
 
     private func showInlineStatus(title: String, detail: String, showRetry: Bool = false) {
         let retryBtn = showRetry
-            ? "<button onclick=\"window.location.reload()\" style=\"margin-top:16px;padding:8px 18px;border-radius:8px;border:1px solid #D9531E;background:#D9531E;color:#FFF;font-family:ui-monospace,monospace;font-weight:700;cursor:pointer;\">RETRY</button>"
+            ? "<button onclick=\"if(window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.komaHost){window.webkit.messageHandlers.komaHost.postMessage('retry');}\" style=\"margin-top:16px;padding:8px 18px;border-radius:8px;border:1px solid #D9531E;background:#D9531E;color:#FFF;font-family:ui-monospace,monospace;font-weight:700;cursor:pointer;\">RETRY</button>"
             : ""
         let html = """
         <!doctype html><html><body style="margin:0;height:100vh;display:flex;align-items:center;justify-content:center;background:#0B0B0C;color:#F5F5F4;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;">
@@ -88,6 +112,7 @@ final class KomaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     }
 
     private func isTcpPortInUse(_ port: Int) -> Bool {
+        guard (1...65535).contains(port) else { return false }
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return false }
         defer { Darwin.close(fd) }
@@ -130,14 +155,27 @@ final class KomaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     }
 
     private func ensureDaemonAndLoadAsync(forceReload: Bool) {
+        daemonLock.lock()
+        if isEnsuringDaemon || isTerminating {
+            daemonLock.unlock()
+            return
+        }
+        isEnsuringDaemon = true
+        daemonLock.unlock()
+
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
+            defer {
+                self.daemonLock.lock()
+                self.isEnsuringDaemon = false
+                self.daemonLock.unlock()
+            }
 
             // 1. Check current activePort (or preferredPort)
             let initialProbe = self.probePort(self.activePort)
             if initialProbe == .komaHealthy {
                 DispatchQueue.main.async {
-                    if forceReload {
+                    if forceReload, self.webView.url?.host == "127.0.0.1" {
                         self.webView.reload()
                     } else {
                         self.webView.load(URLRequest(url: self.baseURL))
@@ -217,6 +255,15 @@ final class KomaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
                 return
             }
 
+            self.daemonLock.lock()
+            if self.isTerminating {
+                self.daemonLock.unlock()
+                if proc.isRunning { proc.terminate() }
+                return
+            }
+            self.launchingDaemon = proc
+            self.daemonLock.unlock()
+
             var ready = false
             for _ in 0..<30 {
                 if !proc.isRunning { break }
@@ -227,9 +274,21 @@ final class KomaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
                 Thread.sleep(forTimeInterval: 0.1)
             }
 
+            self.daemonLock.lock()
+            let terminatingNow = self.isTerminating
+            if ready && !terminatingNow {
+                self.ownedDaemon = proc
+            }
+            self.launchingDaemon = nil
+            self.daemonLock.unlock()
+
+            if terminatingNow {
+                if proc.isRunning { proc.terminate() }
+                return
+            }
+
             DispatchQueue.main.async {
                 if ready {
-                    self.ownedDaemon = proc
                     self.activePort = targetPort
                     self.window.title = targetPort == 9000 ? "KOMA" : "KOMA (:\(targetPort))"
                     self.webView.load(URLRequest(url: self.baseURL))
@@ -249,6 +308,7 @@ final class KomaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         let config = WKWebViewConfiguration()
         config.preferences.javaScriptCanOpenWindowsAutomatically = true
         config.preferences.setValue(true, forKey: "developerExtrasEnabled")
+        config.userContentController.add(self, name: "komaHost")
 
         webView = WKWebView(frame: .zero, configuration: config)
         webView.uiDelegate = self

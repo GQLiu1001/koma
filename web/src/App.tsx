@@ -17,7 +17,7 @@ import { ServicesPage } from './pages/ServicesPage';
 import { SftpPage } from './pages/SftpPage';
 import { ShellPage } from './pages/ShellPage';
 import { StorePage } from './pages/StorePage';
-import type { NodeItem, TabId } from './types/koma';
+import type { NodeItem, NodeReachability, TabId } from './types/koma';
 
 const SHORTCUT_TABS: Record<string, TabId> = {
   '1': 'node',
@@ -37,6 +37,8 @@ export default function App() {
   const [booting, setBooting] = useState(true);
   const [nodes, setNodes] = useState<NodeItem[]>([]);
   const [currentNodeId, setCurrentNodeId] = useState('');
+  const [nodeHealth, setNodeHealth] = useState<Record<string, NodeReachability>>({});
+  const [shellVisited, setShellVisited] = useState(false);
   const [version, setVersion] = useState('0.1.0');
   const [pendingApprovals, setPendingApprovals] = useState(0);
   const [proxyEngine, setProxyEngine] = useState<ProxyEngine>('caddy');
@@ -65,6 +67,11 @@ export default function App() {
     toastTimer.current = window.setTimeout(() => setToastMsg(''), ms);
   }, []);
 
+  const reportNodeHealth = useCallback((id: string, state: NodeReachability) => {
+    if (!id) return;
+    setNodeHealth((prev) => (prev[id] === state ? prev : { ...prev, [id]: state }));
+  }, []);
+
   const refreshMeta = useCallback(async () => {
     try {
       const [h, list] = await Promise.all([api.health(), api.listNodes()]);
@@ -81,22 +88,24 @@ export default function App() {
 
   useEffect(() => {
     refreshMeta();
-    // Poll /api/health every 5s so external MCP pending approval counts stay live
+    // Poll /api/health + /api/nodes every 5s and on window focus so multi-window node edits & MCP approvals stay in sync
     const id = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
-        api
-          .health()
-          .then((h) => {
-            setVersion(h.version);
-            setPendingApprovals(h.pending_approvals);
-          })
-          .catch(() => {});
+        refreshMeta();
       }
     }, 5000);
-    return () => window.clearInterval(id);
+    const onFocus = () => {
+      refreshMeta();
+    };
+    window.addEventListener('focus', onFocus);
+    return () => {
+      window.clearInterval(id);
+      window.removeEventListener('focus', onFocus);
+    };
   }, [refreshMeta]);
 
   const handleSelectTab = useCallback((tab: TabId) => {
+    if (tab === 'shell') setShellVisited(true);
     setActiveTab(tab);
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
   }, []);
@@ -155,6 +164,8 @@ export default function App() {
         obsidian={obsidian}
         nodes={nodes}
         currentNodeId={currentNodeId}
+        nodeHealth={nodeHealth}
+        onReportNodeHealth={reportNodeHealth}
         version={version}
         pendingApprovals={pendingApprovals}
         onSelectNode={(id) => {
@@ -185,6 +196,7 @@ export default function App() {
               <NodePage
                 booting={booting}
                 node={currentNode}
+                onReportNodeHealth={reportNodeHealth}
                 onOpenAddNode={() => {
                   setEditingNode(null);
                   setAddNodeOpen(true);
@@ -220,7 +232,12 @@ export default function App() {
               />
             )}
             {activeTab === 'release' && (
-              <ReleasePage nodes={nodes} currentNodeId={currentNodeId} toast={toast} />
+              <ReleasePage
+                nodes={nodes}
+                currentNodeId={currentNodeId}
+                onSelectNode={setCurrentNodeId}
+                toast={toast}
+              />
             )}
             {activeTab === 'deploy' && (
               <DeployPage node={currentNode} onSwitchTab={handleSelectTab} toast={toast} />
@@ -238,7 +255,11 @@ export default function App() {
               />
             )}
             {activeTab === 'store' && <StorePage node={currentNode} toast={toast} />}
-            {activeTab === 'shell' && <ShellPage node={currentNode} toast={toast} />}
+            {(shellVisited || activeTab === 'shell') && (
+              <div className={activeTab === 'shell' ? 'block' : 'hidden'}>
+                <ShellPage node={currentNode} visible={activeTab === 'shell'} toast={toast} />
+              </div>
+            )}
           </main>
         </div>
       </div>

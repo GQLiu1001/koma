@@ -1,12 +1,21 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronRight, Pause, Play, RefreshCw } from 'lucide-react';
+import { Lock, ChevronRight, Pause, Play, RefreshCw } from 'lucide-react';
 import { api } from '../api/client';
 import type { GuardTab } from '../modals/GuardModal';
-import { nodeSignature, type NodeItem, type NodeTelemetry, type ProcRow, type TabId } from '../types/koma';
+import {
+  nodeSignature,
+  type DaemonRow,
+  type NodeItem,
+  type NodeReachability,
+  type NodeTelemetry,
+  type ProcRow,
+  type TabId,
+} from '../types/koma';
 
 interface NodePageProps {
   booting?: boolean;
   node: NodeItem | null;
+  onReportNodeHealth?: (id: string, state: NodeReachability) => void;
   onOpenAddNode: () => void;
   onOpenGuard: (tab: GuardTab) => void;
   onSwitchTab: (tab: TabId) => void;
@@ -16,18 +25,27 @@ interface NodePageProps {
 type MetricKey = 'cpu' | 'memory' | 'network' | 'disk';
 
 interface TelemetrySample {
+  id: number;
   timeLabel: string;
   cpu: number;
   cpuUsr: number;
   cpuSys: number;
   cpuIow: number;
+  loadAvg: string;
   memPct: number;
   memUsedMb: number;
   memTotalMb: number;
+  memCacheMb: number;
   netKbps: number;
   rxKbps: number;
   txKbps: number;
+  tcpCount: number;
   diskPct: number;
+  diskDev: string;
+  diskUsed: string;
+  diskTotal: string;
+  diskInodes: string;
+  procCount: number;
   processes: ProcRow[];
 }
 
@@ -38,7 +56,37 @@ interface NodeCacheEntry {
 }
 
 const MAX_SAMPLES = 60;
+let nextSampleSeq = 1;
 const nodeCache = new Map<string, NodeCacheEntry>();
+
+const PROCESS_DAEMON_CANDIDATES: Record<string, string[]> = {
+  sshd: ['sshd.service', 'ssh.service'],
+  'sshd-session': ['sshd.service', 'ssh.service'],
+  caddy: ['caddy.service'],
+  nginx: ['nginx.service'],
+  'fail2ban-server': ['fail2ban.service'],
+  fail2ban: ['fail2ban.service'],
+  dockerd: ['docker.service'],
+  podman: ['podman.service'],
+  chronyd: ['chrony.service', 'chronyd.service'],
+  'systemd-journal': ['systemd-journald.service'],
+  'systemd-timesyn': ['systemd-timesyncd.service'],
+  cron: ['cron.service', 'crond.service'],
+  crond: ['crond.service', 'cron.service'],
+  ufw: ['ufw.service'],
+};
+
+function matchDaemonForProcess(cmd: string, daemons: DaemonRow[] | undefined): DaemonRow | undefined {
+  if (!daemons?.length) return undefined;
+  const base = (cmd.split('/').pop() || cmd).trim().toLowerCase();
+  if (!base || base === 'systemd') return undefined;
+  const mapped = PROCESS_DAEMON_CANDIDATES[base];
+  if (mapped) {
+    const hit = daemons.find((d) => mapped.includes(d.name.toLowerCase()));
+    if (hit) return hit;
+  }
+  return daemons.find((d) => d.name.toLowerCase().replace(/\.service$/, '') === base);
+}
 
 function classifyPortScope(pt: string): 'Public' | 'Local' | 'Interface' {
   if (pt.startsWith('127.') || pt.startsWith('[::1]:') || pt.startsWith('localhost:')) {
@@ -88,24 +136,37 @@ function SegmentedBar({ pct, warnAt = 80 }: { pct: number; warnAt?: number }) {
   );
 }
 
-function MiniLine({ values, active }: { values: number[]; active?: boolean }) {
+function MiniLine({ values, active }: { values: (number | null)[]; active?: boolean }) {
   const pts = values.length < 2 ? [0, 0] : values.slice(-28);
-  const hi = Math.max(64, ...pts, 1);
+  const numeric = pts.filter((v): v is number => v !== null);
+  const hi = Math.max(64, ...numeric, 1);
   const w = 160;
   const h = 16;
-  const step = w / (pts.length - 1);
-  const d = pts
-    .map((v, i) => `${i === 0 ? 'M' : 'L'}${(i * step).toFixed(1)},${(h - 2 - (v / hi) * (h - 4)).toFixed(1)}`)
-    .join(' ');
+  const step = w / Math.max(1, pts.length - 1);
+  const segments: string[] = [];
+  let moveNext = true;
+  pts.forEach((v, i) => {
+    if (v === null) {
+      moveNext = true;
+      return;
+    }
+    const x = (i * step).toFixed(1);
+    const y = (h - 2 - (Math.min(v, hi) / hi) * (h - 4)).toFixed(1);
+    segments.push(`${moveNext ? 'M' : 'L'}${x},${y}`);
+    moveNext = false;
+  });
+  const d = segments.join(' ');
   return (
     <svg className="w-full h-4 block" viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="none">
-      <path
-        d={d}
-        fill="none"
-        stroke={active ? 'var(--ink)' : 'var(--ink-soft)'}
-        strokeWidth="1.5"
-        strokeLinecap="round"
-      />
+      {d && (
+        <path
+          d={d}
+          fill="none"
+          stroke={active ? 'var(--ink)' : 'var(--ink-soft)'}
+          strokeWidth="1.5"
+          strokeLinecap="round"
+        />
+      )}
     </svg>
   );
 }
@@ -113,6 +174,7 @@ function MiniLine({ values, active }: { values: number[]; active?: boolean }) {
 export function NodePage({
   booting = false,
   node,
+  onReportNodeHealth,
   onOpenAddNode,
   onOpenGuard,
   onSwitchTab,
@@ -125,25 +187,31 @@ export function NodePage({
   const [tel, setTel] = useState<NodeTelemetry | null>(initial?.tel ?? null);
   const [samples, setSamples] = useState<TelemetrySample[]>(initial?.samples ?? []);
   const [activeMetric, setActiveMetric] = useState<MetricKey>('cpu');
-  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const [hoverSampleId, setHoverSampleId] = useState<number | null>(null);
+  const [pinnedSampleId, setPinnedSampleId] = useState<number | null>(null);
   const [expandedPid, setExpandedPid] = useState<string | null>(null);
   const [live, setLive] = useState(true);
   const [busyDaemon, setBusyDaemon] = useState<string | null>(null);
+  const [armedRestartDaemon, setArmedRestartDaemon] = useState<string | null>(null);
 
   if (boundSig !== sig) {
     setBoundSig(sig);
     setTel(initial?.tel ?? null);
     setSamples(initial?.samples ?? []);
-    setHoverIdx(null);
+    setHoverSampleId(null);
+    setPinnedSampleId(null);
     setExpandedPid(null);
+    setArmedRestartDaemon(null);
   }
 
   const lastNetRef = useRef<{ sig: string; ts: number; rx: number; tx: number } | null>(
     initial?.lastNet ?? null,
   );
   const inFlightRef = useRef(false);
+  const failStreakRef = useRef(0);
   const activeSigRef = useRef(sig);
   activeSigRef.current = sig;
+  const frozenOrderRef = useRef<string[]>([]);
 
   const poll = async (silent = false) => {
     if (!node || inFlightRef.current) return;
@@ -154,7 +222,9 @@ export function NodePage({
       const now = Date.now();
       const t = await api.telemetry(reqNodeId);
       if (activeSigRef.current !== reqSig) return;
+      failStreakRef.current = 0;
       setTel(t);
+      onReportNodeHealth?.(reqNodeId, t.live ? 'healthy' : 'offline');
       if (t.live) {
         const memPct = t.mem_total_mb ? Math.round((t.mem_used_mb / t.mem_total_mb) * 100) : 0;
         let rx = 0;
@@ -169,18 +239,27 @@ export function NodePage({
         lastNetRef.current = nextLastNet;
 
         const snap: TelemetrySample = {
+          id: nextSampleSeq++,
           timeLabel: nowTimeLabel(),
           cpu: Math.round(t.cpu_pct * 10) / 10,
           cpuUsr: t.cpu_usr,
           cpuSys: t.cpu_sys,
           cpuIow: t.cpu_iow,
+          loadAvg: t.load_avg,
           memPct,
           memUsedMb: t.mem_used_mb,
           memTotalMb: t.mem_total_mb,
+          memCacheMb: t.mem_cache_mb,
           netKbps: rx + tx,
           rxKbps: rx,
           txKbps: tx,
+          tcpCount: t.tcp_count,
           diskPct: t.disk_pct,
+          diskDev: t.disk_dev,
+          diskUsed: t.disk_used,
+          diskTotal: t.disk_total,
+          diskInodes: t.disk_inodes,
+          procCount: t.proc_count,
           processes: t.processes || [],
         };
 
@@ -190,7 +269,44 @@ export function NodePage({
           return next;
         });
       }
-    } catch {
+    } catch (err) {
+      if (activeSigRef.current !== reqSig) return;
+      failStreakRef.current += 1;
+      if (!silent || failStreakRef.current >= 2) {
+        onReportNodeHealth?.(reqNodeId, 'offline');
+        setTel((prev) =>
+          prev
+            ? { ...prev, live: false, error: `Telemetry request failed (${String(err)})` }
+            : {
+                node_id: reqNodeId,
+                live: false,
+                os_pretty: 'OFFLINE',
+                cores: 0,
+                load_avg: '—',
+                cpu_pct: 0,
+                cpu_usr: 0,
+                cpu_sys: 0,
+                cpu_iow: 0,
+                mem_used_mb: 0,
+                mem_total_mb: 0,
+                mem_cache_mb: 0,
+                net_rx_bytes: 0,
+                net_tx_bytes: 0,
+                disk_pct: 0,
+                disk_dev: '—',
+                disk_used: '0',
+                disk_total: '0',
+                disk_inodes: '—',
+                proc_count: 0,
+                tcp_count: 0,
+                uptime: 'OFFLINE',
+                processes: [],
+                ports: [],
+                daemons: [],
+                error: String(err),
+              },
+        );
+      }
       if (!silent) toast('Telemetry refresh failed');
     } finally {
       inFlightRef.current = false;
@@ -199,8 +315,11 @@ export function NodePage({
 
   useEffect(() => {
     inFlightRef.current = false;
-    setHoverIdx(null);
+    failStreakRef.current = 0;
+    setHoverSampleId(null);
+    setPinnedSampleId(null);
     setExpandedPid(null);
+    setArmedRestartDaemon(null);
     if (!node) {
       setTel(null);
       setSamples([]);
@@ -212,6 +331,7 @@ export function NodePage({
       setTel(cached.tel);
       setSamples(cached.samples);
       lastNetRef.current = cached.lastNet;
+      onReportNodeHealth?.(node.id, cached.tel.live ? 'healthy' : 'offline');
       poll(true);
     } else {
       setTel(null);
@@ -229,16 +349,25 @@ export function NodePage({
     return () => clearInterval(id);
   }, [sig, live]);
 
-  const reloadOrRestartDaemon = async (unit: string) => {
+  const controlDaemon = async (unit: string, mode: 'reload' | 'restart') => {
     if (!node || busyDaemon) return;
+    if (mode === 'restart' && armedRestartDaemon !== unit) {
+      setArmedRestartDaemon(unit);
+      return;
+    }
+    setArmedRestartDaemon(null);
     const clean = unit.replace(/[^a-zA-Z0-9._@-]/g, '');
     setBusyDaemon(unit);
     try {
-      const cmd = `if [ "$(systemctl show -p CanReload --value '${clean}' 2>/dev/null)" = "yes" ]; then systemctl reload '${clean}' && echo "ACTION:Reloaded"; else systemctl restart '${clean}' && echo "ACTION:Restarted"; fi`;
+      const cmd =
+        mode === 'reload'
+          ? `if [ "$(systemctl show -p CanReload --value '${clean}' 2>/dev/null)" = "yes" ]; then systemctl reload '${clean}' && echo "ACTION:Reloaded"; else echo "ERR_NO_RELOAD" >&2; exit 3; fi`
+          : `systemctl restart '${clean}' && echo "ACTION:Restarted"`;
       const res = await api.exec(node.id, cmd);
       if (res.exit_code === 0) {
-        const mode = res.stdout.includes('ACTION:Reloaded') ? 'Reloaded' : 'Restarted';
-        toast(`${mode} ${unit}`);
+        toast(`${mode === 'reload' ? 'Reloaded' : 'Restarted'} ${unit}`);
+      } else if (res.stderr.includes('ERR_NO_RELOAD')) {
+        toast(`${unit} does not support live reload — click Restart if needed`);
       } else {
         toast(`Failed: ${res.stderr.trim() || unit}`);
       }
@@ -254,8 +383,44 @@ export function NodePage({
     return [...nulls, ...samples];
   }, [samples]);
 
+  const activePinnedSample = useMemo(
+    () => (pinnedSampleId !== null ? samples.find((s) => s.id === pinnedSampleId) ?? null : null),
+    [samples, pinnedSampleId],
+  );
+  const activeHoverSample = useMemo(
+    () => (hoverSampleId !== null ? samples.find((s) => s.id === hoverSampleId) ?? null : null),
+    [samples, hoverSampleId],
+  );
+
   const inspectedSample: TelemetrySample | null =
-    (hoverIdx !== null ? paddedSamples[hoverIdx] : null) ?? samples[samples.length - 1] ?? null;
+    activeHoverSample ?? activePinnedSample ?? samples[samples.length - 1] ?? null;
+  const isInspectingHistory = Boolean(activeHoverSample || activePinnedSample);
+
+  const rawProcs = inspectedSample?.processes ?? tel?.processes ?? [];
+
+  // Freeze process row order while a row is expanded so 3s telemetry polling updates bars in place without jumping rows
+  // MUST sit above early empty-state return so React hook count never varies across renders!
+  const displayedProcs = useMemo(() => {
+    if (!expandedPid || isInspectingHistory) {
+      frozenOrderRef.current = rawProcs.map((p) => p.pid);
+      return rawProcs;
+    }
+    const order = frozenOrderRef.current;
+    if (!order.length) return rawProcs;
+    const byPid = new Map(rawProcs.map((p) => [p.pid, p]));
+    const anchored: ProcRow[] = [];
+    for (const pid of order) {
+      const hit = byPid.get(pid);
+      if (hit) {
+        anchored.push(hit);
+        byPid.delete(pid);
+      }
+    }
+    for (const rest of byPid.values()) {
+      anchored.push(rest);
+    }
+    return anchored;
+  }, [rawProcs, expandedPid, isInspectingHistory]);
 
   if (!node && !booting) {
     return (
@@ -335,15 +500,22 @@ export function NodePage({
       const u = (inspectedSample?.cpuUsr ?? tel.cpu_usr).toFixed(1);
       const s = (inspectedSample?.cpuSys ?? tel.cpu_sys).toFixed(1);
       const w = (inspectedSample?.cpuIow ?? tel.cpu_iow).toFixed(1);
-      return `usr ${u}% · sys ${s}% · iowait ${w}% · load ${tel.load_avg}`;
+      const ld = inspectedSample?.loadAvg ?? tel.load_avg;
+      return `usr ${u}% · sys ${s}% · iowait ${w}% · load ${ld}`;
     }
     if (activeMetric === 'memory') {
-      return `${memPct}% utilized · page cache ${tel.mem_cache_mb} MB`;
+      const cacheMb = inspectedSample?.memCacheMb ?? tel.mem_cache_mb;
+      return `${memPct}% utilized · page cache ${cacheMb} MB`;
     }
     if (activeMetric === 'network') {
-      return `↓ ${fmtRate(inspectedSample?.rxKbps ?? 0)}   ↑ ${fmtRate(inspectedSample?.txKbps ?? 0)} · ${tel.tcp_count} TCP sockets`;
+      const sockets = inspectedSample?.tcpCount ?? tel.tcp_count;
+      return `↓ ${fmtRate(inspectedSample?.rxKbps ?? 0)}   ↑ ${fmtRate(inspectedSample?.txKbps ?? 0)} · ${sockets} TCP sockets`;
     }
-    return `${tel.disk_dev} · ${tel.disk_used} / ${tel.disk_total} · inodes ${tel.disk_inodes}`;
+    const dev = inspectedSample?.diskDev ?? tel.disk_dev;
+    const dUsed = inspectedSample?.diskUsed ?? tel.disk_used;
+    const dTot = inspectedSample?.diskTotal ?? tel.disk_total;
+    const dIno = inspectedSample?.diskInodes ?? tel.disk_inodes;
+    return `${dev} · ${dUsed} / ${dTot} · inodes ${dIno}`;
   })();
 
   const metricTabs: { key: MetricKey; label: string; summary: string; pct?: number; warn?: number }[] = [
@@ -379,32 +551,6 @@ export function NodePage({
     },
   ];
 
-  const rawProcs = inspectedSample?.processes ?? tel?.processes ?? [];
-  const frozenOrderRef = useRef<string[]>([]);
-
-  // Freeze process row order while a row is expanded so 3s telemetry polling updates bars in place without jumping rows
-  const displayedProcs = useMemo(() => {
-    if (!expandedPid || hoverIdx !== null) {
-      frozenOrderRef.current = rawProcs.map((p) => p.pid);
-      return rawProcs;
-    }
-    const order = frozenOrderRef.current;
-    if (!order.length) return rawProcs;
-    const byPid = new Map(rawProcs.map((p) => [p.pid, p]));
-    const anchored: ProcRow[] = [];
-    for (const pid of order) {
-      const hit = byPid.get(pid);
-      if (hit) {
-        anchored.push(hit);
-        byPid.delete(pid);
-      }
-    }
-    for (const rest of byPid.values()) {
-      anchored.push(rest);
-    }
-    return anchored;
-  }, [rawProcs, expandedPid, hoverIdx]);
-
   const skelRows = [0, 1, 2, 3, 4];
 
   // SVG Hero Chart coordinates
@@ -426,7 +572,17 @@ export function NodePage({
     linePoints.push(`${linePoints.length === 0 ? 'M' : 'L'}${x.toFixed(1)},${y.toFixed(1)}`);
   });
 
-  const anySpike = chartValues.some((v) => v !== null && v >= warnThreshold);
+  const inspectedMetricVal = (() => {
+    if (!tel?.live) return 0;
+    if (activeMetric === 'cpu') return inspectedSample?.cpu ?? tel.cpu_pct;
+    if (activeMetric === 'memory') return memPct;
+    if (activeMetric === 'disk') return inspectedSample?.diskPct ?? tel.disk_pct;
+    return inspectedSample?.netKbps ?? 0;
+  })();
+  const currentValueHot = tel?.live && inspectedMetricVal >= warnThreshold;
+  const inspectedSlotIdx = inspectedSample
+    ? paddedSamples.findIndex((s) => s?.id === inspectedSample.id)
+    : -1;
 
   return (
     <section className="page-enter space-y-5">
@@ -483,7 +639,7 @@ export function NodePage({
                 <>
                   <div
                     className={`mono h-9 leading-9 flex items-center text-3xl font-extrabold tracking-tight tabular-nums mt-0.5 ${
-                      !tel.live ? 'text-danger' : anySpike ? 'accent' : ''
+                      !tel.live ? 'text-danger' : currentValueHot ? 'accent' : ''
                     }`}
                   >
                     {heroBigValue}
@@ -496,9 +652,19 @@ export function NodePage({
             </div>
 
             <div className="mono h-6 flex items-center justify-end text-[11px] ink-muted text-right shrink-0">
-              {hoverIdx !== null && paddedSamples[hoverIdx] ? (
-                <span className="px-2 py-0.5 rounded bg-accent-soft font-semibold tabular-nums">
-                  Snapshot · {paddedSamples[hoverIdx]!.timeLabel}
+              {activePinnedSample && !activeHoverSample ? (
+                <button
+                  type="button"
+                  onClick={() => setPinnedSampleId(null)}
+                  title="Click to unlock timestamp and return to live stream"
+                  className="px-2 py-0.5 rounded bg-accent-soft font-semibold tabular-nums inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Lock size={10} />
+                  <span>Pinned · {activePinnedSample.timeLabel} ×</span>
+                </button>
+              ) : activeHoverSample ? (
+                <span className="px-2 py-0.5 rounded surface-alt border hairline font-semibold tabular-nums">
+                  Preview · {activeHoverSample.timeLabel} (click to pin)
                 </span>
               ) : (
                 <span className="tabular-nums">{samples.length * 3}s window</span>
@@ -506,11 +672,11 @@ export function NodePage({
             </div>
           </div>
 
-          {/* Interactive 60-Slot Time-Scrubbable SVG Chart */}
+          {/* Interactive 60-Slot Time-Scrubbable & Click-to-Pin SVG Chart */}
           {isLoading ? (
             <div className="skel block w-full h-44 rounded-lg" />
           ) : (
-            <div className="relative select-none" onMouseLeave={() => setHoverIdx(null)}>
+            <div className="relative select-none" onMouseLeave={() => setHoverSampleId(null)}>
               <svg className="w-full h-44 block" viewBox={`0 0 ${svgW} ${svgH}`}>
                 {[0, 25, 50, 75, 100].map((tick) => {
                   const y = padT + plotH - (tick / 100) * plotH;
@@ -553,6 +719,7 @@ export function NodePage({
 
                 {/* Vertical stem bars */}
                 {chartValues.map((v, idx) => {
+                  const slotSample = paddedSamples[idx];
                   const x = padL + idx * colStep;
                   const cx = x + colStep / 2;
                   const barW = Math.max(2, colStep - 3);
@@ -560,9 +727,12 @@ export function NodePage({
                   const h = v === null ? 0 : Math.max(2, (Math.min(val, maxChartVal) / maxChartVal) * plotH);
                   const y = padT + plotH - h;
                   const hot = v !== null && val >= warnThreshold;
-                  const isHovered = hoverIdx === idx;
+                  const isFocused = Boolean(
+                    slotSample &&
+                      (slotSample.id === activeHoverSample?.id || slotSample.id === activePinnedSample?.id),
+                  );
                   return (
-                    <g key={idx}>
+                    <g key={slotSample ? `s-${slotSample.id}` : `pad-${idx}`}>
                       {v !== null && (
                         <rect
                           x={cx - barW / 2}
@@ -570,20 +740,24 @@ export function NodePage({
                           width={barW}
                           height={h}
                           rx="1.2"
-                          fill={hot ? 'var(--accent)' : 'var(--ink-muted)'}
-                          fillOpacity={isHovered ? 0.85 : hot ? 0.45 : 0.22}
+                          fill={hot || isFocused ? 'var(--accent)' : 'var(--ink-muted)'}
+                          fillOpacity={isFocused ? 0.9 : hot ? 0.5 : 0.22}
                         />
                       )}
-                      {/* Invisible full-height hover hit target */}
+                      {/* Invisible full-height hover & click-to-pin hit target */}
                       <rect
                         x={x}
                         y={padT}
                         width={colStep}
                         height={plotH}
                         fill="transparent"
-                        className={v !== null ? 'cursor-crosshair' : ''}
+                        className={slotSample ? 'cursor-pointer' : ''}
                         onMouseEnter={() => {
-                          if (v !== null) setHoverIdx(idx);
+                          if (slotSample) setHoverSampleId(slotSample.id);
+                        }}
+                        onClick={() => {
+                          if (!slotSample) return;
+                          setPinnedSampleId((prev) => (prev === slotSample.id ? null : slotSample.id));
                         }}
                       />
                     </g>
@@ -595,17 +769,17 @@ export function NodePage({
                   <path
                     d={linePoints.join(' ')}
                     fill="none"
-                    stroke={anySpike ? 'var(--accent)' : 'var(--ink)'}
+                    stroke={currentValueHot ? 'var(--accent)' : 'var(--ink)'}
                     strokeWidth="1.75"
                     strokeLinejoin="round"
                     strokeLinecap="round"
                   />
                 )}
 
-                {/* Hovered crosshair */}
-                {hoverIdx !== null && chartValues[hoverIdx] !== null && (() => {
-                  const v = chartValues[hoverIdx]!;
-                  const cx = padL + hoverIdx * colStep + colStep / 2;
+                {/* Hovered or pinned crosshair */}
+                {isInspectingHistory && inspectedSlotIdx >= 0 && chartValues[inspectedSlotIdx] !== null && (() => {
+                  const v = chartValues[inspectedSlotIdx]!;
+                  const cx = padL + inspectedSlotIdx * colStep + colStep / 2;
                   const cy = padT + plotH - (Math.min(v, maxChartVal) / maxChartVal) * plotH;
                   return (
                     <g pointerEvents="none">
@@ -614,9 +788,9 @@ export function NodePage({
                         x2={cx}
                         y1={padT}
                         y2={padT + plotH}
-                        stroke="var(--ink)"
-                        strokeDasharray="2 2"
-                        strokeWidth="1"
+                        stroke={activePinnedSample ? 'var(--accent)' : 'var(--ink)'}
+                        strokeDasharray={activePinnedSample ? undefined : '2 2'}
+                        strokeWidth={activePinnedSample ? '1.4' : '1'}
                       />
                       <circle cx={cx} cy={cy} r="4" fill="var(--accent)" stroke="var(--surface)" strokeWidth="1.5" />
                     </g>
@@ -680,14 +854,14 @@ export function NodePage({
           <div className="px-4 h-11 border-b hairline flex items-center justify-between">
             <div className="flex items-center gap-2">
               <span className="text-sm font-semibold">Processes</span>
-              {hoverIdx !== null && paddedSamples[hoverIdx] && (
+              {isInspectingHistory && inspectedSample && (
                 <span className="mono text-[11px] px-2 py-0.5 rounded bg-accent-soft font-semibold">
-                  @ {paddedSamples[hoverIdx]!.timeLabel}
+                  @ {inspectedSample.timeLabel}
                 </span>
               )}
             </div>
             <span className="mono text-[11px] ink-muted">
-              {tel?.live ? `${tel.proc_count} total` : ''}
+              {tel?.live ? `${inspectedSample?.procCount ?? tel.proc_count} total` : ''}
             </span>
           </div>
 
@@ -723,9 +897,7 @@ export function NodePage({
                 const cpuVal = parseFloat(p.cpu.replace('%', '')) || 0;
                 const hot = cpuVal >= 25;
                 const open = expandedPid === p.pid;
-                const matchedDaemon = tel.daemons?.find((d) =>
-                  d.name.toLowerCase().startsWith(p.cmd.toLowerCase().slice(0, 6)),
-                );
+                const matchedDaemon = matchDaemonForProcess(p.cmd, tel.daemons);
                 return (
                   <div
                     key={`${p.pid}-${p.cmd}`}
@@ -769,7 +941,7 @@ export function NodePage({
                               <MiniLine
                                 values={samples.map((s) => {
                                   const hit = s.processes.find((x) => x.pid === p.pid);
-                                  return hit ? parseFloat(hit.cpu.replace('%', '')) || 0 : 0;
+                                  return hit ? parseFloat(hit.cpu.replace('%', '')) || 0 : null;
                                 })}
                                 active
                               />
@@ -876,24 +1048,48 @@ export function NodePage({
               ) : !tel.daemons?.length ? (
                 <div className="py-5 text-center ink-muted">—</div>
               ) : (
-                tel.daemons.map((d) => (
-                  <div key={d.name} className="py-2 flex items-center justify-between gap-2 group">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <span className="dot-healthy shrink-0" />
-                      <span className="mono text-[11px] font-medium truncate" title={d.name}>
-                        {d.name.replace(/\.service$/, '')}
-                      </span>
+                tel.daemons.map((d) => {
+                  const armed = armedRestartDaemon === d.name;
+                  return (
+                    <div key={d.name} className="py-2 flex items-center justify-between gap-2 group">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="dot-healthy shrink-0" />
+                        <span className="mono text-[11px] font-medium truncate" title={d.name}>
+                          {d.name.replace(/\.service$/, '')}
+                        </span>
+                      </div>
+                      <div
+                        className={`flex items-center gap-1 shrink-0 transition-opacity ${
+                          armed || busyDaemon === d.name
+                            ? 'opacity-100'
+                            : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          disabled={busyDaemon === d.name}
+                          onClick={() => controlDaemon(d.name, 'reload')}
+                          className="btn-ghost px-1.5 py-0.5 text-[10px] cursor-pointer disabled:opacity-50"
+                        >
+                          {busyDaemon === d.name ? '…' : 'Reload'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyDaemon === d.name}
+                          onClick={() => controlDaemon(d.name, 'restart')}
+                          onBlur={() => {
+                            if (armed) setArmedRestartDaemon(null);
+                          }}
+                          className={`${
+                            armed ? 'btn-danger' : 'btn-ghost'
+                          } px-1.5 py-0.5 text-[10px] cursor-pointer disabled:opacity-50`}
+                        >
+                          {armed ? 'Restart?' : 'Restart'}
+                        </button>
+                      </div>
                     </div>
-                    <button
-                      type="button"
-                      disabled={busyDaemon === d.name}
-                      onClick={() => reloadOrRestartDaemon(d.name)}
-                      className="btn-ghost px-2 py-0.5 text-[10px] opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity shrink-0 cursor-pointer disabled:opacity-50"
-                    >
-                      {busyDaemon === d.name ? '…' : 'Reload'}
-                    </button>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
           </div>

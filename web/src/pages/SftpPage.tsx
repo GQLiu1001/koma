@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type DragEvent } from 'react';
 import { Download, FilePlus, FileText, Folder, FolderPlus, RefreshCw, Upload } from 'lucide-react';
 import { api } from '../api/client';
 import { Modal } from '../components/Modal';
-import { nodeSignature, type NodeItem, type SftpEntry } from '../types/koma';
+import { nodeSignature, nodeTargetFingerprint, type NodeItem, type SftpEntry } from '../types/koma';
 
 interface SftpPageProps {
   node: NodeItem | null;
@@ -47,15 +47,35 @@ export function SftpPage({ node, toast }: SftpPageProps) {
   const [editFile, setEditFile] = useState<{
     nodeId: string;
     nodeSig: string;
+    nodeTarget: string;
     nodeLabel: string;
     path: string;
     content: string;
     loading?: boolean;
   } | null>(null);
-  const [createModal, setCreateModal] = useState<'file' | 'dir' | null>(null);
+  const [createModal, setCreateModal] = useState<{
+    kind: 'file' | 'dir';
+    nodeId: string;
+    nodeSig: string;
+    nodeTarget: string;
+    nodeLabel: string;
+    cwd: string;
+  } | null>(null);
   const [newName, setNewName] = useState('');
-  const [renameTarget, setRenameTarget] = useState<string | null>(null);
+  const [renameTarget, setRenameTarget] = useState<{
+    name: string;
+    nodeId: string;
+    nodeSig: string;
+    nodeTarget: string;
+    nodeLabel: string;
+    cwd: string;
+  } | null>(null);
   const [renameVal, setRenameVal] = useState('');
+
+  if (boundSig !== sig && (createModal || renameTarget)) {
+    setCreateModal(null);
+    setRenameTarget(null);
+  }
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const activeSigRef = useRef(sig);
@@ -140,11 +160,13 @@ export function SftpPage({ node, toast }: SftpPageProps) {
     if (!node) return;
     const reqSig = sig;
     const reqNode = node;
+    const reqTarget = nodeTargetFingerprint(reqNode);
     const full = joinPath(cwd, name);
-    const label = `${reqNode.id} (${reqNode.user}@${reqNode.host})`;
+    const label = `${reqNode.id} (${reqTarget})`;
     setEditFile({
       nodeId: reqNode.id,
       nodeSig: reqSig,
+      nodeTarget: reqTarget,
       nodeLabel: label,
       path: full,
       content: '',
@@ -158,6 +180,7 @@ export function SftpPage({ node, toast }: SftpPageProps) {
           ? {
               nodeId: reqNode.id,
               nodeSig: reqSig,
+              nodeTarget: reqTarget,
               nodeLabel: label,
               path: res.path,
               content: res.content,
@@ -181,7 +204,7 @@ export function SftpPage({ node, toast }: SftpPageProps) {
     setSavingFile(true);
     const blob = new File([editFile.content], 'edit', { type: 'text/plain' });
     try {
-      await api.uploadFile(editFile.nodeId, editFile.path, blob);
+      await api.uploadFile(editFile.nodeId, editFile.path, blob, editFile.nodeTarget);
       toast(`SAVED // ${editFile.nodeId}:${editFile.path}`);
       const savedForCurrent = editFile.nodeSig === sig;
       setEditFile(null);
@@ -197,13 +220,14 @@ export function SftpPage({ node, toast }: SftpPageProps) {
     if (!node || !files.length) return;
     const targetNodeId = node.id;
     const targetSig = sig;
+    const targetFp = nodeTargetFingerprint(node);
     const targetCwd = cwd;
     setUploading(true);
     let ok = 0;
     try {
       for (const f of Array.from(files)) {
         const dest = joinPath(targetCwd, f.name);
-        await api.uploadFile(targetNodeId, dest, f);
+        await api.uploadFile(targetNodeId, dest, f, targetFp);
         ok += 1;
       }
       toast(`UPLOADED ${ok} FILE(S) → ${targetNodeId}:${targetCwd}`);
@@ -227,28 +251,40 @@ export function SftpPage({ node, toast }: SftpPageProps) {
 
   const handleCreate = async () => {
     const clean = newName.trim().replace(/\//g, '');
-    if (!clean || !createModal || !node) return;
-    const full = joinPath(cwd, clean);
-    const cmd = createModal === 'dir' ? `mkdir -p ${shellQuote(full)}` : `touch ${shellQuote(full)}`;
-    const res = await api.exec(node.id, cmd);
+    if (!clean || !createModal) return;
+    if (!node || node.id !== createModal.nodeId || sig !== createModal.nodeSig) {
+      toast('Target host changed — operation cancelled');
+      setCreateModal(null);
+      return;
+    }
+    const full = joinPath(createModal.cwd, clean);
+    const cmd = createModal.kind === 'dir' ? `mkdir -p ${shellQuote(full)}` : `touch ${shellQuote(full)}`;
+    const res = await api.exec(createModal.nodeId, cmd, createModal.nodeTarget);
     toast(res.exit_code === 0 ? `CREATED // ${clean}` : `ERR // ${res.stderr.trim() || 'FAILED'}`);
+    const targetCwd = createModal.cwd;
     setCreateModal(null);
     setNewName('');
-    loadDir(cwd, true);
+    loadDir(targetCwd, true);
   };
 
   const handleRename = async () => {
     const clean = renameVal.replace(/\//g, '');
-    if (!clean.trim() || !renameTarget || clean === renameTarget || !node) {
+    if (!clean.trim() || !renameTarget || clean === renameTarget.name) {
       setRenameTarget(null);
       return;
     }
-    const src = joinPath(cwd, renameTarget);
-    const dst = joinPath(cwd, clean);
-    const res = await api.exec(node.id, `mv -- ${shellQuote(src)} ${shellQuote(dst)}`);
+    if (!node || node.id !== renameTarget.nodeId || sig !== renameTarget.nodeSig) {
+      toast('Target host changed — rename cancelled');
+      setRenameTarget(null);
+      return;
+    }
+    const src = joinPath(renameTarget.cwd, renameTarget.name);
+    const dst = joinPath(renameTarget.cwd, clean);
+    const res = await api.exec(renameTarget.nodeId, `mv -- ${shellQuote(src)} ${shellQuote(dst)}`, renameTarget.nodeTarget);
     toast(res.exit_code === 0 ? `RENAMED // ${clean}` : `ERR // ${res.stderr.trim() || 'FAILED'}`);
+    const targetCwd = renameTarget.cwd;
     setRenameTarget(null);
-    loadDir(cwd, true);
+    loadDir(targetCwd, true);
   };
 
   const handleDelete = async (entry: SftpEntry) => {
@@ -261,7 +297,7 @@ export function SftpPage({ node, toast }: SftpPageProps) {
     }
     setArmedDelKey(null);
     const full = joinPath(cwd, entry.name);
-    const res = await api.exec(node.id, `rm -rf -- ${shellQuote(full)}`);
+    const res = await api.exec(node.id, `rm -rf -- ${shellQuote(full)}`, nodeTargetFingerprint(node));
     toast(res.exit_code === 0 ? `DELETED // ${entry.name}` : `ERR // ${res.stderr.trim() || 'FAILED'}`);
     loadDir(cwd, true);
   };
@@ -370,10 +406,19 @@ export function SftpPage({ node, toast }: SftpPageProps) {
           />
           <button
             type="button"
-            disabled={!nodeId}
+            disabled={!node}
             onClick={() => {
+              if (!node) return;
+              const fp = nodeTargetFingerprint(node);
               setNewName('');
-              setCreateModal('file');
+              setCreateModal({
+                kind: 'file',
+                nodeId: node.id,
+                nodeSig: sig,
+                nodeTarget: fp,
+                nodeLabel: `${node.id} (${fp})`,
+                cwd,
+              });
             }}
             className="btn-ghost px-2.5 py-1.5 text-[10px] uppercase inline-flex items-center gap-1 cursor-pointer disabled:opacity-40"
           >
@@ -381,10 +426,19 @@ export function SftpPage({ node, toast }: SftpPageProps) {
           </button>
           <button
             type="button"
-            disabled={!nodeId}
+            disabled={!node}
             onClick={() => {
+              if (!node) return;
+              const fp = nodeTargetFingerprint(node);
               setNewName('');
-              setCreateModal('dir');
+              setCreateModal({
+                kind: 'dir',
+                nodeId: node.id,
+                nodeSig: sig,
+                nodeTarget: fp,
+                nodeLabel: `${node.id} (${fp})`,
+                cwd,
+              });
             }}
             className="btn-ghost px-2.5 py-1.5 text-[10px] uppercase inline-flex items-center gap-1 cursor-pointer disabled:opacity-40"
           >
@@ -531,7 +585,16 @@ export function SftpPage({ node, toast }: SftpPageProps) {
                         <button
                           type="button"
                           onClick={() => {
-                            setRenameTarget(e.name);
+                            if (!node) return;
+                            const fp = nodeTargetFingerprint(node);
+                            setRenameTarget({
+                              name: e.name,
+                              nodeId: node.id,
+                              nodeSig: sig,
+                              nodeTarget: fp,
+                              nodeLabel: `${node.id} (${fp})`,
+                              cwd,
+                            });
                             setRenameVal(e.name);
                           }}
                           className="btn-ghost w-11 py-0.5 text-center text-[10px] uppercase cursor-pointer"
@@ -603,67 +666,77 @@ export function SftpPage({ node, toast }: SftpPageProps) {
 
       <Modal
         open={!!createModal}
-        title={createModal === 'dir' ? 'SFTP // NEW FOLDER' : 'SFTP // NEW FILE'}
+        title={createModal?.kind === 'dir' ? 'SFTP // NEW FOLDER' : 'SFTP // NEW FILE'}
         compact
         onClose={() => setCreateModal(null)}
       >
-        <div className="space-y-4 mono text-xs">
-          <div>
-            <label className="text-[10px] font-bold ink-muted block mb-1">NAME IN {cwd}</label>
-            <input
-              autoFocus
-              value={newName}
-              onChange={(e) => setNewName(e.target.value)}
-              onKeyDown={(e) => e.key === 'Enter' && handleCreate()}
-              placeholder={createModal === 'dir' ? 'configs' : '.env'}
-              className="w-full px-3 py-2 font-bold surface border hairline focus:outline-none focus:border-[var(--accent)]"
-            />
+        {createModal && (
+          <div className="space-y-4 mono text-xs">
+            <div className="p-2 rounded-lg surface-alt border hairline text-[11px] ink-soft truncate">
+              TARGET: <b>{createModal.nodeLabel}</b> · {createModal.cwd}
+            </div>
+            <div>
+              <label className="text-[10px] font-bold ink-muted block mb-1">NAME IN {createModal.cwd}</label>
+              <input
+                autoFocus
+                value={newName}
+                onChange={(e) => setNewName(e.target.value)}
+                onKeyDown={(e) => e.key === 'Enter' && handleCreate()}
+                placeholder={createModal.kind === 'dir' ? 'configs' : '.env'}
+                className="w-full px-3 py-2 font-bold surface border hairline focus:outline-none focus:border-[var(--accent)]"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-3 border-t hairline">
+              <button
+                type="button"
+                onClick={() => setCreateModal(null)}
+                className="btn-ghost w-20 py-1.5 text-center cursor-pointer"
+              >
+                CANCEL
+              </button>
+              <button type="button" onClick={handleCreate} className="btn-accent w-24 py-1.5 text-center cursor-pointer">
+                CREATE
+              </button>
+            </div>
           </div>
-          <div className="flex justify-end gap-2 pt-3 border-t hairline">
-            <button
-              type="button"
-              onClick={() => setCreateModal(null)}
-              className="btn-ghost w-20 py-1.5 text-center cursor-pointer"
-            >
-              CANCEL
-            </button>
-            <button type="button" onClick={handleCreate} className="btn-accent w-24 py-1.5 text-center cursor-pointer">
-              CREATE
-            </button>
-          </div>
-        </div>
+        )}
       </Modal>
 
       <Modal
         open={!!renameTarget}
-        title={`RENAME // ${renameTarget || ''}`}
+        title={`RENAME // ${renameTarget?.name || ''}`}
         compact
         onClose={() => setRenameTarget(null)}
       >
-        <div className="space-y-4 mono text-xs">
-          <div>
-            <label className="text-[10px] font-bold ink-muted block mb-1">NEW NAME</label>
-            <input
-              autoFocus
-              value={renameVal}
-              onChange={(e) => setRenameVal(e.target.value)}
-              onKeyDown={(e) => e.key === 'Enter' && handleRename()}
-              className="w-full px-3 py-2 font-bold surface border hairline focus:outline-none focus:border-[var(--accent)]"
-            />
+        {renameTarget && (
+          <div className="space-y-4 mono text-xs">
+            <div className="p-2 rounded-lg surface-alt border hairline text-[11px] ink-soft truncate">
+              TARGET: <b>{renameTarget.nodeLabel}</b> · {renameTarget.cwd}
+            </div>
+            <div>
+              <label className="text-[10px] font-bold ink-muted block mb-1">NEW NAME</label>
+              <input
+                autoFocus
+                value={renameVal}
+                onChange={(e) => setRenameVal(e.target.value)}
+                onKeyDown={(e) => e.key === 'Enter' && handleRename()}
+                className="w-full px-3 py-2 font-bold surface border hairline focus:outline-none focus:border-[var(--accent)]"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-3 border-t hairline">
+              <button
+                type="button"
+                onClick={() => setRenameTarget(null)}
+                className="btn-ghost w-20 py-1.5 text-center cursor-pointer"
+              >
+                CANCEL
+              </button>
+              <button type="button" onClick={handleRename} className="btn-accent w-24 py-1.5 text-center cursor-pointer">
+                RENAME
+              </button>
+            </div>
           </div>
-          <div className="flex justify-end gap-2 pt-3 border-t hairline">
-            <button
-              type="button"
-              onClick={() => setRenameTarget(null)}
-              className="btn-ghost w-20 py-1.5 text-center cursor-pointer"
-            >
-              CANCEL
-            </button>
-            <button type="button" onClick={handleRename} className="btn-accent w-24 py-1.5 text-center cursor-pointer">
-              RENAME
-            </button>
-          </div>
-        </div>
+        )}
       </Modal>
     </section>
   );

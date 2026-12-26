@@ -144,6 +144,12 @@ pub struct ContainerInfo {
     pub status: String,
     pub ports: String,
     pub up: bool,
+    #[serde(default = "default_container_health")]
+    pub health: String,
+}
+
+fn default_container_health() -> String {
+    "none".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -214,8 +214,8 @@ html.theme-fade, html.theme-fade * {
  */
 .dot-healthy { width: 7px; height: 7px; border-radius: 9999px; background: var(--ok); display: inline-block; box-shadow: 0 0 0 2px var(--ok-soft); transition: background 180ms ease; }
 .dot-live    { width: 7px; height: 7px; border-radius: 9999px; background: var(--ok); display: inline-block; box-shadow: 0 0 0 2px var(--ok-soft); transition: background 180ms ease; }
-.dot-focus   { width: 7px; height: 7px; border-radius: 9999px; background: var(--accent); display: inline-block; box-shadow: 0 0 0 2px var(--accent-soft); }
-.dot-danger  { width: 7px; height: 7px; border-radius: 9999px; background: var(--danger); display: inline-block; box-shadow: 0 0 0 2px var(--danger-soft); }
+.dot-focus, .dot-warn { width: 7px; height: 7px; border-radius: 9999px; background: var(--accent); display: inline-block; box-shadow: 0 0 0 2px var(--accent-soft); }
+.dot-danger, .dot-error { width: 7px; height: 7px; border-radius: 9999px; background: var(--danger); display: inline-block; box-shadow: 0 0 0 2px var(--danger-soft); }
 .dot-ok      { width: 7px; height: 7px; border-radius: 9999px; background: var(--ink-muted); display: inline-block; }
 .dot-off     { width: 7px; height: 7px; border-radius: 9999px; border: 1.6px solid var(--ink-muted); display: inline-block; transition: background 180ms ease; }
 

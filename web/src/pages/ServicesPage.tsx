@@ -19,8 +19,8 @@ interface ServicesPageProps {
 }
 
 const INFRA_RE = /^(mysql|mariadb|postgres|redis|rabbitmq|minio|nacos|mongod|caddy|nginx|docker|podman|sing-box)/i;
-const MAX_UNITS = 300;
-const servicesCache = new Map<string, { units: ServiceRow[]; truncated: boolean }>();
+const MAX_RENDER_UNITS = 300;
+const servicesCache = new Map<string, { units: ServiceRow[] }>();
 const serviceDetailCache = new Map<string, string>();
 
 export function ServicesPage({ node, onOpenLogs, toast }: ServicesPageProps) {
@@ -30,7 +30,6 @@ export function ServicesPage({ node, onOpenLogs, toast }: ServicesPageProps) {
 
   const [boundSig, setBoundSig] = useState(sig);
   const [units, setUnits] = useState<ServiceRow[]>(cached?.units ?? []);
-  const [truncated, setTruncated] = useState(cached?.truncated ?? false);
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<'all' | 'active' | 'inactive'>('all');
   const [loading, setLoading] = useState(Boolean(nodeId && !cached));
@@ -41,7 +40,6 @@ export function ServicesPage({ node, onOpenLogs, toast }: ServicesPageProps) {
   if (boundSig !== sig) {
     setBoundSig(sig);
     setUnits(cached?.units ?? []);
-    setTruncated(cached?.truncated ?? false);
     setLoading(Boolean(nodeId && !cached));
     setExpandedUnit(null);
   }
@@ -57,7 +55,7 @@ export function ServicesPage({ node, onOpenLogs, toast }: ServicesPageProps) {
     try {
       const res = await api.exec(
         reqNodeId,
-        `systemctl list-units --type=service --all --no-pager --no-legend | head -n ${MAX_UNITS + 1}`,
+        'systemctl list-units --type=service --all --no-pager --no-legend',
       );
       if (activeSigRef.current !== reqSig) return;
       if (res.exit_code !== 0 && !res.stdout.trim()) {
@@ -68,9 +66,7 @@ export function ServicesPage({ node, onOpenLogs, toast }: ServicesPageProps) {
         .split('\n')
         .map((l) => l.trim().replace(/^●\s*/, ''))
         .filter(Boolean);
-      const isTrunc = rawLines.length > MAX_UNITS;
       const parsed: ServiceRow[] = rawLines
-        .slice(0, MAX_UNITS)
         .map((line) => {
           const p = line.split(/\s+/);
           return {
@@ -82,9 +78,8 @@ export function ServicesPage({ node, onOpenLogs, toast }: ServicesPageProps) {
           };
         })
         .filter((u) => u.unit.endsWith('.service'));
-      servicesCache.set(reqSig, { units: parsed, truncated: isTrunc });
+      servicesCache.set(reqSig, { units: parsed });
       setUnits(parsed);
-      setTruncated(isTrunc);
     } catch (e) {
       if (activeSigRef.current !== reqSig) return;
       if (!silent) toast(`Failed: ${String(e)}`);
@@ -98,19 +93,16 @@ export function ServicesPage({ node, onOpenLogs, toast }: ServicesPageProps) {
     setExpandedUnit(null);
     if (!node) {
       setUnits([]);
-      setTruncated(false);
       setLoading(false);
       return;
     }
     const hit = servicesCache.get(sig);
     if (hit) {
       setUnits(hit.units);
-      setTruncated(hit.truncated);
       setLoading(false);
       loadUnits(true);
     } else {
       setUnits([]);
-      setTruncated(false);
       setLoading(true);
       loadUnits(false);
     }
@@ -171,7 +163,9 @@ export function ServicesPage({ node, onOpenLogs, toast }: ServicesPageProps) {
     return u.unit.toLowerCase().includes(q) || u.desc.toLowerCase().includes(q);
   });
   const infra = filtered.filter((u) => INFRA_RE.test(u.unit));
-  const apps = filtered.filter((u) => !INFRA_RE.test(u.unit));
+  const allApps = filtered.filter((u) => !INFRA_RE.test(u.unit));
+  const apps = allApps.slice(0, MAX_RENDER_UNITS);
+  const renderCapped = allApps.length > MAX_RENDER_UNITS;
 
   const renderRow = (u: ServiceRow) => {
     const running = u.active === 'active';
@@ -338,9 +332,9 @@ export function ServicesPage({ node, onOpenLogs, toast }: ServicesPageProps) {
         </div>
       ) : (
         <div className="space-y-4">
-          {truncated && (
+          {renderCapped && (
             <div className="px-3 py-2 rounded-lg bg-accent-soft text-xs font-medium">
-              Showing first {MAX_UNITS} systemd services — use filter to narrow down.
+              Showing {MAX_RENDER_UNITS} of {allApps.length} matching services (all {units.length} units indexed — type in Filter to search any service).
             </div>
           )}
 
@@ -352,7 +346,7 @@ export function ServicesPage({ node, onOpenLogs, toast }: ServicesPageProps) {
           )}
 
           <div className="space-y-1.5">
-            <div className="text-xs font-medium ink-muted px-1">System &amp; Applications ({apps.length})</div>
+            <div className="text-xs font-medium ink-muted px-1">System &amp; Applications ({allApps.length})</div>
             <div className="panel-card divide-y divide-[var(--line)]">
               {apps.length === 0 ? (
                 <div className="py-10 text-center text-xs ink-muted">No matching systemd services</div>

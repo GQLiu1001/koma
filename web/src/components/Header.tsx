@@ -2,7 +2,7 @@ import { useRef, useState } from 'react';
 import { ChevronDown, Moon, Pencil, Plus, Search, Shield, Sparkles, Sun, Zap } from 'lucide-react';
 import { api } from '../api/client';
 import { useRunningTasks } from '../api/tasks';
-import type { NodeItem, TabId } from '../types/koma';
+import type { NodeItem, NodeReachability, TabId } from '../types/koma';
 import { PortalDropdown } from './PortalDropdown';
 
 interface HeaderProps {
@@ -10,6 +10,8 @@ interface HeaderProps {
   obsidian: boolean;
   nodes: NodeItem[];
   currentNodeId: string;
+  nodeHealth: Record<string, NodeReachability>;
+  onReportNodeHealth: (id: string, state: NodeReachability) => void;
   version: string;
   pendingApprovals: number;
   onSelectNode: (id: string) => void;
@@ -24,11 +26,19 @@ interface HeaderProps {
   toast: (msg: string) => void;
 }
 
+function reachabilityDotClass(status: NodeReachability | undefined): string {
+  if (status === 'healthy') return 'dot-healthy';
+  if (status === 'offline') return 'dot-error';
+  return 'dot-off';
+}
+
 export function Header({
   booting,
   obsidian,
   nodes,
   currentNodeId,
+  nodeHealth,
+  onReportNodeHealth,
   pendingApprovals,
   onSelectNode,
   onSelectTab,
@@ -47,6 +57,7 @@ export function Header({
   const runningTasks = useRunningTasks();
   const triggerRef = useRef<HTMLButtonElement>(null);
   const cur = nodes.find((n) => n.id === currentNodeId) || null;
+  const curHealth: NodeReachability | undefined = cur ? nodeHealth[cur.id] : undefined;
 
   const pingNode = async (id: string) => {
     setPingMap((m) => ({ ...m, [id]: '…' }));
@@ -54,12 +65,15 @@ export function Header({
       const res = await api.testNode(id);
       if (res.ok) {
         setPingMap((m) => ({ ...m, [id]: `${res.latency_ms}ms` }));
+        onReportNodeHealth(id, 'healthy');
       } else {
         setPingMap((m) => ({ ...m, [id]: 'Failed' }));
+        onReportNodeHealth(id, 'offline');
         toast(`SSH unreachable: ${res.error || id}`);
       }
     } catch {
       setPingMap((m) => ({ ...m, [id]: 'Failed' }));
+      onReportNodeHealth(id, 'offline');
       toast(`SSH unreachable: ${id}`);
     }
   };
@@ -96,7 +110,7 @@ export function Header({
               </span>
             ) : (
               <span className="flex items-center gap-2 min-w-0">
-                <span className={`${cur ? 'dot-healthy' : 'dot-off'} shrink-0`} />
+                <span className={`${cur ? reachabilityDotClass(curHealth) : 'dot-off'} shrink-0`} />
                 <span className="font-semibold truncate" title={cur ? `${cur.id} (${cur.user}@${cur.host}:${cur.port})` : 'No host'}>
                   {cur ? cur.id : 'No host'}
                 </span>
@@ -127,7 +141,7 @@ export function Header({
                   <div
                     key={n.id}
                     className={`w-full px-2.5 py-2 rounded-lg flex items-center justify-between gap-2 text-xs ${
-                      active ? 'surface-alt font-semibold' : 'hover:bg-[var(--surface-alt)] ink-soft'
+                      active ? 'surface-alt font-semibold border hairline' : 'hover:bg-[var(--surface-alt)] ink-soft'
                     }`}
                   >
                     <button
@@ -140,10 +154,13 @@ export function Header({
                       className="flex-1 text-left min-w-0 cursor-pointer"
                     >
                       <div className="flex items-center gap-2">
-                        <span className={`${active ? 'dot-healthy' : 'dot-off'} shrink-0`} />
+                        <span className={`${reachabilityDotClass(nodeHealth[n.id])} shrink-0`} />
                         <span className="font-semibold truncate" title={n.id}>
                           {n.id}
                         </span>
+                        {active && (
+                          <span className="text-[10px] px-1.5 py-0.2 rounded border hairline ink-muted">Current</span>
+                        )}
                       </div>
                       <div className="mono text-[11px] ink-muted pl-4 mt-0.5 truncate" title={`${txt} · ${n.key_path}`}>
                         {txt}
@@ -224,8 +241,14 @@ export function Header({
         {runningTasks.length > 0 && (
           <button
             type="button"
-            onClick={() => onSelectTab(runningTasks[0].tab)}
-            title="Jump to active background task"
+            onClick={() => {
+              const t = runningTasks[0];
+              if (t.nodeId && nodes.some((n) => n.id === t.nodeId)) {
+                onSelectNode(t.nodeId);
+              }
+              onSelectTab(t.tab);
+            }}
+            title={`Jump to ${runningTasks[0].label}${runningTasks[0].nodeId ? ` on ${runningTasks[0].nodeId}` : ''}`}
             className="btn-accent px-2.5 py-1 text-[11px] mono cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap"
           >
             <span className="inline-block w-2 h-2 rounded-full bg-white animate-pulse" />

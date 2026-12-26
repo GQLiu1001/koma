@@ -62,7 +62,7 @@ function buildSingboxProvisionScript(port: number, sni: string): string {
     'PUB=$(echo "$KP" | awk "/PublicKey:/ {print \\$2}")',
     'SID=$(sing-box generate rand --hex 8)',
     'mkdir -p /etc/sing-box',
-    `cat > /etc/sing-box/config.json <<EOF
+    `cat > /etc/sing-box/config.json.koma.tmp <<EOF
 {
   "log": { "level": "warn", "timestamp": true },
   "inbounds": [
@@ -91,20 +91,29 @@ function buildSingboxProvisionScript(port: number, sni: string): string {
   ]
 }
 EOF`,
-    `cat > /etc/sing-box/koma-client.json <<EOF
+    'chmod 600 /etc/sing-box/config.json.koma.tmp',
+    'sing-box check -c /etc/sing-box/config.json.koma.tmp',
+    'if [ -f /etc/sing-box/config.json ]; then cp -p /etc/sing-box/config.json /etc/sing-box/config.json.koma.bak; fi',
+    'mv -f /etc/sing-box/config.json.koma.tmp /etc/sing-box/config.json',
+    `cat > /etc/sing-box/koma-client.json.tmp <<EOF
 {"port":${safePort},"sni":"${safeSni}","uuid":"$UUID","public_key":"$PUB","short_id":"$SID"}
 EOF`,
-    'chmod 600 /etc/sing-box/config.json /etc/sing-box/koma-client.json',
-    'sing-box check -c /etc/sing-box/config.json',
+    'chmod 600 /etc/sing-box/config.json /etc/sing-box/koma-client.json.tmp',
     `if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then ufw allow ${safePort}/tcp >/dev/null 2>&1 || true; fi`,
     'echo "[4/4] Starting sing-box systemd service..."',
-    'systemctl enable --now sing-box && systemctl restart sing-box',
+    'if systemctl enable --now sing-box && systemctl restart sing-box; then',
+    '  mv -f /etc/sing-box/koma-client.json.tmp /etc/sing-box/koma-client.json',
+    'else',
+    '  rm -f /etc/sing-box/koma-client.json.tmp',
+    '  if [ -f /etc/sing-box/config.json.koma.bak ]; then cp -p /etc/sing-box/config.json.koma.bak /etc/sing-box/config.json && systemctl restart sing-box || true; fi',
+    '  exit 17',
+    'fi',
     'echo "DONE: VLESS + Reality is live!"',
   ].join('\n');
 }
 
 type ProxyCacheEntry = {
-  status: 'ready' | 'missing' | 'error';
+  status: 'ready' | 'unmanaged' | 'missing' | 'error';
   raw: string;
   ver: string;
   err: string;
@@ -154,7 +163,7 @@ function parseLiveRoutes(raw: string, engine: 'caddy' | 'nginx'): LiveRouteRow[]
       .join('\n');
 
     if (engine === 'caddy') {
-      const managedByRelease = /^koma-.+\.caddy$/i.test(baseName);
+      const managedByRelease = /^koma-(?!routes\.caddy$).+\.caddy$/i.test(baseName);
       const blockRe = /([^\s{#][^\n{#]*?)\s*\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}/g;
       let bm: RegExpExecArray | null;
       while ((bm = blockRe.exec(cleaned)) !== null) {
@@ -232,7 +241,7 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
   const hit = sig ? proxyCache.get(cacheKey) : undefined;
 
   const [boundKey, setBoundKey] = useState(cacheKey);
-  const [status, setStatus] = useState<'idle' | 'loading' | 'ready' | 'missing' | 'error'>(
+  const [status, setStatus] = useState<'idle' | 'loading' | 'ready' | 'unmanaged' | 'missing' | 'error'>(
     !nodeId ? 'idle' : hit ? hit.status : 'loading',
   );
   const [ver, setVer] = useState(hit?.ver || '');
@@ -243,6 +252,7 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
   const [remoteRaw, setRemoteRaw] = useState(hit?.raw || '');
   const [applying, setApplying] = useState(false);
   const [rawConfigOpen, setRawConfigOpen] = useState(false);
+  const [confirmUnmanagedOverwrite, setConfirmUnmanagedOverwrite] = useState(false);
 
   // Synchronous Frame-0 reset before paint when switching Caddy / Nginx / Sing-box or SSH host
   if (boundKey !== cacheKey) {
@@ -252,6 +262,7 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
     setErrMsg(hit?.err || '');
     setRealityMeta(hit?.reality ?? null);
     setRemoteRaw(hit?.raw || '');
+    setConfirmUnmanagedOverwrite(false);
   }
 
   // Sing-box Reality setup state
@@ -267,6 +278,10 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
   const [host, setHost] = useState('');
   const [upstream, setUpstream] = useState('127.0.0.1:8080');
   const [https, setHttps] = useState(true);
+
+  useEffect(() => {
+    setAddOpen(false);
+  }, [cacheKey]);
 
   const activeKeyRef = useRef(cacheKey);
   activeKeyRef.current = cacheKey;
@@ -319,7 +334,7 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
 
     const checkCmd =
       engine === 'singbox'
-        ? 'if command -v sing-box >/dev/null 2>&1 && [ -f /etc/sing-box/koma-client.json ]; then echo "OK:$(sing-box version | head -n1)"; echo "ACTIVE:$(systemctl is-active sing-box 2>/dev/null || echo inactive)"; echo "BBR:$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo cubic)"; cat /etc/sing-box/koma-client.json; else echo "MISSING"; fi'
+        ? 'if command -v sing-box >/dev/null 2>&1 && [ -f /etc/sing-box/koma-client.json ]; then echo "OK:$(sing-box version | head -n1)"; echo "ACTIVE:$(systemctl is-active sing-box 2>/dev/null || echo inactive)"; echo "BBR:$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo cubic)"; cat /etc/sing-box/koma-client.json; elif command -v sing-box >/dev/null 2>&1 && [ -f /etc/sing-box/config.json ]; then echo "UNMANAGED:$(sing-box version | head -n1)"; echo "ACTIVE:$(systemctl is-active sing-box 2>/dev/null || echo inactive)"; else echo "MISSING"; fi'
         : engine === 'caddy'
           ? 'if command -v caddy >/dev/null 2>&1; then echo "OK:$(caddy version | head -n1)"; for f in /etc/caddy/Caddyfile /etc/caddy/conf.d/*.caddy; do [ -f "$f" ] && echo "# --- $f ---" && cat "$f"; done; else echo "MISSING"; fi'
           : 'if command -v nginx >/dev/null 2>&1; then echo "OK:$(nginx -v 2>&1)"; for f in /etc/nginx/conf.d/*.conf /etc/nginx/sites-enabled/*; do [ -f "$f" ] && echo "# --- $f ---" && cat "$f"; done; else echo "MISSING"; fi';
@@ -371,6 +386,21 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
           setErrMsg('');
           setStatus('ready');
         }
+      } else if (first.startsWith('UNMANAGED:')) {
+        const version = first.slice('UNMANAGED:'.length).trim();
+        const activeLine = (lines.find((l) => l.startsWith('ACTIVE:')) || '').replace('ACTIVE:', '').trim();
+        proxyCache.set(reqCacheKey, {
+          status: 'unmanaged',
+          raw: activeLine,
+          ver: version,
+          err: '',
+          reality: null,
+        });
+        setVer(version);
+        setRemoteRaw(activeLine);
+        setRealityMeta(null);
+        setErrMsg('');
+        setStatus('unmanaged');
       } else if (first === 'MISSING') {
         proxyCache.set(reqCacheKey, { status: 'missing', raw: '', ver: '', err: '' });
         setVer('');
@@ -401,13 +431,19 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
     probeEngine(false);
   }, [cacheKey, installTask?.running]);
 
-  const handleInstall = async () => {
+  const handleInstall = async (overridePort?: number, overrideSni?: string) => {
     if (!node || installing) return;
+    if (engine === 'singbox' && status === 'unmanaged' && !confirmUnmanagedOverwrite) {
+      toast('Confirm backup & overwrite of existing /etc/sing-box/config.json first');
+      return;
+    }
     const reqNodeId = node.id;
     const reqCacheKey = cacheKey;
+    const effectivePort = overridePort ?? (parseInt(sbPort, 10) || 443);
+    const effectiveSni = overrideSni ?? sbSni;
     const cmd =
       engine === 'singbox'
-        ? buildSingboxProvisionScript(parseInt(sbPort, 10) || 443, sbSni)
+        ? buildSingboxProvisionScript(effectivePort, effectiveSni)
         : INSTALL_CMDS[engine];
     const labelName = engine === 'singbox' ? 'Sing-box Reality' : engine === 'caddy' ? 'Caddy' : 'Nginx';
 
@@ -420,6 +456,7 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
       headerLine: `Provisioning ${labelName} on ${reqNodeId}…\n\n`,
       onFinish: async (res) => {
         if (res.exit_code === 0) {
+          setConfirmUnmanagedOverwrite(false);
           proxyCache.delete(reqCacheKey);
           clearTask(installTaskKey);
           toast(`${labelName} ready on ${reqNodeId}`);
@@ -450,7 +487,9 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
     )
     .join('\n\n');
 
-  const targetConfPath = engine === 'nginx' ? '/etc/nginx/conf.d/koma-routes.conf' : '/etc/caddy/Caddyfile';
+  // Write KOMA-managed manual routes to dedicated drop-in files so pre-existing sites in /etc/caddy/Caddyfile or /etc/nginx/nginx.conf are NEVER overwritten!
+  const targetConfPath =
+    engine === 'nginx' ? '/etc/nginx/conf.d/koma-routes.conf' : '/etc/caddy/conf.d/koma-routes.caddy';
   const liveConfigLabel =
     engine === 'nginx' ? '/etc/nginx/conf.d/*.conf' : '/etc/caddy/Caddyfile + conf.d/*.caddy';
   const previewText = routes.length > 0 ? generated : remoteRaw || '# Empty configuration';
@@ -461,37 +500,37 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
     if (!node || applying || engine === 'singbox') return;
     setApplying(true);
     try {
+      const prepAndBackupCmd =
+        engine === 'caddy'
+          ? `set -e; mkdir -p /etc/caddy/conf.d; touch /etc/caddy/Caddyfile; grep -qF 'import /etc/caddy/conf.d/*.caddy' /etc/caddy/Caddyfile || printf '\\nimport /etc/caddy/conf.d/*.caddy\\n' >> /etc/caddy/Caddyfile; if [ -f '${targetConfPath}' ]; then cp -p '${targetConfPath}' '${targetConfPath}.koma.bak'; else rm -f '${targetConfPath}.koma.bak'; fi`
+          : `set -e; mkdir -p /etc/nginx/conf.d; if [ -f '${targetConfPath}' ]; then cp -p '${targetConfPath}' '${targetConfPath}.koma.bak'; else rm -f '${targetConfPath}.koma.bak'; fi`;
+
+      const prepRes = await api.exec(node.id, prepAndBackupCmd);
+      if (prepRes.exit_code !== 0) {
+        toast(`Backup failed — configuration untouched: ${(prepRes.stderr || prepRes.stdout).trim().slice(0, 80)}`);
+        return;
+      }
+
       if (routes.length > 0) {
-        if (engine === 'caddy') {
-          await api.exec(node.id, 'mkdir -p /etc/caddy/conf.d');
-        }
-        await api.exec(node.id, `cp -f '${targetConfPath}' '${targetConfPath}.koma.bak' 2>/dev/null || true`);
-        const bodyText =
-          engine === 'caddy'
-            ? `${generated}\n\nimport /etc/caddy/conf.d/*.caddy\n`
-            : `${generated}\n`;
-        const file = new File([bodyText], 'proxy.conf', { type: 'text/plain' });
+        const file = new File([`${generated}\n`], 'koma-routes.conf', { type: 'text/plain' });
         await api.uploadFile(node.id, targetConfPath, file);
-
-        const validateAndReload =
-          engine === 'nginx'
-            ? `if nginx -t 2>&1; then systemctl reload nginx; else cp -f '${targetConfPath}.koma.bak' '${targetConfPath}' 2>/dev/null || rm -f '${targetConfPath}'; exit 1; fi`
-            : `if caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile 2>&1; then systemctl reload caddy || caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile; else cp -f '${targetConfPath}.koma.bak' '${targetConfPath}' 2>/dev/null || true; exit 1; fi`;
-
-        const res = await api.exec(node.id, validateAndReload);
-        if (res.exit_code === 0) {
-          toast(`Applied & reloaded ${engine}`);
-          await probeEngine(false);
-        } else {
-          toast(`Validation failed (rolled back): ${(res.stdout || res.stderr).trim().slice(0, 80)}`);
-        }
       } else {
-        const cmd =
-          engine === 'nginx'
-            ? 'nginx -t && systemctl reload nginx'
-            : 'systemctl reload caddy || caddy reload --config /etc/caddy/Caddyfile';
-        const res = await api.exec(node.id, cmd);
-        toast(res.exit_code === 0 ? `Reloaded ${engine}` : `Reload failed: ${(res.stderr || res.stdout).trim().slice(0, 70)}`);
+        await api.exec(node.id, `rm -f '${targetConfPath}'`);
+      }
+
+      // Roll back drop-in file if EITHER validation OR live reload fails (P1-21)
+      const rollbackSnippet = `if [ -f '${targetConfPath}.koma.bak' ]; then mv -f '${targetConfPath}.koma.bak' '${targetConfPath}'; else rm -f '${targetConfPath}'; fi`;
+      const validateAndReload =
+        engine === 'nginx'
+          ? `if (nginx -t 2>&1 && systemctl reload nginx 2>&1); then rm -f '${targetConfPath}.koma.bak'; else ${rollbackSnippet}; exit 1; fi`
+          : `if (caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile 2>&1 && (systemctl reload caddy 2>&1 || caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile 2>&1)); then rm -f '${targetConfPath}.koma.bak'; else ${rollbackSnippet}; exit 1; fi`;
+
+      const res = await api.exec(node.id, validateAndReload);
+      if (res.exit_code === 0) {
+        toast(routes.length > 0 ? `Applied & reloaded ${engine}` : `Reloaded ${engine}`);
+        await probeEngine(false);
+      } else {
+        toast(`Apply/reload failed (rolled back): ${(res.stdout || res.stderr).trim().slice(0, 85)}`);
       }
     } catch (e) {
       toast(`Failed: ${String(e)}`);
@@ -621,7 +660,7 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
 
   // ---------- SING-BOX VLESS + REALITY + BBR OVERSEAS TUNNEL MODE ----------
   if (engine === 'singbox') {
-    if (status === 'missing' || status === 'error' || !realityMeta) {
+    if (status === 'missing' || status === 'unmanaged' || status === 'error' || !realityMeta) {
       return (
         <section className="page-enter space-y-5">
           {headerBar}
@@ -636,7 +675,26 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
               </div>
             </div>
 
-            {status === 'missing' && (
+            {status === 'unmanaged' && (
+              <div className="p-3.5 rounded-xl bg-accent-soft border border-[var(--accent)] space-y-2.5">
+                <div className="font-semibold">
+                  Existing Sing-box installation detected ({ver || 'sing-box'} · {remoteRaw || 'installed'})
+                </div>
+                <div className="ink-soft leading-relaxed">
+                  <code className="mono">/etc/sing-box/config.json</code> already exists on <b className="mono">{nodeId}</b> and is not managed by KOMA. Provisioning will back up the existing file to <code className="mono">/etc/sing-box/config.json.koma.bak</code> before replacing it.
+                </div>
+                <label className="inline-flex items-center gap-2 font-medium cursor-pointer pt-0.5">
+                  <input
+                    type="checkbox"
+                    checked={confirmUnmanagedOverwrite}
+                    onChange={(e) => setConfirmUnmanagedOverwrite(e.target.checked)}
+                  />
+                  <span>Back up existing config.json and replace with KOMA VLESS + Reality profile</span>
+                </label>
+              </div>
+            )}
+
+            {(status === 'missing' || (status === 'unmanaged' && confirmUnmanagedOverwrite)) && (
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
                 <div>
                   <label className="text-[11px] font-medium ink-muted block mb-1">Listen Port</label>
@@ -682,14 +740,18 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
               >
                 Retry Probe
               </button>
-              {status === 'missing' && (
+              {(status === 'missing' || status === 'unmanaged') && (
                 <button
                   type="button"
-                  disabled={installing}
-                  onClick={handleInstall}
-                  className="btn-accent px-4 py-2 cursor-pointer disabled:opacity-80"
+                  disabled={installing || (status === 'unmanaged' && !confirmUnmanagedOverwrite)}
+                  onClick={() => handleInstall()}
+                  className="btn-accent px-4 py-2 cursor-pointer disabled:opacity-45"
                 >
-                  {installing ? `Provisioning · ${installTask?.elapsedSec ?? 0}s` : 'Provision Reality + BBR'}
+                  {installing
+                    ? `Provisioning · ${installTask?.elapsedSec ?? 0}s`
+                    : status === 'unmanaged'
+                      ? 'Back Up & Provision Reality'
+                      : 'Provision Reality + BBR'}
                 </button>
               )}
             </div>
@@ -775,7 +837,7 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
                 onClick={() => {
                   setSbPort(String(realityMeta.port));
                   setSbSni(realityMeta.sni);
-                  handleInstall();
+                  handleInstall(realityMeta.port, realityMeta.sni);
                 }}
                 title="Regenerate UUID, Reality x25519 keys & ShortID"
                 className="btn-ghost px-2.5 py-1.5 inline-flex items-center gap-1 cursor-pointer"
@@ -835,7 +897,7 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
                 <button
                   type="button"
                   disabled={installing}
-                  onClick={handleInstall}
+                  onClick={() => handleInstall()}
                   className="btn-accent w-40 py-2 text-center text-xs cursor-pointer disabled:opacity-80"
                 >
                   {installing ? `Installing · ${installTask?.elapsedSec ?? 0}s` : `Install ${label}`}

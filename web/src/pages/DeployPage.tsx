@@ -84,6 +84,8 @@ export function DeployPage({ node, onSwitchTab, toast }: DeployPageProps) {
   const [mem, setMem] = useState(PRESETS[0].mem);
   const [mount, setMount] = useState(PRESETS[0].mount);
   const [cmd, setCmd] = useState(PRESETS[0].cmd);
+  const [existingContainers, setExistingContainers] = useState<string[]>([]);
+  const [armedReplaceKey, setArmedReplaceKey] = useState<string | null>(null);
   const deployTaskKey = `deploy:${sig}`;
   const deployTask = useTask(deployTaskKey);
   const [lastVerifyStatus, setLastVerifyStatus] = useState<'Idle' | 'Live' | 'Exited' | 'Failed'>('Idle');
@@ -91,8 +93,10 @@ export function DeployPage({ node, onSwitchTab, toast }: DeployPageProps) {
   const log = deployTask?.log || '$ ready';
 
   useEffect(() => {
+    setArmedReplaceKey(null);
     if (!node) {
       setDetectedRuntimes(null);
+      setExistingContainers([]);
       return;
     }
     const reqSig = sig;
@@ -105,7 +109,7 @@ export function DeployPage({ node, onSwitchTab, toast }: DeployPageProps) {
     api
       .exec(
         node.id,
-        'echo "P:$(command -v podman >/dev/null 2>&1 && echo 1 || echo 0) D:$(command -v docker >/dev/null 2>&1 && echo 1 || echo 0)"',
+        'echo "P:$(command -v podman >/dev/null 2>&1 && echo 1 || echo 0) D:$(command -v docker >/dev/null 2>&1 && echo 1 || echo 0)"; (podman ps -a --format "C:{{.Names}}" 2>/dev/null || docker ps -a --format "C:{{.Names}}" 2>/dev/null || true)',
       )
       .then((res) => {
         const podman = res.stdout.includes('P:1');
@@ -115,6 +119,12 @@ export function DeployPage({ node, onSwitchTab, toast }: DeployPageProps) {
         setDetectedRuntimes(info);
         if (!podman && docker) setRuntime('docker');
         else if (podman) setRuntime('podman');
+        const names = res.stdout
+          .split('\n')
+          .filter((l) => l.startsWith('C:'))
+          .map((l) => l.slice(2).trim())
+          .filter(Boolean);
+        setExistingContainers(names);
       })
       .catch(() => {});
   }, [sig]);
@@ -133,32 +143,89 @@ export function DeployPage({ node, onSwitchTab, toast }: DeployPageProps) {
   const cleanName = (name.trim() || 'app').replace(/[^a-zA-Z0-9._-]/g, '');
   const cleanPort = (port.trim() || '8080').replace(/[^0-9:]/g, '');
   const portPair = cleanPort.includes(':') ? cleanPort : `${cleanPort}:${cleanPort}`;
+  const safeImage = (image.trim() || 'alpine:3.20').replace(/'/g, '');
   const mountFlag = mount.trim() ? ` -v '${mount.trim().replace(/'/g, '')}'` : '';
-  const fullCmd = `(${runtime} network inspect koma-net >/dev/null 2>&1 || ${runtime} network create koma-net >/dev/null 2>&1 || true) && (${runtime} rm -f ${cleanName} >/dev/null 2>&1 || true) && ${runtime} run -d --restart=always --network koma-net --name ${cleanName} -m ${mem || '512m'}${mountFlag} -p 127.0.0.1:${portPair} ${image}${cmd.trim() ? ` ${cmd.trim()}` : ''}`;
+  const runCmdBody = `${runtime} run -d --restart=always --network koma-net --name ${cleanName} -m ${mem || '512m'}${mountFlag} -p 127.0.0.1:${portPair} '${safeImage}'${cmd.trim() ? ` ${cmd.trim()}` : ''}`;
+  const fullCmd = `(${runtime} image inspect '${safeImage}' >/dev/null 2>&1 || ${runtime} pull '${safeImage}') && (${runtime} network inspect koma-net >/dev/null 2>&1 || ${runtime} network create koma-net >/dev/null 2>&1 || true) && ${runCmdBody}`;
+  const willReplaceExisting = existingContainers.includes(cleanName);
+  const replaceConfirmKey = `${sig}:${runtime}:${cleanName}`;
 
   const runDeploy = async () => {
     if (!node || deployTask?.running) {
       if (!node) toast('Connect an SSH host first');
       return;
     }
+    if (willReplaceExisting && armedReplaceKey !== replaceConfirmKey) {
+      setArmedReplaceKey(replaceConfirmKey);
+      toast(`Container '${cleanName}' already exists on ${node.id} — click again to confirm safe replacement`);
+      return;
+    }
+    setArmedReplaceKey(null);
+    const targetNode = node;
     const hostDir = mount.trim().split(':')[0];
-    const prep = hostDir && hostDir.startsWith('/') ? `mkdir -p '${hostDir.replace(/'/g, '')}' && ` : '';
-    const verifyScript = `${prep}${fullCmd} && sleep 1.5 && STATE=$(${runtime} inspect -f '{{.State.Running}} {{.State.ExitCode}}' ${cleanName} 2>&1) && echo "INSPECT:$STATE" && ${runtime} logs --tail 80 ${cleanName} 2>&1`;
+    const prep = hostDir && hostDir.startsWith('/') ? `mkdir -p '${hostDir.replace(/'/g, '')}'` : 'true';
+    const prevBak = `${cleanName}-koma-prev`;
+
+    // Pull image BEFORE stopping existing container, and automatically roll back to previous container if new instance fails!
+    const verifyScript = [
+      'set -e',
+      prep,
+      `(${runtime} network inspect koma-net >/dev/null 2>&1 || ${runtime} network create koma-net >/dev/null 2>&1 || true)`,
+      `echo "Verifying / pulling image ${safeImage}..."`,
+      `${runtime} image inspect '${safeImage}' >/dev/null 2>&1 || ${runtime} pull '${safeImage}'`,
+      `HAD_PREV=0`,
+      `if ${runtime} container inspect '${cleanName}' >/dev/null 2>&1; then`,
+      `  HAD_PREV=1`,
+      `  ${runtime} rm -f '${prevBak}' >/dev/null 2>&1 || true`,
+      `  ${runtime} stop '${cleanName}' >/dev/null 2>&1 || true`,
+      `  ${runtime} rename '${cleanName}' '${prevBak}'`,
+      `fi`,
+      `if ! ${runCmdBody}; then`,
+      `  if [ "$HAD_PREV" -eq 1 ]; then`,
+      `    echo "Launch failed — restoring previous '${cleanName}' container..."`,
+      `    ${runtime} rm -f '${cleanName}' >/dev/null 2>&1 || true`,
+      `    ${runtime} rename '${prevBak}' '${cleanName}' && ${runtime} start '${cleanName}' || true`,
+      `  fi`,
+      `  exit 15`,
+      `fi`,
+      'sleep 1.5',
+      `STATE=$(${runtime} inspect -f '{{.State.Running}} {{.State.ExitCode}}' '${cleanName}' 2>&1 || echo "false 1")`,
+      'echo "INSPECT:$STATE"',
+      `${runtime} logs --tail 80 '${cleanName}' 2>&1 || true`,
+      'case "$STATE" in',
+      '  true*)',
+      `    if [ "$HAD_PREV" -eq 1 ]; then ${runtime} rm -f '${prevBak}' >/dev/null 2>&1 || true; fi`,
+      '    ;;',
+      '  *)',
+      `    if [ "$HAD_PREV" -eq 1 ]; then`,
+      `      echo "New container exited immediately — restoring previous '${cleanName}' container..."`,
+      `      ${runtime} rm -f '${cleanName}' >/dev/null 2>&1 || true`,
+      `      ${runtime} rename '${prevBak}' '${cleanName}' && ${runtime} start '${cleanName}' || true`,
+      `    fi`,
+      '    exit 16',
+      '    ;;',
+      'esac',
+    ].join('\n');
 
     await startStreamingTask({
       key: deployTaskKey,
       tab: 'deploy',
-      label: `Deploy ${cleanName} · ${node.id}`,
-      nodeId: node.id,
+      label: `Deploy ${cleanName} · ${targetNode.id}`,
+      nodeId: targetNode.id,
       command: verifyScript,
-      headerLine: `$ ${fullCmd}\nStreaming deploy & container health verification on ${node.id}…\n\n`,
+      headerLine: `$ ${fullCmd}\nStreaming deploy & container health verification on ${targetNode.id}…\n\n`,
       onFinish: (res) => {
         if (res.exit_code !== 0) {
-          setLastVerifyStatus('Failed');
-          toast('Deploy command failed');
+          setLastVerifyStatus(res.exit_code === 16 ? 'Exited' : 'Failed');
+          toast(
+            willReplaceExisting
+              ? `Deploy failed — previous '${cleanName}' container preserved`
+              : 'Deploy command failed',
+          );
         } else if (res.output.includes('INSPECT:true ')) {
           setLastVerifyStatus('Live');
-          toast(`${cleanName} is running`);
+          setExistingContainers((prev) => (prev.includes(cleanName) ? prev : [...prev, cleanName]));
+          toast(`${cleanName} is running on ${targetNode.id}`);
         } else {
           setLastVerifyStatus('Exited');
           toast(`${cleanName} exited after start — check logs`);
@@ -279,11 +346,17 @@ export function DeployPage({ node, onSwitchTab, toast }: DeployPageProps) {
             type="button"
             disabled={status === 'Running'}
             onClick={runDeploy}
-            className="btn-accent w-full py-2.5 text-center text-xs cursor-pointer disabled:opacity-75"
+            className={`${
+              armedReplaceKey === replaceConfirmKey ? 'btn-danger' : 'btn-accent'
+            } w-full py-2.5 text-center text-xs cursor-pointer disabled:opacity-75`}
           >
             {status === 'Running'
               ? `Deploying · ${deployTask?.elapsedSec ?? 0}s…`
-              : `Deploy to ${nodeId || 'Node'}`}
+              : armedReplaceKey === replaceConfirmKey
+                ? `Confirm Replace '${cleanName}' on ${nodeId}`
+                : willReplaceExisting
+                  ? `Replace '${cleanName}' on ${nodeId || 'Node'}`
+                  : `Deploy to ${nodeId || 'Node'}`}
           </button>
         </div>
 

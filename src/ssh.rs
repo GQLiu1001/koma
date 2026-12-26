@@ -27,6 +27,7 @@ pub struct SshExecResult {
 struct TunnelSlot {
     node_target: String,
     local_port: u16,
+    scheme: &'static str,
     child: Child,
 }
 
@@ -47,11 +48,11 @@ impl TunnelManager {
         let target_fp = node.target_fingerprint();
 
         // Check existing live tunnel for this exact node + target fingerprint
-        let existing_port = {
+        let existing = {
             let mut map = self.active.lock().unwrap();
             if let Some(slot) = map.get_mut(&key) {
                 if slot.node_target == target_fp && slot.child.try_wait()?.is_none() {
-                    Some(slot.local_port)
+                    Some((slot.local_port, slot.scheme))
                 } else {
                     let _ = slot.child.start_kill();
                     map.remove(&key);
@@ -62,9 +63,9 @@ impl TunnelManager {
             }
         };
 
-        if let Some(port) = existing_port {
+        if let Some((port, scheme)) = existing {
             if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
-                return Ok(format!("http://127.0.0.1:{port}"));
+                return Ok(format!("{scheme}://127.0.0.1:{port}"));
             }
             let mut map = self.active.lock().unwrap();
             if let Some(mut old) = map.remove(&key) {
@@ -113,16 +114,19 @@ impl TunnelManager {
             bail!("timed out waiting for local SSH tunnel port {chosen_port} to bind");
         }
 
+        let scheme = detect_tunnel_scheme(chosen_port, remote_port).await;
+
         let mut map = self.active.lock().unwrap();
         map.insert(
             key,
             TunnelSlot {
                 node_target: target_fp,
                 local_port: chosen_port,
+                scheme,
                 child,
             },
         );
-        Ok(format!("http://127.0.0.1:{chosen_port}"))
+        Ok(format!("{scheme}://127.0.0.1:{chosen_port}"))
     }
 
     pub fn close_node_tunnels(&self, node_id: &str) {
@@ -135,6 +139,64 @@ impl TunnelManager {
             }
         }
     }
+
+    pub fn close_all(&self) {
+        let mut map = self.active.lock().unwrap();
+        for (_, mut slot) in map.drain() {
+            let _ = slot.child.start_kill();
+        }
+    }
+}
+
+impl Drop for TunnelManager {
+    fn drop(&mut self) {
+        self.close_all();
+    }
+}
+
+async fn detect_tunnel_scheme(local_port: u16, remote_port: u16) -> &'static str {
+    if matches!(remote_port, 443 | 6443 | 8006 | 8443 | 9443) {
+        return "https";
+    }
+    // Fast check if local forwarded web UI requires TLS (e.g. self-signed HTTPS admin UI on custom port)
+    if let Ok(out) = Command::new("/usr/bin/curl")
+        .args([
+            "-sS",
+            "-o",
+            "/dev/null",
+            "-w",
+            "%{http_code}",
+            "--max-time",
+            "1",
+            &format!("http://127.0.0.1:{local_port}/"),
+        ])
+        .output()
+        .await
+    {
+        let code = String::from_utf8_lossy(&out.stdout);
+        if code.trim() == "000" || code.trim() == "400" {
+            if let Ok(tls_out) = Command::new("/usr/bin/curl")
+                .args([
+                    "-skS",
+                    "-o",
+                    "/dev/null",
+                    "-w",
+                    "%{http_code}",
+                    "--max-time",
+                    "1",
+                    &format!("https://127.0.0.1:{local_port}/"),
+                ])
+                .output()
+                .await
+            {
+                let tls_code = String::from_utf8_lossy(&tls_out.stdout);
+                if tls_code.trim() != "000" && !tls_code.trim().is_empty() {
+                    return "https";
+                }
+            }
+        }
+    }
+    "http"
 }
 
 pub fn validate_identifier(s: &str) -> Result<()> {
@@ -312,23 +374,69 @@ pub async fn exec(node: &Node, remote_cmd: &str) -> Result<SshExecResult> {
     exec_with_timeout(node, remote_cmd, timeout).await
 }
 
+async fn read_capped_stream<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    max_bytes: usize,
+) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut kept = Vec::with_capacity(max_bytes.min(16 * 1024));
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        if kept.len() < max_bytes {
+            let take = (max_bytes - kept.len()).min(n);
+            kept.extend_from_slice(&buf[..take]);
+        }
+    }
+    Ok(kept)
+}
+
 pub async fn exec_with_timeout(node: &Node, remote_cmd: &str, timeout_secs: u64) -> Result<SshExecResult> {
     let start = Instant::now();
     let mut cmd = build_ssh_command(node)?;
-    cmd.arg(ssh_destination(node)).arg(remote_cmd);
+    cmd.arg(ssh_destination(node))
+        .arg(remote_cmd)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
 
-    let output = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
-        .await
-        .map_err(|_| anyhow!("SSH command timed out after {timeout_secs}s"))?
-        .context("failed to invoke ssh binary")?;
+    let mut child = cmd.spawn().context("failed to invoke ssh binary")?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
 
+    let out_task = tokio::spawn(async move {
+        match stdout {
+            Some(s) => read_capped_stream(s, MAX_EXEC_OUTPUT_BYTES).await,
+            None => Ok(Vec::new()),
+        }
+    });
+    let err_task = tokio::spawn(async move {
+        match stderr {
+            Some(s) => read_capped_stream(s, MAX_EXEC_OUTPUT_BYTES).await,
+            None => Ok(Vec::new()),
+        }
+    });
+
+    let status = match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()).await {
+        Ok(res) => res.context("failed waiting for ssh process")?,
+        Err(_) => {
+            let _ = child.kill().await;
+            out_task.abort();
+            err_task.abort();
+            bail!("SSH command timed out after {timeout_secs}s");
+        }
+    };
+
+    let out_bytes = out_task.await.unwrap_or_else(|_| Ok(Vec::new())).unwrap_or_default();
+    let err_bytes = err_task.await.unwrap_or_else(|_| Ok(Vec::new())).unwrap_or_default();
     let duration_ms = start.elapsed().as_millis() as u64;
-    let out_slice = &output.stdout[..output.stdout.len().min(MAX_EXEC_OUTPUT_BYTES)];
-    let err_slice = &output.stderr[..output.stderr.len().min(MAX_EXEC_OUTPUT_BYTES)];
+
     Ok(SshExecResult {
-        stdout: String::from_utf8_lossy(out_slice).to_string(),
-        stderr: String::from_utf8_lossy(err_slice).to_string(),
-        exit_code: output.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&out_bytes).to_string(),
+        stderr: String::from_utf8_lossy(&err_bytes).to_string(),
+        exit_code: status.code().unwrap_or(-1),
         duration_ms,
     })
 }
@@ -524,14 +632,13 @@ pub async fn upload_file(node: &Node, remote_path: &str, bytes: &[u8]) -> Result
     use tokio::io::AsyncWriteExt;
 
     let nonce: u32 = rand::thread_rng().r#gen();
-    let tmp_path = format!("{}.koma.tmp.{}", remote_path, nonce);
     let esc_dest = shell_escape(remote_path);
-    let esc_tmp = shell_escape(&tmp_path);
     let expected_len = bytes.len();
 
-    // Atomic upload: write to sibling tmp file, verify exact byte length, preserve mode if target exists, atomic mv -f
+    // Atomic upload: resolve symlinks so editing a symlink updates its target instead of breaking the link,
+    // write sibling tmp file, verify exact byte count, preserve permissions & ownership, atomic mv -f.
     let remote_script = format!(
-        "set -e; trap 'rm -f {esc_tmp}' EXIT; cat > {esc_tmp}; actual=$(wc -c < {esc_tmp}); if [ \"$actual\" -ne {expected_len} ]; then echo \"size mismatch: $actual vs {expected_len}\" >&2; exit 9; fi; if [ -e {esc_dest} ]; then chmod --reference={esc_dest} {esc_tmp} 2>/dev/null || true; fi; mv -f {esc_tmp} {esc_dest}; trap - EXIT"
+        "set -e; REAL_DEST={esc_dest}; if [ -L {esc_dest} ]; then REAL_DEST=$(readlink -f {esc_dest} 2>/dev/null || printf '%s' {esc_dest}); fi; TMP_FILE=\"${{REAL_DEST}}.koma.tmp.{nonce}\"; trap 'rm -f \"$TMP_FILE\"' EXIT; cat > \"$TMP_FILE\"; actual=$(wc -c < \"$TMP_FILE\"); if [ \"$actual\" -ne {expected_len} ]; then echo \"size mismatch: $actual vs {expected_len}\" >&2; exit 9; fi; if [ -e \"$REAL_DEST\" ]; then chmod --reference=\"$REAL_DEST\" \"$TMP_FILE\" 2>/dev/null || true; chown --reference=\"$REAL_DEST\" \"$TMP_FILE\" 2>/dev/null || true; fi; mv -f \"$TMP_FILE\" \"$REAL_DEST\"; trap - EXIT"
     );
 
     let mut cmd = build_ssh_command(node)?;
@@ -567,15 +674,44 @@ pub async fn download_file(node: &Node, remote_path: &str) -> Result<Vec<u8>> {
     }
 
     let mut cmd = build_ssh_command(node)?;
-    cmd.arg(ssh_destination(node)).arg(format!("cat {esc}"));
-    let out = tokio::time::timeout(Duration::from_secs(120), cmd.output())
-        .await
-        .map_err(|_| anyhow!("download timed out after 120s"))?
-        .context("failed to invoke ssh download")?;
-    if !out.status.success() {
-        bail!("download failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    cmd.arg(ssh_destination(node))
+        .arg(format!("cat {esc}"))
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().context("failed to invoke ssh download")?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let cap = (MAX_DOWNLOAD_FILE_BYTES as usize) + 1;
+    let out_task = tokio::spawn(async move {
+        match stdout {
+            Some(s) => read_capped_stream(s, cap).await,
+            None => Ok(Vec::new()),
+        }
+    });
+    let err_task = tokio::spawn(async move {
+        match stderr {
+            Some(s) => read_capped_stream(s, 64 * 1024).await,
+            None => Ok(Vec::new()),
+        }
+    });
+    let status = match tokio::time::timeout(Duration::from_secs(120), child.wait()).await {
+        Ok(res) => res?,
+        Err(_) => {
+            let _ = child.kill().await;
+            out_task.abort();
+            err_task.abort();
+            bail!("download timed out after 120s");
+        }
+    };
+    let out_bytes = out_task.await.unwrap_or_else(|_| Ok(Vec::new()))?;
+    let err_bytes = err_task.await.unwrap_or_else(|_| Ok(Vec::new())).unwrap_or_default();
+    if !status.success() {
+        bail!("download failed: {}", String::from_utf8_lossy(&err_bytes).trim());
     }
-    Ok(out.stdout)
+    if out_bytes.len() > MAX_DOWNLOAD_FILE_BYTES as usize {
+        bail!("file grew beyond 100 MiB web download cap during transfer");
+    }
+    Ok(out_bytes)
 }
 
 pub async fn test_connection(node: &Node) -> NodeTestResult {
@@ -707,7 +843,7 @@ echo "INODE:$(df -iP / 2>/dev/null | awk 'NR==2{{print $5}}')"
 echo "COUNTS:$(ps -e --no-headers 2>/dev/null | wc -l) $(ss -tanH 2>/dev/null | wc -l)"
 echo "UP:$(uptime -p 2>/dev/null || echo 'up')"
 echo "---PROCS---"
-ps -eo pid,comm,pcpu,rss --sort=-%cpu 2>/dev/null | head -n 10 | tail -n +2
+ps -eo pid,comm,pcpu,rss --sort=-%cpu 2>/dev/null | head -n 31 | tail -n +2
 echo "---PORTS---"
 ss -tulnH 2>/dev/null | awk '{{print $5}}' | sort -u | head -n 20
 echo "---DAEMONS---"
@@ -981,13 +1117,25 @@ pub async fn list_containers(node: &Node, runtime: &str) -> Result<Vec<Container
         let cols: Vec<&str> = line.split('\t').collect();
         if cols.len() >= 3 {
             let status = cols[2].trim().to_string();
-            let up = status.to_ascii_lowercase().starts_with("up");
+            let status_lc = status.to_ascii_lowercase();
+            let up = status_lc.starts_with("up");
+            let health = if status_lc.contains("(unhealthy)") {
+                "unhealthy"
+            } else if status_lc.contains("(health: starting)") || status_lc.contains("(starting)") {
+                "starting"
+            } else if status_lc.contains("(healthy)") {
+                "healthy"
+            } else {
+                "none"
+            }
+            .to_string();
             out.push(ContainerInfo {
                 name: cols[0].trim().to_string(),
                 image: cols[1].trim().to_string(),
                 status,
                 ports: cols.get(3).map(|s| s.trim()).unwrap_or("—").to_string(),
                 up,
+                health,
             });
         }
     }

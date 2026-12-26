@@ -7,10 +7,11 @@ import { nodeSignature, type NodeItem } from '../types/koma';
 
 interface ShellPageProps {
   node: NodeItem | null;
+  visible?: boolean;
   toast: (msg: string) => void;
 }
 
-export function ShellPage({ node, toast }: ShellPageProps) {
+export function ShellPage({ node, visible = true, toast }: ShellPageProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
@@ -74,7 +75,9 @@ export function ShellPage({ node, toast }: ShellPageProps) {
       }
     });
 
-    const ro = new ResizeObserver(() => {
+    const ro = new ResizeObserver((entries) => {
+      const rect = entries[0]?.contentRect;
+      if (rect && (rect.width < 40 || rect.height < 40)) return;
       try {
         fit.fit();
         if (activeWs && activeWs.readyState === WebSocket.OPEN) {
@@ -145,6 +148,24 @@ export function ShellPage({ node, toast }: ShellPageProps) {
     };
   }, [sig, sessionSeq]);
 
+  useEffect(() => {
+    if (!visible || !termRef.current || !fitRef.current) return;
+    const id = requestAnimationFrame(() => {
+      try {
+        fitRef.current?.fit();
+        const term = termRef.current;
+        const ws = wsRef.current;
+        if (term && ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
+        }
+        term?.focus();
+      } catch {
+        // ignore layout timing race
+      }
+    });
+    return () => cancelAnimationFrame(id);
+  }, [visible]);
+
   return (
     <section className="page-enter space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-4 border-b hairline pb-3 min-h-[48px]">
@@ -156,14 +177,22 @@ export function ShellPage({ node, toast }: ShellPageProps) {
         </div>
         <div className="flex items-center gap-2 mono text-xs">
           <span className="inline-flex items-center gap-1.5 text-[11px] font-bold ink-muted mr-1">
-            <span className={connState === 'live' ? 'dot-live' : 'dot-off'} />
+            <span
+              className={
+                connState === 'live'
+                  ? 'dot-healthy'
+                  : connState === 'connecting'
+                    ? 'dot-warn'
+                    : 'dot-off'
+              }
+            />
             {connState === 'live'
-              ? 'PTY LIVE'
+              ? 'Connected'
               : connState === 'connecting'
-                ? 'CONNECTING'
+                ? 'Connecting…'
                 : connState === 'closed'
-                  ? 'CLOSED'
-                  : 'IDLE'}
+                  ? 'Disconnected'
+                  : 'Idle'}
           </span>
           <button
             type="button"

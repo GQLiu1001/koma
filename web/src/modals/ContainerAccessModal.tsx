@@ -1,11 +1,12 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Copy, Eye, EyeOff, KeyRound, Plus, RefreshCw, ShieldCheck, UserPlus } from 'lucide-react';
 import { api } from '../api/client';
 import { Modal } from '../components/Modal';
 import { TermSkeleton } from '../components/TermSkeleton';
-import type { ContainerInfo, NodeItem } from '../types/koma';
+import { nodeSignature, type ContainerInfo, type NodeItem } from '../types/koma';
 
 export type ManagedServiceKind = 'mysql' | 'postgres' | 'redis' | 'rabbitmq' | 'minio';
+type AccountRoleTier = 'app' | 'admin';
 
 export function detectManagedKind(c: Pick<ContainerInfo, 'name' | 'image'>): ManagedServiceKind | null {
   const s = `${c.name} ${c.image}`.toLowerCase();
@@ -24,16 +25,38 @@ function generateStrongSecret(len = 18): string {
   return Array.from(arr, (b) => alphabet[b % alphabet.length]).join('');
 }
 
-function sanitizeIdentifier(s: string): string {
-  return s.replace(/[^a-zA-Z0-9_]/g, '').slice(0, 32);
+const SAFE_PASS_RE = /^[A-Za-z0-9@#%^&*()_+\-=.,:?/~!]{6,64}$/;
+
+function validateAccountUsername(raw: string, kind: ManagedServiceKind): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return 'Enter a username';
+  if (trimmed.length > 32) return 'Username must be 32 characters or fewer';
+  if (kind === 'postgres') {
+    if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(trimmed)) {
+      return 'PostgreSQL usernames may only contain letters, numbers, and underscores (starting with a letter or _)';
+    }
+  } else if (!/^[a-zA-Z0-9_.-]+$/.test(trimmed)) {
+    return 'Username may only contain letters, numbers, underscores, dots, or hyphens';
+  }
+  return null;
 }
 
-function sanitizePassword(s: string): string {
-  return s.replace(/['"`$\\;\n\r]/g, '').trim();
+function shellSingleQuote(s: string): string {
+  return `'${s.replace(/'/g, `'\\''`)}'`;
 }
 
 function isSensitiveEnvKey(k: string): boolean {
   return /(PASS|PWD|SECRET|TOKEN|KEY|AUTH)/i.test(k);
+}
+
+interface InspectMount {
+  Type?: string;
+  Name?: string;
+  Source?: string;
+  Destination?: string;
+  Target?: string;
+  RW?: boolean;
+  Mode?: string;
 }
 
 interface InspectJson {
@@ -43,6 +66,7 @@ interface InspectJson {
     Env?: string[];
     Cmd?: string[];
   };
+  Mounts?: InspectMount[];
   HostConfig?: {
     Binds?: string[];
     PortBindings?: Record<string, Array<{ HostIp?: string; HostPort?: string }> | null>;
@@ -54,6 +78,7 @@ interface InspectJson {
 }
 
 interface ParsedContainerState {
+  targetKey: string;
   kind: ManagedServiceKind | null;
   image: string;
   host: string;
@@ -90,15 +115,30 @@ export function ContainerAccessModal({
   onChanged,
   toast,
 }: ContainerAccessModalProps) {
+  const sig = nodeSignature(node);
+  const targetKey = open && node && container ? `${sig}|${runtime}|${container.name}` : '';
+
+  const [tab, setTab] = useState<'connection' | 'accounts'>('connection');
   const [loading, setLoading] = useState(false);
   const [info, setInfo] = useState<ParsedContainerState | null>(null);
   const [showPass, setShowPass] = useState(false);
   const [revealedEnvKeys, setRevealedEnvKeys] = useState<Record<string, boolean>>({});
+
+  // Primary password update state — NEVER pre-filled with existing password
   const [newAdminPass, setNewAdminPass] = useState('');
+  const [showNewAdminPass, setShowNewAdminPass] = useState(false);
   const [updatingPass, setUpdatingPass] = useState(false);
+
+  // Secondary account creation state
   const [newUserName, setNewUserName] = useState('');
   const [newUserPass, setNewUserPass] = useState('');
+  const [newUserTier, setNewUserTier] = useState<AccountRoleTier>('app');
+  const [allowUpdateExistingUser, setAllowUpdateExistingUser] = useState(false);
   const [creatingUser, setCreatingUser] = useState(false);
+
+  const reqSeqRef = useRef(0);
+  const activeTargetRef = useRef(targetKey);
+  activeTargetRef.current = targetKey;
 
   const copyText = (val: string, label: string) => {
     navigator.clipboard
@@ -109,14 +149,28 @@ export function ContainerAccessModal({
 
   const loadContainerDetails = async () => {
     if (!node || !container) return;
+    const reqTarget = `${nodeSignature(node)}|${runtime}|${container.name}`;
+    const mySeq = ++reqSeqRef.current;
+    const reqNodeId = node.id;
+    const cName = container.name.replace(/[^a-zA-Z0-9._-]/g, '');
+    const credOverridePath = `/var/lib/koma/creds/${runtime}-${cName}.pass`;
+
     setLoading(true);
     try {
-      const inspectRes = await api.exec(node.id, `${runtime} inspect '${container.name.replace(/'/g, '')}'`);
+      const [inspectRes, overrideRes] = await Promise.all([
+        api.exec(reqNodeId, `${runtime} inspect ${shellSingleQuote(cName)}`),
+        api
+          .exec(reqNodeId, `[ -f ${shellSingleQuote(credOverridePath)} ] && cat ${shellSingleQuote(credOverridePath)} || true`)
+          .catch(() => ({ stdout: '', stderr: '', exit_code: 0, duration_ms: 0 })),
+      ]);
+
+      if (activeTargetRef.current !== reqTarget || reqSeqRef.current !== mySeq) return;
       if (inspectRes.exit_code !== 0) {
         toast(`Failed to inspect ${container.name}`);
         setLoading(false);
         return;
       }
+
       const arr = JSON.parse(inspectRes.stdout) as InspectJson[];
       const raw = arr[0] || {};
       const cfg = raw.Config || {};
@@ -129,7 +183,6 @@ export function ContainerAccessModal({
         return hit ? hit.slice(key.length + 1) : '';
       };
 
-      // Extract port bindings
       const pb = raw.HostConfig?.PortBindings || {};
       const hostPorts: string[] = [];
       for (const [cPort, bindings] of Object.entries(pb)) {
@@ -140,9 +193,9 @@ export function ContainerAccessModal({
         }
       }
       const primaryPort =
-        (Object.values(pb)
+        Object.values(pb)
           .flat()
-          .find((b) => b?.HostPort)?.HostPort) ||
+          .find((b) => b?.HostPort)?.HostPort ||
         (kind === 'mysql'
           ? '3306'
           : kind === 'postgres'
@@ -155,14 +208,23 @@ export function ContainerAccessModal({
                   ? '9000'
                   : '');
 
-      // Extract mounts & networks
-      const mounts = (raw.HostConfig?.Binds || []).map((b) => {
-        const parts = b.split(':');
-        return parts.length >= 2 ? `${parts[0]}:${parts[1]}` : b;
-      });
+      // Extract ALL mounts (both `Mounts` from `--mount` / volumes AND `HostConfig.Binds`)
+      const mountLabels: string[] = [];
+      if (Array.isArray(raw.Mounts) && raw.Mounts.length > 0) {
+        for (const m of raw.Mounts) {
+          const src = m.Source || m.Name || m.Type || 'mount';
+          const dst = m.Destination || m.Target || '';
+          const ro = m.RW === false ? ':ro' : '';
+          if (dst) mountLabels.push(`${src}:${dst}${ro}`);
+        }
+      } else {
+        for (const b of raw.HostConfig?.Binds || []) {
+          mountLabels.push(b);
+        }
+      }
+
       const networks = Object.keys(raw.NetworkSettings?.Networks || {});
 
-      // Filter user-meaningful env vars
       const envList = envs
         .map((line) => {
           const eq = line.indexOf('=');
@@ -203,24 +265,28 @@ export function ContainerAccessModal({
         password = findEnv('MINIO_ROOT_PASSWORD');
       }
 
-      const users: { name: string; role: string }[] = [];
-      const cName = container.name.replace(/'/g, '');
-      const safePw = sanitizePassword(password);
+      const savedOverride = overrideRes.stdout.trim();
+      if (savedOverride) {
+        password = savedOverride;
+      }
 
+      const users: { name: string; role: string }[] = [];
       if (kind && container.up) {
         let usersCmd = '';
-        if (kind === 'mysql' && safePw) {
-          usersCmd = `${runtime} exec -e MYSQL_PWD='${safePw}' '${cName}' mysql -N -B -uroot -e "SELECT user, host FROM mysql.user WHERE user NOT LIKE 'mysql.%' ORDER BY user;" 2>/dev/null || true`;
+        if (kind === 'mysql' && password) {
+          usersCmd = `${runtime} exec -e MYSQL_PWD=${shellSingleQuote(password)} ${shellSingleQuote(cName)} mysql -N -B -uroot -e "SELECT user, host FROM mysql.user WHERE user NOT LIKE 'mysql.%' ORDER BY user;" 2>/dev/null || true`;
         } else if (kind === 'postgres') {
-          usersCmd = `${runtime} exec '${cName}' psql -U '${sanitizeIdentifier(username) || 'postgres'}' -t -A -F '|' -c "SELECT rolname, CASE WHEN rolsuper THEN 'superuser' ELSE 'login' END FROM pg_roles WHERE rolcanlogin ORDER BY rolname;" 2>/dev/null || true`;
-        } else if (kind === 'redis' && safePw) {
-          usersCmd = `${runtime} exec -e REDISCLI_AUTH='${safePw}' '${cName}' redis-cli --raw ACL USERS 2>/dev/null || true`;
+          const pgAdmin = username.replace(/[^a-zA-Z0-9_]/g, '') || 'postgres';
+          usersCmd = `${runtime} exec ${shellSingleQuote(cName)} psql -U ${shellSingleQuote(pgAdmin)} -t -A -F '|' -c "SELECT rolname, CASE WHEN rolsuper THEN 'superuser' ELSE 'app' END FROM pg_roles WHERE rolcanlogin ORDER BY rolname;" 2>/dev/null || true`;
+        } else if (kind === 'redis' && password) {
+          usersCmd = `${runtime} exec -e REDISCLI_AUTH=${shellSingleQuote(password)} ${shellSingleQuote(cName)} redis-cli --raw ACL USERS 2>/dev/null || true`;
         } else if (kind === 'rabbitmq') {
-          usersCmd = `${runtime} exec '${cName}' rabbitmqctl list_users --no-table-headers --quiet 2>/dev/null || true`;
+          usersCmd = `${runtime} exec ${shellSingleQuote(cName)} rabbitmqctl list_users --no-table-headers --quiet 2>/dev/null || true`;
         }
 
         if (usersCmd) {
-          const uRes = await api.exec(node.id, usersCmd);
+          const uRes = await api.exec(reqNodeId, usersCmd);
+          if (activeTargetRef.current !== reqTarget || reqSeqRef.current !== mySeq) return;
           for (const rawLine of uRes.stdout.split('\n')) {
             const line = rawLine.trim();
             if (!line) continue;
@@ -229,13 +295,13 @@ export function ContainerAccessModal({
               if (u) users.push({ name: u, role: `@${h || '%'}` });
             } else if (kind === 'postgres') {
               const [u, role] = line.split('|');
-              if (u) users.push({ name: u, role: role || 'login' });
+              if (u) users.push({ name: u, role: role || 'app' });
             } else if (kind === 'redis') {
               users.push({ name: line, role: line === 'default' ? 'default ACL' : 'ACL user' });
             } else if (kind === 'rabbitmq') {
               const [u, tags] = line.split(/\t+/);
               if (u && !(u === 'user' && tags === 'tags')) {
-                users.push({ name: u, role: tags || 'user' });
+                users.push({ name: u, role: tags || 'app' });
               }
             }
           }
@@ -245,6 +311,7 @@ export function ContainerAccessModal({
       }
 
       setInfo({
+        targetKey: reqTarget,
         kind,
         image: cfg.Image || container.image,
         host: '127.0.0.1',
@@ -255,47 +322,80 @@ export function ContainerAccessModal({
         password,
         users,
         envList,
-        mounts,
+        mounts: mountLabels,
         networks,
         rawInspect: raw,
       });
-      setNewAdminPass(password);
     } catch (e) {
-      toast(`Inspect failed: ${String(e)}`);
+      if (activeTargetRef.current === reqTarget && reqSeqRef.current === mySeq) {
+        toast(`Inspect failed: ${String(e)}`);
+      }
     } finally {
-      setLoading(false);
+      if (activeTargetRef.current === reqTarget && reqSeqRef.current === mySeq) {
+        setLoading(false);
+      }
     }
   };
 
   useEffect(() => {
+    reqSeqRef.current += 1;
     if (open && node && container) {
+      setTab('connection');
       setInfo(null);
       setShowPass(false);
       setRevealedEnvKeys({});
+      setNewAdminPass('');
+      setShowNewAdminPass(false);
       setNewUserName('');
       setNewUserPass(generateStrongSecret(16));
+      setNewUserTier('app');
+      setAllowUpdateExistingUser(false);
       loadContainerDetails();
     }
-  }, [open, node?.id, container?.name, runtime]);
+  }, [open, sig, container?.name, runtime]);
 
-  const buildRecreateCmd = (raw: InspectJson, cName: string, overrideEnv: Record<string, string>, nextRedisPass?: string) => {
+  /**
+   * Safe atomic container replacement ONLY used for stateless-config services like MinIO or Redis CLI arg sync:
+   * - Preserves ALL entries from `Mounts` (bind, volume, tmpfs, and read-only `:ro` flags)
+   * - Preserves ALL attached container networks
+   * - Stages via `stop -> rename to -koma-bak -> run new -> restore -koma-bak on failure` so the original container is NEVER deleted before the replacement starts!
+   */
+  const buildAtomicRecreateScript = (
+    raw: InspectJson,
+    cName: string,
+    overrideEnv: Record<string, string>,
+    nextRedisPass?: string,
+  ): string => {
     const cfg = raw.Config || {};
     const hc = raw.HostConfig || {};
-    const image = (cfg.Image || container?.image || '').replace(/'/g, '');
-    const restartName = hc.RestartPolicy?.Name || 'always';
-    const nets = Object.keys(raw.NetworkSettings?.Networks || {}).filter((n) => n && n !== 'bridge' && n !== 'podman');
-    const netFlag = nets.length > 0 ? `--network '${nets[0].replace(/'/g, '')}'` : '';
+    const image = cfg.Image || container?.image || '';
+    const restartName = (hc.RestartPolicy?.Name || 'always').replace(/[^a-zA-Z0-9:-]/g, '') || 'always';
+    const nets = Object.keys(raw.NetworkSettings?.Networks || {}).filter(
+      (n) => n && n !== 'bridge' && n !== 'podman' && n !== 'none',
+    );
+    const primaryNetFlag = nets.length > 0 ? `--network ${shellSingleQuote(nets[0])}` : '';
+    const extraNets = nets.slice(1);
 
-    const volFlags = (hc.Binds || [])
-      .map((b) => {
-        const parts = b.split(':');
-        if (parts.length >= 2) {
-          return `-v '${parts[0].replace(/'/g, '')}:${parts[1].replace(/'/g, '')}'`;
+    const mountFlags: string[] = [];
+    if (Array.isArray(raw.Mounts) && raw.Mounts.length > 0) {
+      for (const m of raw.Mounts) {
+        const dst = m.Destination || m.Target || '';
+        if (!dst) continue;
+        const roOpt = m.RW === false ? ',readonly' : '';
+        if (m.Type === 'volume' && m.Name) {
+          mountFlags.push(`--mount ${shellSingleQuote(`type=volume,source=${m.Name},target=${dst}${roOpt}`)}`);
+        } else if (m.Type === 'tmpfs') {
+          mountFlags.push(`--mount ${shellSingleQuote(`type=tmpfs,target=${dst}`)}`);
+        } else if (m.Source) {
+          const roSuffix = m.RW === false ? ':ro' : '';
+          mountFlags.push(`-v ${shellSingleQuote(`${m.Source}:${dst}${roSuffix}`)}`);
         }
-        return '';
-      })
-      .filter(Boolean)
-      .join(' ');
+      }
+    } else {
+      for (const b of hc.Binds || []) {
+        mountFlags.push(`-v ${shellSingleQuote(b)}`);
+      }
+    }
 
     const portFlags: string[] = [];
     for (const [cPort, bindings] of Object.entries(hc.PortBindings || {})) {
@@ -303,7 +403,7 @@ export function ContainerAccessModal({
       for (const b of bindings || []) {
         if (b?.HostPort) {
           const hip = b.HostIp ? `${b.HostIp}:` : '127.0.0.1:';
-          portFlags.push(`-p '${hip}${b.HostPort}:${cleanCPort}'`);
+          portFlags.push(`-p ${shellSingleQuote(`${hip}${b.HostPort}:${cleanCPort}`)}`);
         }
       }
     }
@@ -322,7 +422,7 @@ export function ContainerAccessModal({
       envMap.set(k, v);
     }
     const envFlags = Array.from(envMap.entries())
-      .map(([k, v]) => `-e '${k}=${v.replace(/'/g, '')}'`)
+      .map(([k, v]) => `-e ${shellSingleQuote(`${k}=${v}`)}`)
       .join(' ');
 
     let cmdArgs = [...(cfg.Cmd || [])];
@@ -334,55 +434,97 @@ export function ContainerAccessModal({
         cmdArgs.push('--requirepass', nextRedisPass);
       }
     }
-    // Strip container entrypoint binary name if Podman stored default Cmd like ["mysqld"]
     if (
       cmdArgs.length === 1 &&
       ['mysqld', 'postgres', 'rabbitmq-server', 'redis-server'].includes(cmdArgs[0])
     ) {
       cmdArgs = [];
     }
-    const tailArgs = cmdArgs.map((a) => `'${a.replace(/'/g, '')}'`).join(' ');
+    const tailArgs = cmdArgs.map((a) => shellSingleQuote(a)).join(' ');
+    const bakName = `${cName}-koma-bak`;
+    const connectExtraNets = extraNets
+      .map((n) => `${runtime} network connect ${shellSingleQuote(n)} ${shellSingleQuote(cName)}`)
+      .join(' && ');
 
-    return `${runtime} rm -f '${cName}' && ${runtime} run -d --restart=${restartName} ${netFlag} --name '${cName}' ${volFlags} ${portFlags.join(' ')} ${envFlags} '${image}' ${tailArgs}`.trim();
+    return [
+      `${runtime} rm -f ${shellSingleQuote(bakName)} >/dev/null 2>&1 || true`,
+      `${runtime} stop ${shellSingleQuote(cName)} >/dev/null 2>&1 || true`,
+      `${runtime} rename ${shellSingleQuote(cName)} ${shellSingleQuote(bakName)}`,
+      `if ${runtime} run -d --restart=${restartName} ${primaryNetFlag} --name ${shellSingleQuote(cName)} ${mountFlags.join(' ')} ${portFlags.join(' ')} ${envFlags} ${shellSingleQuote(image)} ${tailArgs}; then`,
+      connectExtraNets ? `  ${connectExtraNets} || true` : '  true',
+      `  ${runtime} rm -f ${shellSingleQuote(bakName)} >/dev/null 2>&1 || true`,
+      'else',
+      `  ${runtime} rm -f ${shellSingleQuote(cName)} >/dev/null 2>&1 || true`,
+      `  ${runtime} rename ${shellSingleQuote(bakName)} ${shellSingleQuote(cName)} >/dev/null 2>&1 || true`,
+      `  ${runtime} start ${shellSingleQuote(cName)} >/dev/null 2>&1 || true`,
+      '  exit 19',
+      'fi',
+    ].join('\n');
   };
 
   const handleUpdatePrimaryPassword = async () => {
     if (!node || !container || !info || !info.kind || updatingPass) return;
-    const nextPw = sanitizePassword(newAdminPass);
-    if (nextPw.length < 6) {
-      toast('Password must be at least 6 characters');
+    if (info.targetKey !== targetKey) {
+      toast('Target container changed — reopen modal and retry');
       return;
     }
-    const oldPw = sanitizePassword(info.password);
-    const cName = container.name.replace(/'/g, '');
-    setUpdatingPass(true);
+    const nextPw = newAdminPass.trim();
+    if (!SAFE_PASS_RE.test(nextPw)) {
+      toast('Password must be 6–64 chars using letters, digits, or @#%^&*()_+-=.,:?/~!');
+      return;
+    }
+    const oldPw = info.password;
+    const cName = container.name.replace(/[^a-zA-Z0-9._-]/g, '');
+    const credOverridePath = `/var/lib/koma/creds/${runtime}-${cName}.pass`;
+    const recordCredCmd = `mkdir -p /var/lib/koma/creds && chmod 700 /var/lib/koma/creds && printf '%s' ${shellSingleQuote(nextPw)} > ${shellSingleQuote(credOverridePath)} && chmod 600 ${shellSingleQuote(credOverridePath)}`;
 
+    setUpdatingPass(true);
     let cmd = '';
+
+    // MySQL, PostgreSQL, RabbitMQ: live in-place password rotation inside the running container (ZERO container deletion or restart!)
     if (info.kind === 'mysql') {
-      const recreate = buildRecreateCmd(info.rawInspect, cName, { MYSQL_ROOT_PASSWORD: nextPw });
-      cmd = `${runtime} exec -e MYSQL_PWD='${oldPw}' '${cName}' mysql -uroot -e "ALTER USER 'root'@'%' IDENTIFIED BY '${nextPw}'; ALTER USER 'root'@'localhost' IDENTIFIED BY '${nextPw}'; FLUSH PRIVILEGES;" && ${recreate}`;
+      if (!container.up) {
+        toast('Start the MySQL container before changing its live root password');
+        setUpdatingPass(false);
+        return;
+      }
+      cmd = `${runtime} exec -e MYSQL_PWD=${shellSingleQuote(oldPw)} ${shellSingleQuote(cName)} mysql -uroot -e "ALTER USER 'root'@'%' IDENTIFIED BY '${nextPw}'; ALTER USER 'root'@'localhost' IDENTIFIED BY '${nextPw}'; FLUSH PRIVILEGES;" && ${recordCredCmd}`;
     } else if (info.kind === 'postgres') {
-      const u = sanitizeIdentifier(info.username) || 'postgres';
-      const recreate = buildRecreateCmd(info.rawInspect, cName, { POSTGRES_PASSWORD: nextPw });
-      cmd = `${runtime} exec '${cName}' psql -U '${u}' -c "ALTER USER ${u} WITH PASSWORD '${nextPw}';" && ${recreate}`;
-    } else if (info.kind === 'redis') {
-      const recreate = buildRecreateCmd(info.rawInspect, cName, {}, nextPw);
-      cmd = `(${runtime} exec -e REDISCLI_AUTH='${oldPw}' '${cName}' redis-cli save >/dev/null 2>&1 || true) && ${recreate}`;
+      if (!container.up) {
+        toast('Start the PostgreSQL container before changing its live password');
+        setUpdatingPass(false);
+        return;
+      }
+      const u = info.username.replace(/[^a-zA-Z0-9_]/g, '') || 'postgres';
+      cmd = `${runtime} exec ${shellSingleQuote(cName)} psql -U ${shellSingleQuote(u)} -c "ALTER USER ${u} WITH PASSWORD '${nextPw}';" && ${recordCredCmd}`;
     } else if (info.kind === 'rabbitmq') {
-      const recreate = buildRecreateCmd(info.rawInspect, cName, { RABBITMQ_DEFAULT_PASS: nextPw });
-      cmd = `${runtime} exec '${cName}' rabbitmqctl change_password '${info.username}' '${nextPw}' && ${recreate}`;
+      if (!container.up) {
+        toast('Start the RabbitMQ container before changing its live password');
+        setUpdatingPass(false);
+        return;
+      }
+      cmd = `${runtime} exec ${shellSingleQuote(cName)} rabbitmqctl change_password ${shellSingleQuote(info.username)} ${shellSingleQuote(nextPw)} && ${recordCredCmd}`;
+    } else if (info.kind === 'redis') {
+      // Redis: verify SAVE succeeds first, update live requirepass, and atomically stage container arg update with rollback backup
+      const atomicSwap = buildAtomicRecreateScript(info.rawInspect, cName, {}, nextPw);
+      const saveFirst = container.up
+        ? `${runtime} exec -e REDISCLI_AUTH=${shellSingleQuote(oldPw)} ${shellSingleQuote(cName)} redis-cli SAVE`
+        : 'true';
+      cmd = `set -e\n${saveFirst}\n${atomicSwap}\n${recordCredCmd}`;
     } else if (info.kind === 'minio') {
-      cmd = buildRecreateCmd(info.rawInspect, cName, { MINIO_ROOT_PASSWORD: nextPw });
+      const atomicSwap = buildAtomicRecreateScript(info.rawInspect, cName, { MINIO_ROOT_PASSWORD: nextPw });
+      cmd = `set -e\n${atomicSwap}\n${recordCredCmd}`;
     }
 
     try {
       const res = await api.exec(node.id, cmd);
       if (res.exit_code === 0) {
-        toast(`Updated ${container.name} password (data preserved)`);
+        setNewAdminPass('');
+        toast(`Updated ${container.name} password`);
         onChanged?.();
         await loadContainerDetails();
       } else {
-        toast(`Password update failed: ${(res.stderr || res.stdout).trim().slice(0, 80)}`);
+        toast(`Password update failed: ${(res.stderr || res.stdout).trim().slice(0, 90)}`);
       }
     } catch (e) {
       toast(`Failed: ${String(e)}`);
@@ -393,36 +535,61 @@ export function ContainerAccessModal({
 
   const handleCreateServiceUser = async () => {
     if (!node || !container || !info || !info.kind || creatingUser) return;
-    const uName = sanitizeIdentifier(newUserName);
-    const uPass = sanitizePassword(newUserPass);
-    if (!uName || uPass.length < 6) {
-      toast('Enter a valid username and 6+ char password');
+    if (info.targetKey !== targetKey) {
+      toast('Target container changed — reopen modal and retry');
       return;
     }
-    const adminPw = sanitizePassword(info.password);
-    const cName = container.name.replace(/'/g, '');
+    const nameErr = validateAccountUsername(newUserName, info.kind);
+    if (nameErr) {
+      toast(nameErr);
+      return;
+    }
+    const uName = newUserName.trim();
+    const uPass = newUserPass.trim();
+    if (!SAFE_PASS_RE.test(uPass)) {
+      toast('Password must be 6–64 chars using letters, digits, or @#%^&*()_+-=.,:?/~!');
+      return;
+    }
+    const alreadyExists = info.users.some((u) => u.name.toLowerCase() === uName.toLowerCase());
+    if (alreadyExists && !allowUpdateExistingUser) {
+      toast(`Account '${uName}' already exists — check "Allow updating existing user" to modify it`);
+      return;
+    }
+
+    const adminPw = info.password;
+    const cName = container.name.replace(/[^a-zA-Z0-9._-]/g, '');
+    const isAdmin = newUserTier === 'admin';
     setCreatingUser(true);
 
     let cmd = '';
     if (info.kind === 'mysql') {
-      cmd = `${runtime} exec -e MYSQL_PWD='${adminPw}' '${cName}' mysql -uroot -e "CREATE USER IF NOT EXISTS '${uName}'@'%' IDENTIFIED BY '${uPass}'; ALTER USER '${uName}'@'%' IDENTIFIED BY '${uPass}'; GRANT ALL PRIVILEGES ON *.* TO '${uName}'@'%'; FLUSH PRIVILEGES;"`;
+      const privSql = isAdmin
+        ? `GRANT ALL PRIVILEGES ON *.* TO '${uName}'@'%';`
+        : `GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, INDEX, ALTER ON *.* TO '${uName}'@'%';`;
+      cmd = `${runtime} exec -e MYSQL_PWD=${shellSingleQuote(adminPw)} ${shellSingleQuote(cName)} mysql -uroot -e "CREATE USER IF NOT EXISTS '${uName}'@'%' IDENTIFIED BY '${uPass}'; ALTER USER '${uName}'@'%' IDENTIFIED BY '${uPass}'; ${privSql} FLUSH PRIVILEGES;"`;
     } else if (info.kind === 'postgres') {
-      const adminUser = sanitizeIdentifier(info.username) || 'postgres';
-      cmd = `${runtime} exec '${cName}' psql -U '${adminUser}' -c "DO \\$\\$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '${uName}') THEN CREATE ROLE ${uName} LOGIN SUPERUSER PASSWORD '${uPass}'; ELSE ALTER ROLE ${uName} WITH LOGIN PASSWORD '${uPass}'; END IF; END \\$\\$;"`;
+      const adminUser = info.username.replace(/[^a-zA-Z0-9_]/g, '') || 'postgres';
+      const roleFlags = isAdmin ? 'LOGIN SUPERUSER' : 'LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE';
+      cmd = `${runtime} exec ${shellSingleQuote(cName)} psql -U ${shellSingleQuote(adminUser)} -c "DO \\$\\$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '${uName}') THEN CREATE ROLE ${uName} ${roleFlags} PASSWORD '${uPass}'; ELSE ALTER ROLE ${uName} WITH ${roleFlags} PASSWORD '${uPass}'; END IF; END \\$\\$;"`;
     } else if (info.kind === 'redis') {
-      cmd = `${runtime} exec -e REDISCLI_AUTH='${adminPw}' '${cName}' redis-cli ACL SETUSER '${uName}' on '>${uPass}' '~*' '&*' '+@all'`;
+      const aclRules = isAdmin
+        ? `'on' '>${uPass}' '~*' '&*' '+@all'`
+        : `'on' '>${uPass}' '~*' '+@read' '+@write' '+@connection' '-@dangerous'`;
+      cmd = `${runtime} exec -e REDISCLI_AUTH=${shellSingleQuote(adminPw)} ${shellSingleQuote(cName)} redis-cli ACL SETUSER ${shellSingleQuote(uName)} ${aclRules}`;
     } else if (info.kind === 'rabbitmq') {
-      cmd = `(${runtime} exec '${cName}' rabbitmqctl add_user '${uName}' '${uPass}' || ${runtime} exec '${cName}' rabbitmqctl change_password '${uName}' '${uPass}') && ${runtime} exec '${cName}' rabbitmqctl set_user_tags '${uName}' administrator && ${runtime} exec '${cName}' rabbitmqctl set_permissions -p / '${uName}' '.*' '.*' '.*'`;
+      const rmqTag = isAdmin ? 'administrator' : 'monitoring';
+      cmd = `(${runtime} exec ${shellSingleQuote(cName)} rabbitmqctl add_user ${shellSingleQuote(uName)} ${shellSingleQuote(uPass)} || ${runtime} exec ${shellSingleQuote(cName)} rabbitmqctl change_password ${shellSingleQuote(uName)} ${shellSingleQuote(uPass)}) && ${runtime} exec ${shellSingleQuote(cName)} rabbitmqctl set_user_tags ${shellSingleQuote(uName)} ${rmqTag} && ${runtime} exec ${shellSingleQuote(cName)} rabbitmqctl set_permissions -p / ${shellSingleQuote(uName)} '.*' '.*' '.*'`;
     }
 
     try {
       const res = await api.exec(node.id, cmd);
       if (res.exit_code === 0) {
-        toast(`Saved account '${uName}' on ${container.name}`);
+        toast(`${alreadyExists ? 'Updated' : 'Created'} ${isAdmin ? 'admin' : 'app'} account '${uName}'`);
         setNewUserName('');
+        setAllowUpdateExistingUser(false);
         await loadContainerDetails();
       } else {
-        toast(`User update failed: ${(res.stderr || res.stdout).trim().slice(0, 80)}`);
+        toast(`User update failed: ${(res.stderr || res.stdout).trim().slice(0, 85)}`);
       }
     } catch (e) {
       toast(`Failed: ${String(e)}`);
@@ -432,241 +599,330 @@ export function ContainerAccessModal({
   };
 
   const sshKeyPath = node?.key_path || '~/.ssh/id_ed25519';
+  const restartsOnPasswordChange = info?.kind === 'redis' || info?.kind === 'minio';
   const titleText = container
     ? info?.kind
-      ? `${container.name} · Access & Accounts`
+      ? `${container.name} · Access`
       : `${container.name} · Environment & Mounts`
     : 'Container Access';
 
   return (
     <Modal open={open} title={titleText} onClose={onClose}>
-      {loading || !info || !container ? (
+      {loading || !info || !container || info.targetKey !== targetKey ? (
         <TermSkeleton lines={6} />
       ) : info.kind ? (
         <div className="space-y-4 text-xs">
-          {/* 1. Live Service Credentials */}
-          <div className="rounded-xl border hairline p-3.5 space-y-2.5 surface">
-            <div className="flex items-center justify-between">
-              <span className="font-semibold flex items-center gap-1.5">
-                <ShieldCheck size={13} className="text-ok" />
-                <span>Service Credentials</span>
-              </span>
+          {/* Separate Read-only Connection view from Account/Password mutations */}
+          <div className="flex items-center justify-between gap-2">
+            <div className="inline-flex items-center gap-1 p-1 rounded-lg border hairline surface-alt">
               <button
                 type="button"
-                onClick={loadContainerDetails}
-                className="btn-ghost px-2 py-0.5 text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                onClick={() => setTab('connection')}
+                className={`${tab === 'connection' ? 'btn-primary' : 'seg-off'} px-3 py-1 text-xs cursor-pointer`}
               >
-                <RefreshCw size={10} />
-                <span>Refresh</span>
+                Connection
+              </button>
+              <button
+                type="button"
+                onClick={() => setTab('accounts')}
+                className={`${tab === 'accounts' ? 'btn-primary' : 'seg-off'} px-3 py-1 text-xs cursor-pointer`}
+              >
+                Accounts &amp; Password ({info.users.length})
               </button>
             </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mono text-[11px]">
-              <div className="p-2 rounded-lg surface-alt border hairline flex items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="text-[10px] ink-muted">Host (via SSH Tunnel)</div>
-                  <div className="font-semibold truncate">{info.host}</div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => copyText(info.host, 'Host')}
-                  className="btn-ghost p-1.5 cursor-pointer"
-                >
-                  <Copy size={11} />
-                </button>
-              </div>
-
-              <div className="p-2 rounded-lg surface-alt border hairline flex items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="text-[10px] ink-muted">Port (Container DNS: {container.name})</div>
-                  <div className="font-semibold truncate">{info.portsLabel}</div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => copyText(info.primaryPort, 'Port')}
-                  className="btn-ghost p-1.5 cursor-pointer"
-                >
-                  <Copy size={11} />
-                </button>
-              </div>
-
-              <div className="p-2 rounded-lg surface-alt border hairline flex items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="text-[10px] ink-muted">Username</div>
-                  <div className="font-semibold truncate">{info.usernameNote || info.username}</div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => copyText(info.username, 'Username')}
-                  className="btn-ghost p-1.5 cursor-pointer"
-                >
-                  <Copy size={11} />
-                </button>
-              </div>
-
-              <div className="p-2 rounded-lg surface-alt border hairline flex items-center justify-between gap-2">
-                <div className="min-w-0 flex-1">
-                  <div className="text-[10px] ink-muted">Password</div>
-                  <div className="font-semibold truncate">
-                    {showPass ? info.password || '(empty)' : '••••••••••••••••'}
-                  </div>
-                </div>
-                <div className="flex items-center gap-1 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => setShowPass((v) => !v)}
-                    className="btn-ghost p-1.5 cursor-pointer"
-                    title={showPass ? 'Hide' : 'Show'}
-                  >
-                    {showPass ? <EyeOff size={11} /> : <Eye size={11} />}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => copyText(info.password, 'Password')}
-                    className="btn-ghost p-1.5 cursor-pointer"
-                    title="Copy password"
-                  >
-                    <Copy size={11} />
-                  </button>
-                </div>
-              </div>
-            </div>
+            <button
+              type="button"
+              onClick={loadContainerDetails}
+              className="btn-ghost px-2.5 py-1 text-[11px] inline-flex items-center gap-1 cursor-pointer"
+            >
+              <RefreshCw size={11} />
+              <span>Refresh</span>
+            </button>
           </div>
 
-          {/* 2. SSH Tunnel Parameters */}
-          {node && (
-            <div className="rounded-xl border hairline p-3.5 space-y-2 surface">
-              <div className="font-semibold">SSH Tunnel Settings (Navicat / Redis Insight / DataGrip)</div>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 mono text-[11px]">
-                <div className="p-2 rounded-lg surface-alt border hairline flex items-center justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="text-[10px] ink-muted">SSH Host : Port</div>
-                    <div className="font-semibold truncate">
-                      {node.host}:{node.port}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => copyText(node.host, 'SSH Host')}
-                    className="btn-ghost p-1.5 cursor-pointer"
-                  >
-                    <Copy size={11} />
-                  </button>
+          {tab === 'connection' ? (
+            <div className="space-y-3.5">
+              {/* 1. Read-Only Service Credentials */}
+              <div className="rounded-xl border hairline p-3.5 space-y-2.5 surface">
+                <div className="font-semibold flex items-center gap-1.5">
+                  <ShieldCheck size={13} className="text-ok" />
+                  <span>Service Credentials</span>
                 </div>
 
-                <div className="p-2 rounded-lg surface-alt border hairline flex items-center justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="text-[10px] ink-muted">SSH Username</div>
-                    <div className="font-semibold truncate">{node.user}</div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mono text-[11px]">
+                  <div className="p-2 rounded-lg surface-alt border hairline flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-[10px] ink-muted">Host (via SSH Tunnel)</div>
+                      <div className="font-semibold truncate">{info.host}</div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => copyText(info.host, 'Host')}
+                      className="btn-ghost p-1.5 cursor-pointer"
+                    >
+                      <Copy size={11} />
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => copyText(node.user, 'SSH Username')}
-                    className="btn-ghost p-1.5 cursor-pointer"
-                  >
-                    <Copy size={11} />
-                  </button>
-                </div>
 
-                <div className="p-2 rounded-lg surface-alt border hairline flex items-center justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="text-[10px] ink-muted">Private Key File</div>
-                    <div className="font-semibold truncate" title={sshKeyPath}>
-                      {sshKeyPath}
+                  <div className="p-2 rounded-lg surface-alt border hairline flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-[10px] ink-muted">Port (Container DNS: {container.name})</div>
+                      <div className="font-semibold truncate">{info.portsLabel}</div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => copyText(info.primaryPort, 'Port')}
+                      className="btn-ghost p-1.5 cursor-pointer"
+                    >
+                      <Copy size={11} />
+                    </button>
+                  </div>
+
+                  <div className="p-2 rounded-lg surface-alt border hairline flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-[10px] ink-muted">Username</div>
+                      <div className="font-semibold truncate">{info.usernameNote || info.username}</div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => copyText(info.username, 'Username')}
+                      className="btn-ghost p-1.5 cursor-pointer"
+                    >
+                      <Copy size={11} />
+                    </button>
+                  </div>
+
+                  <div className="p-2 rounded-lg surface-alt border hairline flex items-center justify-between gap-2">
+                    <div className="min-w-0 flex-1">
+                      <div className="text-[10px] ink-muted">Password</div>
+                      <div className="font-semibold truncate">
+                        {showPass ? info.password || '(empty)' : '••••••••••••••••'}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setShowPass((v) => !v)}
+                        className="btn-ghost p-1.5 cursor-pointer"
+                        title={showPass ? 'Hide' : 'Show'}
+                      >
+                        {showPass ? <EyeOff size={11} /> : <Eye size={11} />}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => copyText(info.password, 'Password')}
+                        className="btn-ghost p-1.5 cursor-pointer"
+                        title="Copy password"
+                      >
+                        <Copy size={11} />
+                      </button>
                     </div>
                   </div>
+                </div>
+              </div>
+
+              {/* 2. SSH Tunnel Parameters */}
+              {node && (
+                <div className="rounded-xl border hairline p-3.5 space-y-2 surface">
+                  <div className="font-semibold">SSH Tunnel Settings (Navicat / Redis Insight / DataGrip)</div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 mono text-[11px]">
+                    <div className="p-2 rounded-lg surface-alt border hairline flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="text-[10px] ink-muted">SSH Host : Port</div>
+                        <div className="font-semibold truncate">
+                          {node.host}:{node.port}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => copyText(node.host, 'SSH Host')}
+                        className="btn-ghost p-1.5 cursor-pointer"
+                      >
+                        <Copy size={11} />
+                      </button>
+                    </div>
+
+                    <div className="p-2 rounded-lg surface-alt border hairline flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="text-[10px] ink-muted">SSH Username</div>
+                        <div className="font-semibold truncate">{node.user}</div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => copyText(node.user, 'SSH Username')}
+                        className="btn-ghost p-1.5 cursor-pointer"
+                      >
+                        <Copy size={11} />
+                      </button>
+                    </div>
+
+                    <div className="p-2 rounded-lg surface-alt border hairline flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="text-[10px] ink-muted">Private Key File</div>
+                        <div className="font-semibold truncate" title={sshKeyPath}>
+                          {sshKeyPath}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => copyText(sshKeyPath, 'Key path')}
+                        className="btn-ghost p-1.5 cursor-pointer"
+                      >
+                        <Copy size={11} />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="space-y-3.5">
+              {/* Explicit Target Card (Section 八 #4) */}
+              {node && (
+                <div className="p-3 rounded-xl surface-alt border hairline flex flex-wrap items-center justify-between gap-2 mono text-[11px]">
+                  <div>
+                    <span className="font-bold">{node.id}</span>
+                    <span className="ink-muted"> ({node.user}@{node.host}:{node.port})</span>
+                    <span className="ink-muted"> · {runtime}/{container.name}</span>
+                  </div>
+                  <span className="ink-muted truncate max-w-64" title={info.mounts.join(', ')}>
+                    Mounts: {info.mounts.join(', ') || 'none'}
+                  </span>
+                </div>
+              )}
+
+              {/* Active Accounts & Add User */}
+              <div className="rounded-xl border hairline p-3.5 space-y-2.5 surface">
+                <div className="font-semibold flex items-center gap-1.5">
+                  <UserPlus size={13} className="ink-muted" />
+                  <span>Active Accounts ({info.users.length})</span>
+                </div>
+
+                {info.users.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {info.users.map((u, idx) => (
+                      <span
+                        key={`${u.name}-${idx}`}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md surface-alt border hairline mono text-[11px]"
+                      >
+                        <span className="font-semibold">{u.name}</span>
+                        <span className="ink-muted">{u.role}</span>
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                {info.kind !== 'minio' && container.up && (
+                  <div className="space-y-2 pt-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        value={newUserName}
+                        onChange={(e) => setNewUserName(e.target.value)}
+                        placeholder="Username (e.g. app_user)"
+                        className="w-40 px-3 py-1.5 rounded-lg mono surface-alt border hairline focus:outline-none focus:border-[var(--accent)]"
+                      />
+                      <input
+                        value={newUserPass}
+                        onChange={(e) => setNewUserPass(e.target.value)}
+                        placeholder="Password"
+                        className="flex-1 min-w-36 px-3 py-1.5 rounded-lg mono surface-alt border hairline focus:outline-none focus:border-[var(--accent)]"
+                      />
+                      <div className="inline-flex items-center gap-0.5 p-0.5 rounded-lg border hairline surface-alt">
+                        <button
+                          type="button"
+                          onClick={() => setNewUserTier('app')}
+                          className={`${newUserTier === 'app' ? 'btn-primary' : 'seg-off'} px-2 py-1 text-[11px] cursor-pointer`}
+                          title="Least-privilege application user (no SUPERUSER / dangerous commands)"
+                        >
+                          App User
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setNewUserTier('admin')}
+                          className={`${newUserTier === 'admin' ? 'btn-primary' : 'seg-off'} px-2 py-1 text-[11px] cursor-pointer`}
+                          title="Full administrative privileges"
+                        >
+                          Admin
+                        </button>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label className="inline-flex items-center gap-1.5 text-[11px] ink-muted cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={allowUpdateExistingUser}
+                          onChange={(e) => setAllowUpdateExistingUser(e.target.checked)}
+                        />
+                        <span>Allow updating password/role if username already exists</span>
+                      </label>
+                      <button
+                        type="button"
+                        disabled={creatingUser || !newUserName.trim()}
+                        onClick={handleCreateServiceUser}
+                        className="btn-ghost px-3 py-1.5 inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                      >
+                        <Plus size={12} />
+                        <span>{creatingUser ? 'Saving…' : 'Create Account'}</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Update Primary Password */}
+              <div className="rounded-xl border hairline p-3.5 space-y-2.5 surface">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="font-semibold flex items-center gap-1.5">
+                    <KeyRound size={12} className="ink-muted" />
+                    <span>
+                      Rotate Primary Password (<span className="mono">{info.username}</span>)
+                    </span>
+                  </span>
+                  <span className="text-[11px] ink-muted">
+                    {restartsOnPasswordChange
+                      ? 'Atomically restarts container (all mounts & networks preserved)'
+                      : 'Applied live in-place (no container restart)'}
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex-1 min-w-48 flex items-center rounded-lg surface-alt border hairline focus-within:border-[var(--accent)] pr-1.5">
+                    <input
+                      type={showNewAdminPass ? 'text' : 'password'}
+                      value={newAdminPass}
+                      onChange={(e) => setNewAdminPass(e.target.value)}
+                      placeholder="Enter new primary password…"
+                      className="flex-1 px-3 py-1.5 bg-transparent mono focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowNewAdminPass((v) => !v)}
+                      className="btn-ghost p-1 cursor-pointer"
+                    >
+                      {showNewAdminPass ? <EyeOff size={11} /> : <Eye size={11} />}
+                    </button>
+                  </div>
                   <button
                     type="button"
-                    onClick={() => copyText(sshKeyPath, 'Key path')}
-                    className="btn-ghost p-1.5 cursor-pointer"
+                    onClick={() => {
+                      setNewAdminPass(generateStrongSecret(18));
+                      setShowNewAdminPass(true);
+                    }}
+                    className="btn-ghost px-2.5 py-1.5 cursor-pointer"
                   >
-                    <Copy size={11} />
+                    Generate
+                  </button>
+                  <button
+                    type="button"
+                    disabled={updatingPass || !newAdminPass.trim()}
+                    onClick={handleUpdatePrimaryPassword}
+                    className="btn-accent px-3 py-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    {updatingPass ? 'Updating…' : 'Rotate Password'}
                   </button>
                 </div>
               </div>
             </div>
           )}
-
-          {/* 3. Update Primary Password */}
-          <div className="rounded-xl border hairline p-3.5 space-y-2.5 surface">
-            <div className="font-semibold flex items-center gap-1.5">
-              <KeyRound size={12} className="ink-muted" />
-              <span>
-                Change Primary Password (<span className="mono">{info.username}</span>) · Data Preserved
-              </span>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <input
-                value={newAdminPass}
-                onChange={(e) => setNewAdminPass(e.target.value)}
-                placeholder="New password"
-                className="flex-1 min-w-44 px-3 py-1.5 rounded-lg mono surface-alt border hairline focus:outline-none focus:border-[var(--accent)]"
-              />
-              <button
-                type="button"
-                onClick={() => setNewAdminPass(generateStrongSecret(18))}
-                className="btn-ghost px-2.5 py-1.5 cursor-pointer"
-              >
-                Generate
-              </button>
-              <button
-                type="button"
-                disabled={updatingPass || !newAdminPass.trim()}
-                onClick={handleUpdatePrimaryPassword}
-                className="btn-accent px-3 py-1.5 cursor-pointer disabled:opacity-50"
-              >
-                {updatingPass ? 'Updating…' : 'Save Password'}
-              </button>
-            </div>
-          </div>
-
-          {/* 4. Active Accounts & Add User */}
-          <div className="rounded-xl border hairline p-3.5 space-y-2.5 surface">
-            <div className="font-semibold flex items-center gap-1.5">
-              <UserPlus size={13} className="ink-muted" />
-              <span>Active Accounts ({info.users.length})</span>
-            </div>
-
-            {info.users.length > 0 && (
-              <div className="flex flex-wrap gap-1.5">
-                {info.users.map((u, idx) => (
-                  <span
-                    key={`${u.name}-${idx}`}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md surface-alt border hairline mono text-[11px]"
-                  >
-                    <span className="font-semibold">{u.name}</span>
-                    <span className="ink-muted">{u.role}</span>
-                  </span>
-                ))}
-              </div>
-            )}
-
-            {info.kind !== 'minio' && container.up && (
-              <div className="flex flex-wrap items-center gap-2 pt-1">
-                <input
-                  value={newUserName}
-                  onChange={(e) => setNewUserName(e.target.value)}
-                  placeholder="New username (e.g. app_user)"
-                  className="w-44 px-3 py-1.5 rounded-lg mono surface-alt border hairline focus:outline-none focus:border-[var(--accent)]"
-                />
-                <input
-                  value={newUserPass}
-                  onChange={(e) => setNewUserPass(e.target.value)}
-                  placeholder="Password"
-                  className="flex-1 min-w-40 px-3 py-1.5 rounded-lg mono surface-alt border hairline focus:outline-none focus:border-[var(--accent)]"
-                />
-                <button
-                  type="button"
-                  disabled={creatingUser || !newUserName.trim()}
-                  onClick={handleCreateServiceUser}
-                  className="btn-ghost px-3 py-1.5 inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
-                >
-                  <Plus size={12} />
-                  <span>{creatingUser ? 'Saving…' : 'Add / Update User'}</span>
-                </button>
-              </div>
-            )}
-          </div>
         </div>
       ) : (
         /* Generic Container Environment, Ports & Mounts Inspector */

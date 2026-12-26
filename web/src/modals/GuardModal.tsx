@@ -24,7 +24,9 @@ interface F2bLogEvent {
 }
 
 interface Fail2BanSnapshot {
-  state: 'active' | 'inactive' | 'missing';
+  state: 'active' | 'no_jail' | 'inactive' | 'missing';
+  maxRetry: number;
+  findTimeSec: number;
   curFailed: number;
   totalFailed: number;
   curBanned: number;
@@ -33,12 +35,21 @@ interface Fail2BanSnapshot {
   events: F2bLogEvent[];
 }
 
+function formatWindowDuration(sec: number): string {
+  if (!sec || sec <= 0) return '10 min';
+  if (sec % 3600 === 0) return `${sec / 3600}h`;
+  if (sec % 60 === 0) return `${sec / 60} min`;
+  return `${sec}s`;
+}
+
 function parseFail2BanOutput(stdout: string): Fail2BanSnapshot {
   const lines = stdout.split('\n');
   const first = (lines[0] || '').trim();
   if (first === 'STATE:MISSING') {
     return {
       state: 'missing',
+      maxRetry: 5,
+      findTimeSec: 600,
       curFailed: 0,
       totalFailed: 0,
       curBanned: 0,
@@ -50,6 +61,21 @@ function parseFail2BanOutput(stdout: string): Fail2BanSnapshot {
   if (first === 'STATE:INACTIVE') {
     return {
       state: 'inactive',
+      maxRetry: 5,
+      findTimeSec: 600,
+      curFailed: 0,
+      totalFailed: 0,
+      curBanned: 0,
+      totalBanned: 0,
+      bannedIps: [],
+      events: [],
+    };
+  }
+  if (first === 'STATE:NO_JAIL') {
+    return {
+      state: 'no_jail',
+      maxRetry: 5,
+      findTimeSec: 600,
       curFailed: 0,
       totalFailed: 0,
       curBanned: 0,
@@ -63,6 +89,8 @@ function parseFail2BanOutput(stdout: string): Fail2BanSnapshot {
   const statusLines = sepIdx >= 0 ? lines.slice(1, sepIdx) : lines.slice(1);
   const logLines = sepIdx >= 0 ? lines.slice(sepIdx + 1) : [];
 
+  let maxRetry = 5;
+  let findTimeSec = 600;
   let curFailed = 0;
   let totalFailed = 0;
   let curBanned = 0;
@@ -70,6 +98,14 @@ function parseFail2BanOutput(stdout: string): Fail2BanSnapshot {
   let bannedIps: string[] = [];
 
   for (const l of statusLines) {
+    if (l.startsWith('MAXRETRY:')) {
+      const n = parseInt(l.slice('MAXRETRY:'.length).trim(), 10);
+      if (n > 0) maxRetry = n;
+    }
+    if (l.startsWith('FINDTIME:')) {
+      const n = parseInt(l.slice('FINDTIME:'.length).trim(), 10);
+      if (n > 0) findTimeSec = n;
+    }
     const cf = l.match(/Currently failed:\s*(\d+)/i);
     if (cf) curFailed = parseInt(cf[1], 10);
     const tf = l.match(/Total failed:\s*(\d+)/i);
@@ -111,6 +147,8 @@ function parseFail2BanOutput(stdout: string): Fail2BanSnapshot {
 
   return {
     state: 'active',
+    maxRetry,
+    findTimeSec,
     curFailed,
     totalFailed,
     curBanned: Math.max(curBanned, bannedIps.length),
@@ -156,6 +194,15 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
   const [remotePath, setRemotePath] = useState('/srv/backups');
   const [backupFiles, setBackupFiles] = useState<string[]>([]);
   const [runningBackup, setRunningBackup] = useState(false);
+  const [includeExportSecrets, setIncludeExportSecrets] = useState(false);
+  const [pendingImport, setPendingImport] = useState<{
+    fileName: string;
+    bundle: Record<string, unknown>;
+    nodesCount: number;
+    projectsCount: number;
+    secretsRedacted: boolean;
+  } | null>(null);
+  const [importingBundle, setImportingBundle] = useState(false);
   const [boundSig, setBoundSig] = useState(sig);
   const [loadedTabs, setLoadedTabs] = useState<Record<string, boolean>>({});
   const [loading, setLoading] = useState(false);
@@ -240,9 +287,14 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
           '  echo "STATE:MISSING"',
           'elif ! systemctl is-active --quiet fail2ban 2>/dev/null; then',
           '  echo "STATE:INACTIVE"',
+          'elif ! fail2ban-client status sshd >/tmp/.koma-f2b-sshd.$$ 2>/dev/null; then',
+          '  rm -f /tmp/.koma-f2b-sshd.$$',
+          '  echo "STATE:NO_JAIL"',
           'else',
           '  echo "STATE:ACTIVE"',
-          '  fail2ban-client status sshd 2>/dev/null || fail2ban-client status 2>/dev/null || true',
+          '  echo "MAXRETRY:$(fail2ban-client get sshd maxretry 2>/dev/null || echo 5)"',
+          '  echo "FINDTIME:$(fail2ban-client get sshd findtime 2>/dev/null || echo 600)"',
+          '  cat /tmp/.koma-f2b-sshd.$$; rm -f /tmp/.koma-f2b-sshd.$$',
           '  echo "===F2B_LOG==="',
           '  if [ -f /var/log/fail2ban.log ]; then',
           '    tail -n 80 /var/log/fail2ban.log',
@@ -278,6 +330,8 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
                 ? { ...prev, bannedIps: ips, curBanned: ips.length }
                 : {
                     state: 'active',
+                    maxRetry: 5,
+                    findTimeSec: 600,
                     curFailed: 0,
                     totalFailed: 0,
                     curBanned: ips.length,
@@ -341,13 +395,16 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
     if (!nodeId || enablingF2b) return;
     setEnablingF2b(true);
     try {
+      const ensureJail = `mkdir -p /etc/fail2ban/jail.d && printf '[sshd]\\nenabled = true\\n' > /etc/fail2ban/jail.d/koma-sshd.local`;
       const cmd =
-        f2b?.state === 'inactive'
-          ? 'systemctl enable --now fail2ban'
-          : 'DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y fail2ban && systemctl enable --now fail2ban';
+        f2b?.state === 'no_jail'
+          ? `${ensureJail} && systemctl reload-or-restart fail2ban`
+          : f2b?.state === 'inactive'
+            ? `${ensureJail} && systemctl enable --now fail2ban && systemctl restart fail2ban`
+            : `DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y fail2ban && ${ensureJail} && systemctl enable --now fail2ban && systemctl restart fail2ban`;
       const res = await api.exec(nodeId, cmd);
       if (res.exit_code === 0) {
-        toast('Fail2Ban active on sshd');
+        toast('Fail2Ban sshd jail active');
         await loadTabData('fail2ban');
       } else {
         toast(`Fail2Ban setup failed: ${(res.stderr || res.stdout).trim().slice(0, 80)}`);
@@ -365,9 +422,9 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
     }
     setTestingPush(true);
     try {
-      await persistAlerts(urls, rules, false);
+      // Do NOT overwrite saved webhook config before testing — only test the draft URL! (P1-30)
       await api.testAlert(channel, url);
-      toast(`Test notification sent via ${channel}`);
+      toast(`Test notification sent via ${channel} — click Save to persist`);
     } catch (e) {
       toast(`Push failed: ${String(e)}`);
     } finally {
@@ -410,13 +467,14 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
     if (!nodeId || clean.length < 3 || busyIp) return;
     setBusyIp(clean);
     try {
-      const cmd = `(fail2ban-client set sshd unbanip '${clean}' 2>/dev/null || true); (ufw delete deny from '${clean}' >/dev/null 2>&1 || true)`;
+      // Strictly unban from Fail2Ban sshd jail ONLY — never delete independent UFW rules! (P1-26)
+      const cmd = `fail2ban-client set sshd unbanip '${clean}'`;
       const res = await api.exec(nodeId, cmd);
       if (res.exit_code === 0) {
-        toast(`Unbanned ${clean}`);
+        toast(`Unbanned ${clean} from Fail2Ban sshd jail`);
         await loadTabData(tab);
       } else {
-        toast(`Unban failed: ${(res.stderr || res.stdout).trim().slice(0, 80)}`);
+        toast(`Unban failed: ${(res.stderr || res.stdout || 'not banned in sshd jail').trim().slice(0, 85)}`);
       }
     } finally {
       setBusyIp(null);
@@ -447,37 +505,94 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
       if (!node) toast('Connect an SSH host first');
       return;
     }
+    const cleanDest = remotePath.trim();
+    if (remoteTarget !== 'local') {
+      if (!cleanDest || cleanDest.startsWith('/') || !cleanDest.includes(':')) {
+        toast(`Enter an rclone remote destination like ${remoteTarget}:my-bucket/koma before running offsite sync`);
+        return;
+      }
+    }
     setRunningBackup(true);
     try {
       const remoteSync =
-        remoteTarget !== 'local' && remotePath.trim() && !remotePath.trim().startsWith('/')
-          ? ` && if command -v rclone >/dev/null 2>&1; then rclone copy "$OUT" '${remotePath.trim().replace(/'/g, '')}'; else echo "ERR_NO_RCLONE" >&2; exit 8; fi`
+        remoteTarget !== 'local'
+          ? `\nif command -v rclone >/dev/null 2>&1; then rclone copy "$OUT" '${cleanDest.replace(/'/g, '')}'; else echo "ERR_NO_RCLONE" >&2; exit 8; fi`
           : '';
-      const script = `mkdir -p /srv/backups && OUT="/srv/backups/koma-${node.id}-$(date +%Y%m%d-%H%M%S).tar.gz" && tar -czf "$OUT" --ignore-failed-read /etc/caddy /etc/nginx /srv/compose 2>/dev/null || tar -czf "$OUT" -T /dev/null${remoteSync} && echo "CREATED:$OUT"`;
+      // Never generate a fake empty archive! Verify existing paths and non-empty tar entries before reporting success (P1-25)
+      const script = [
+        'set -e',
+        'mkdir -p /srv/backups',
+        'SRCS=""',
+        'for p in /etc/caddy /etc/nginx /srv/compose /srv/data; do [ -e "$p" ] && SRCS="$SRCS $p"; done',
+        'if [ -z "$SRCS" ]; then echo "ERR_NO_SOURCES" >&2; exit 6; fi',
+        `OUT="/srv/backups/koma-${node.id}-$(date +%Y%m%d-%H%M%S).tar.gz"`,
+        'if ! tar -czf "$OUT" $SRCS; then rm -f "$OUT"; exit 7; fi',
+        'if [ ! -s "$OUT" ] || ! (tar -tzf "$OUT" 2>/dev/null | head -n 1 | grep -q .); then rm -f "$OUT"; echo "ERR_EMPTY_ARCHIVE" >&2; exit 7; fi',
+        remoteSync,
+        'echo "CREATED:$OUT"',
+      ].join('\n');
       const res = await api.exec(node.id, script);
       if (res.exit_code === 0) {
-        toast(remoteSync ? 'Snapshot created & synced via rclone' : 'Snapshot saved in /srv/backups');
+        toast(remoteTarget !== 'local' ? `Snapshot created & synced to ${cleanDest}` : 'Snapshot saved in /srv/backups');
         loadTabData('backup');
       } else if (res.stderr.includes('ERR_NO_RCLONE')) {
-        toast('Install rclone on server for remote bucket sync');
+        toast('Local snapshot saved in /srv/backups, but rclone is not installed for cloud sync');
         loadTabData('backup');
+      } else if (res.stderr.includes('ERR_NO_SOURCES')) {
+        toast('No /etc/caddy, /etc/nginx, /srv/compose, or /srv/data directories found to archive');
       } else {
-        toast(`Backup failed: ${(res.stderr || '').trim().slice(0, 70)}`);
+        toast(`Backup failed: ${(res.stderr || res.stdout || 'tar failed').trim().slice(0, 75)}`);
       }
     } finally {
       setRunningBackup(false);
     }
   };
 
-  const handleImportFile = async (file: File) => {
+  const handleStageImportFile = async (file: File) => {
     try {
       const txt = await file.text();
-      const parsed = JSON.parse(txt);
-      const res = await api.importBundle(parsed);
-      toast(`Imported ${res.imported_nodes} host(s)`);
-      onImported();
+      const parsed = JSON.parse(txt) as Record<string, unknown>;
+      if (parsed.schema !== 'koma-bundle-v1') {
+        toast('Invalid .koma bundle schema');
+        return;
+      }
+      const nodesArr = Array.isArray(parsed.nodes) ? parsed.nodes : [];
+      const stateObj = (parsed.state && typeof parsed.state === 'object' ? parsed.state : {}) as Record<string, unknown>;
+      const rel = stateObj.release_projects;
+      const projectsCount = Array.isArray(rel)
+        ? rel.length
+        : rel && typeof rel === 'object'
+          ? Object.keys(rel as Record<string, unknown>).length
+          : 0;
+      setPendingImport({
+        fileName: file.name,
+        bundle: parsed,
+        nodesCount: nodesArr.length,
+        projectsCount,
+        secretsRedacted: Boolean(parsed.secrets_redacted),
+      });
     } catch (e) {
       toast(`Invalid .koma bundle: ${String(e)}`);
+    }
+  };
+
+  const confirmImportBundle = async (mode: 'merge' | 'replace') => {
+    if (!pendingImport || importingBundle) return;
+    setImportingBundle(true);
+    try {
+      const res = await api.importBundle(pendingImport.bundle, mode);
+      const skippedNote = res.skipped_nodes ? ` (${res.skipped_nodes} existing kept)` : '';
+      toast(
+        mode === 'merge'
+          ? `Merged ${res.imported_nodes} new host(s)${skippedNote}`
+          : `Replaced local workspace (${res.imported_nodes} host(s))`,
+      );
+      setPendingImport(null);
+      onImported();
+    } catch (e) {
+      toast(`Import failed: ${String(e)}`);
+    } finally {
+      setImportingBundle(false);
     }
   };
 
@@ -540,10 +655,16 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
                   <ShieldAlert size={22} className="accent" />
                   <div className="space-y-1">
                     <div className="font-semibold text-sm">
-                      {f2b.state === 'missing' ? `Fail2Ban is not installed on ${nodeId}` : 'Fail2Ban daemon is stopped'}
+                      {f2b.state === 'missing'
+                        ? `Fail2Ban is not installed on ${nodeId}`
+                        : f2b.state === 'no_jail'
+                          ? `Fail2Ban is running, but the sshd jail is not enabled on ${nodeId}`
+                          : 'Fail2Ban daemon is stopped'}
                     </div>
                     <div className="ink-muted max-w-sm">
-                      Automatically bans brute-force SSH scanners at the kernel firewall layer after repeated failed login attempts.
+                      {f2b.state === 'no_jail'
+                        ? 'Enable the sshd jail so repeated failed SSH logins are actively blocked at the firewall.'
+                        : 'Automatically bans brute-force SSH scanners at the kernel firewall layer after repeated failed login attempts.'}
                     </div>
                   </div>
                   <button
@@ -556,7 +677,9 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
                       ? 'Enabling…'
                       : f2b.state === 'missing'
                         ? 'Install & Enable Fail2Ban'
-                        : 'Start Fail2Ban'}
+                        : f2b.state === 'no_jail'
+                          ? 'Enable sshd Jail'
+                          : 'Start Fail2Ban'}
                   </button>
                 </div>
               ) : (
@@ -609,7 +732,10 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
                   <div className="shrink-0 p-3 rounded-xl border hairline surface space-y-2">
                     <div className="flex items-center justify-between text-[11px]">
                       <span className="font-semibold">Currently Banned IPs ({f2b?.bannedIps.length ?? 0})</span>
-                      <span className="ink-muted">Auto-bans after 5 failed attempts within 10 min</span>
+                      <span className="ink-muted">
+                        Auto-bans after {f2b?.maxRetry ?? 5} failed attempts within{' '}
+                        {formatWindowDuration(f2b?.findTimeSec ?? 600)}
+                      </span>
                     </div>
                     {!f2b || f2b.bannedIps.length === 0 ? (
                       <div className="text-[11px] ink-muted py-1">
@@ -1054,38 +1180,89 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
                 </div>
               </div>
 
-              <div className="p-3 rounded-xl surface-alt border hairline flex items-center justify-between gap-2">
-                <div>
-                  <span className="font-semibold block">KOMA Migration Bundle (.koma)</span>
-                  <span className="text-[11px] ink-muted">Export or import hosts, release projects &amp; routes</span>
+              <div className="p-3 rounded-xl surface-alt border hairline space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <span className="font-semibold block">KOMA Migration Bundle (.koma)</span>
+                    <span className="text-[11px] ink-muted">
+                      Exports hosts, release projects &amp; proxy routes (secrets redacted by default)
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label className="inline-flex items-center gap-1.5 text-[11px] ink-soft cursor-pointer mr-1">
+                      <input
+                        type="checkbox"
+                        checked={includeExportSecrets}
+                        onChange={(e) => setIncludeExportSecrets(e.target.checked)}
+                      />
+                      <span>Include secrets</span>
+                    </label>
+                    <input
+                      ref={importInputRef}
+                      type="file"
+                      accept=".json,.koma"
+                      className="hidden"
+                      onChange={(e) => {
+                        const f = e.target.files?.[0];
+                        if (f) handleStageImportFile(f);
+                        e.target.value = '';
+                      }}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => importInputRef.current?.click()}
+                      className="btn-ghost px-2.5 py-1 text-xs cursor-pointer"
+                    >
+                      Import
+                    </button>
+                    <a
+                      href={api.exportBundleUrl(includeExportSecrets)}
+                      download="koma-migration.koma.json"
+                      className="btn-primary px-2.5 py-1 text-xs cursor-pointer"
+                    >
+                      Export
+                    </a>
+                  </div>
                 </div>
-                <div className="flex items-center gap-1.5">
-                  <input
-                    ref={importInputRef}
-                    type="file"
-                    accept=".json,.koma"
-                    className="hidden"
-                    onChange={(e) => {
-                      const f = e.target.files?.[0];
-                      if (f) handleImportFile(f);
-                      e.target.value = '';
-                    }}
-                  />
-                  <button
-                    type="button"
-                    onClick={() => importInputRef.current?.click()}
-                    className="btn-ghost px-2.5 py-1 text-xs cursor-pointer"
-                  >
-                    Import
-                  </button>
-                  <a
-                    href={api.exportBundleUrl()}
-                    download="koma-migration.koma.json"
-                    className="btn-primary px-2.5 py-1 text-xs cursor-pointer"
-                  >
-                    Export
-                  </a>
-                </div>
+
+                {pendingImport && (
+                  <div className="p-3 rounded-lg surface border border-[var(--accent)] space-y-2 text-[11px]">
+                    <div className="font-semibold">
+                      Ready to import <span className="mono">{pendingImport.fileName}</span> ({pendingImport.nodesCount}{' '}
+                      host(s), {pendingImport.projectsCount} release project(s)
+                      {pendingImport.secretsRedacted ? ' · secrets redacted' : ' · includes secrets'})
+                    </div>
+                    <div className="ink-muted">
+                      <b>Merge</b> adds new hosts &amp; projects while preserving all existing local entries.{' '}
+                      <b>Replace</b> overwrites matching hosts &amp; project lists.
+                    </div>
+                    <div className="flex items-center justify-end gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => setPendingImport(null)}
+                        className="btn-ghost px-2.5 py-1 cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        disabled={importingBundle}
+                        onClick={() => confirmImportBundle('replace')}
+                        className="btn-danger px-2.5 py-1 cursor-pointer disabled:opacity-50"
+                      >
+                        Replace Local
+                      </button>
+                      <button
+                        type="button"
+                        disabled={importingBundle}
+                        onClick={() => confirmImportBundle('merge')}
+                        className="btn-accent px-3 py-1 cursor-pointer disabled:opacity-50"
+                      >
+                        {importingBundle ? 'Importing…' : 'Merge (Safe)'}
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div className="p-3 rounded-xl surface-alt border hairline space-y-2">

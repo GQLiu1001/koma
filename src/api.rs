@@ -179,20 +179,8 @@ async fn require_admin_auth(
             .into_response();
     }
 
-    // Path 1: Explicit Bearer token (CLI / trusted script)
-    if let Some(bearer) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-    {
-        if let Ok(cfg) = st.store.get_ai_config() {
-            if !cfg.token.is_empty() && bearer == cfg.token {
-                return next.run(req).await;
-            }
-        }
-    }
-
-    // Path 2: HttpOnly session cookie + CSRF token (header, or query param ONLY on safe GET/WS upgrades)
+    // HttpOnly session cookie + CSRF token (header, or query param ONLY on safe GET/WS upgrades).
+    // NOTE: MCP bearer tokens (`koma_mcp_*`) are strictly scoped to `/mcp` where L0/L1/disabled AI policies are enforced.
     let cookie_ok = extract_cookie(headers, "koma_sess")
         .map(|c| c == st.session_secret)
         .unwrap_or(false);
@@ -436,13 +424,45 @@ async fn api_list_containers(
     }
 }
 
+fn verify_expected_target(
+    headers: &HeaderMap,
+    query_expected: Option<&str>,
+    node: &Node,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    let hdr_target = headers
+        .get("x-koma-target")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let expected = hdr_target.or_else(|| query_expected.map(str::trim).filter(|s| !s.is_empty()));
+    if let Some(exp) = expected {
+        let actual = node.target_fingerprint();
+        if exp != actual {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": format!(
+                        "Target host changed for '{}' (expected {}, now {}). Refresh before retrying.",
+                        node.id, exp, actual
+                    )
+                })),
+            ));
+        }
+    }
+    Ok(())
+}
+
 async fn api_container_action(
     State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
     Path((id, runtime, name, action)): Path<(String, String, String, String)>,
 ) -> impl IntoResponse {
     let Ok(Some(node)) = st.store.get_node(&id) else {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "node not found" })));
     };
+    if let Err(conflict) = verify_expected_target(&headers, None, &node) {
+        return conflict;
+    }
     match ssh::container_action(&node, &runtime, &name, &action).await {
         Ok(res) => (
             StatusCode::OK,
@@ -496,12 +516,16 @@ struct ExecReq {
 
 async fn api_exec_cmd(
     State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Json(req): Json<ExecReq>,
 ) -> impl IntoResponse {
     let Ok(Some(node)) = st.store.get_node(&id) else {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "node not found" })));
     };
+    if let Err(conflict) = verify_expected_target(&headers, None, &node) {
+        return conflict;
+    }
     match ssh::exec(&node, &req.command).await {
         Ok(res) => (
             StatusCode::OK,
@@ -518,12 +542,16 @@ async fn api_exec_cmd(
 
 async fn api_exec_stream(
     State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Json(req): Json<ExecReq>,
 ) -> Response {
     let Ok(Some(node)) = st.store.get_node(&id) else {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "node not found" }))).into_response();
     };
+    if let Err(conflict) = verify_expected_target(&headers, None, &node) {
+        return conflict.into_response();
+    }
     let mut cmd = match ssh::build_streaming_ssh_command(&node, &req.command) {
         Ok(c) => c,
         Err(e) => {
@@ -545,7 +573,7 @@ async fn api_exec_stream(
     let stderr = child.stderr.take();
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
 
-    if let Some(mut out) = stdout {
+    let out_handle = stdout.map(|mut out| {
         let tx_out = tx.clone();
         tokio::spawn(async move {
             use tokio::io::AsyncReadExt;
@@ -555,10 +583,10 @@ async fn api_exec_stream(
                     break;
                 }
             }
-        });
-    }
+        })
+    });
 
-    if let Some(mut err) = stderr {
+    let err_handle = stderr.map(|mut err| {
         let tx_err = tx.clone();
         tokio::spawn(async move {
             use tokio::io::AsyncReadExt;
@@ -568,8 +596,8 @@ async fn api_exec_stream(
                     break;
                 }
             }
-        });
-    }
+        })
+    });
 
     tokio::spawn(async move {
         let code = match tokio::time::timeout(std::time::Duration::from_secs(600), child.wait()).await {
@@ -580,6 +608,12 @@ async fn api_exec_stream(
                 -124
             }
         };
+        if let Some(h) = out_handle {
+            let _ = h.await;
+        }
+        if let Some(h) = err_handle {
+            let _ = h.await;
+        }
         let _ = tx.send(format!("\n__KOMA_EXIT__:{code}\n").into_bytes()).await;
     });
 
@@ -894,8 +928,17 @@ async fn api_test_alert(Json(req): Json<TestAlertReq>) -> impl IntoResponse {
     }
 }
 
-async fn api_export_bundle(State(st): State<Arc<AppState>>) -> Response {
-    match st.store.export_migration_bundle() {
+#[derive(Deserialize)]
+struct ExportQuery {
+    include_secrets: Option<bool>,
+}
+
+async fn api_export_bundle(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<ExportQuery>,
+) -> Response {
+    let include_secrets = q.include_secrets.unwrap_or(false);
+    match st.store.export_migration_bundle(include_secrets) {
         Ok(bundle) => {
             let bytes = serde_json::to_vec_pretty(&bundle).unwrap_or_default();
             (
@@ -914,12 +957,33 @@ async fn api_export_bundle(State(st): State<Arc<AppState>>) -> Response {
     }
 }
 
+#[derive(Deserialize, Default)]
+struct ImportQuery {
+    mode: Option<String>,
+}
+
 async fn api_import_bundle(
     State(st): State<Arc<AppState>>,
+    Query(q): Query<ImportQuery>,
     Json(bundle): Json<Value>,
 ) -> impl IntoResponse {
-    match st.store.import_migration_bundle(&bundle) {
-        Ok(count) => (StatusCode::OK, Json(json!({ "ok": true, "imported_nodes": count }))),
+    let replace = q.mode.as_deref() == Some("replace")
+        || bundle.get("mode").and_then(|v| v.as_str()) == Some("replace");
+    match st.store.import_migration_bundle(&bundle, replace) {
+        Ok((imported, skipped)) => {
+            if replace {
+                st.tunnels.close_all();
+            }
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "imported_nodes": imported,
+                    "skipped_nodes": skipped,
+                    "mode": if replace { "replace" } else { "merge" },
+                })),
+            )
+        }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))),
     }
 }
@@ -927,6 +991,7 @@ async fn api_import_bundle(
 #[derive(Deserialize)]
 struct PathQuery {
     path: String,
+    expected_target: Option<String>,
 }
 
 async fn api_sftp_list(
@@ -962,6 +1027,7 @@ async fn api_sftp_read(
 
 async fn api_sftp_upload(
     State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Query(q): Query<PathQuery>,
     body: Bytes,
@@ -969,6 +1035,9 @@ async fn api_sftp_upload(
     let Ok(Some(node)) = st.store.get_node(&id) else {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "node not found" })));
     };
+    if let Err(conflict) = verify_expected_target(&headers, q.expected_target.as_deref(), &node) {
+        return conflict;
+    }
     if q.path.trim().is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "path required" })));
     }
@@ -1157,4 +1226,72 @@ async fn handle_pty_ws(mut socket: WebSocket, node: Node, cols: u16, rows: u16) 
     send_task.abort();
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::Request as HttpRequest;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn mcp_bearer_token_cannot_bypass_admin_api_auth() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let ai_cfg = store.get_ai_config().unwrap();
+        let st = Arc::new(AppState::new(store.clone(), Arc::new(TunnelManager::new())));
+        let app = build_router(st.clone());
+
+        // Attempt to access admin /api/nodes using the MCP token -> must be 401
+        let req = HttpRequest::builder()
+            .method("GET")
+            .uri("/api/nodes")
+            .header("host", "127.0.0.1:9000")
+            .header("authorization", format!("Bearer {}", ai_cfg.token))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Valid local session cookie + CSRF header -> 200 OK
+        let valid_req = HttpRequest::builder()
+            .method("GET")
+            .uri("/api/nodes")
+            .header("host", "127.0.0.1:9000")
+            .header("cookie", format!("koma_sess={}", st.session_secret))
+            .header("x-koma-csrf", &st.csrf_token)
+            .body(Body::empty())
+            .unwrap();
+        let valid_resp = app.oneshot(valid_req).await.unwrap();
+        assert_eq!(valid_resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn sftp_upload_rejects_stale_target_host_fingerprint() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store
+            .upsert_node(CreateNodeReq {
+                id: "prod".into(),
+                host: "203.0.113.50".into(),
+                port: 22,
+                user: "root".into(),
+                key_path: "~/.ssh/id_ed25519".into(),
+                spec: String::new(),
+                overwrite: false,
+            })
+            .unwrap();
+        let st = Arc::new(AppState::new(store, Arc::new(TunnelManager::new())));
+        let app = build_router(st.clone());
+
+        let req = HttpRequest::builder()
+            .method("POST")
+            .uri("/api/nodes/prod/sftp/upload?path=/etc/test.conf")
+            .header("host", "127.0.0.1:9000")
+            .header("cookie", format!("koma_sess={}", st.session_secret))
+            .header("x-koma-csrf", &st.csrf_token)
+            .header("x-koma-target", "root@198.51.100.10:22")
+            .body(Body::from("hello"))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+    }
 }

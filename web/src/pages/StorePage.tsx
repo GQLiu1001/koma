@@ -24,8 +24,10 @@ function generateStrongSecret(len = 18): string {
   return Array.from(arr, (b) => alphabet[b % alphabet.length]).join('');
 }
 
+const STORE_PASSWORD_RE = /^[A-Za-z0-9@#%^&*()_+\-=.,:?/~!]{6,64}$/;
+
 function sanitizePassword(s: string): string {
-  return s.replace(/['"`$\\;\n\r]/g, '').trim();
+  return s.replace(/'/g, `'\\''`);
 }
 
 const PODMAN_MIRROR_SETUP = `mkdir -p /etc/containers/registries.conf.d && [ -f /etc/containers/registries.conf.d/koma-mirrors.conf ] || cat > /etc/containers/registries.conf.d/koma-mirrors.conf << 'EOF'
@@ -180,14 +182,21 @@ export function StorePage({ node, toast }: StorePageProps) {
   const [filter, setFilter] = useState<'all' | 'available' | 'installed'>('all');
   const [installedMap, setInstalledMap] = useState<Record<string, boolean>>(cached?.map ?? {});
   const [activeRt, setActiveRt] = useState<'podman' | 'docker' | null>(cached?.rt ?? null);
-  const [pendingSecret, setPendingSecret] = useState<{ recipe: Recipe; secret: string; reinstall: boolean } | null>(
-    null,
-  );
+  const [pendingSecret, setPendingSecret] = useState<{
+    recipe: Recipe;
+    secret: string;
+    reinstall: boolean;
+    nodeId: string;
+    nodeSig: string;
+    nodeHostLabel: string;
+    rt: 'podman' | 'docker';
+  } | null>(null);
 
   if (boundSig !== sig) {
     setBoundSig(sig);
     setInstalledMap(cached?.map ?? {});
     setActiveRt(cached?.rt ?? null);
+    setPendingSecret(null);
   }
 
   const storeTaskKey = `store:${sig}`;
@@ -258,26 +267,44 @@ export function StorePage({ node, toast }: StorePageProps) {
     }
   }, [storeTask?.running, storeTask?.exitCode]);
 
-  const executeRecipe = async (r: Recipe, secret: string, isReinstall: boolean) => {
+  const executeRecipe = async (
+    r: Recipe,
+    secret: string,
+    isReinstall: boolean,
+    boundTarget?: { nodeId: string; nodeSig: string; rt: 'podman' | 'docker' },
+  ) => {
     if (!node) return;
-    const reqSig = sig;
-    const rt = activeRt || 'podman';
+    if (boundTarget && (node.id !== boundTarget.nodeId || sig !== boundTarget.nodeSig)) {
+      toast('Target host changed while modal was open — operation cancelled');
+      setPendingSecret(null);
+      return;
+    }
+    if (r.needsSecretLabel && !STORE_PASSWORD_RE.test(secret)) {
+      toast('Password must be 6–64 chars without quotes, spaces, or shell variables ($ / `)');
+      return;
+    }
+    const targetNodeId = boundTarget?.nodeId || node.id;
+    const reqSig = boundTarget?.nodeSig || sig;
+    const rt = boundTarget?.rt || activeRt || 'podman';
     const cmd = r.buildCmd(rt, secret, isReinstall);
-    const displayCmd = secret ? cmd.split(secret).join('••••••••') : cmd;
+    const escapedSecret = sanitizePassword(secret);
+    let displayCmd = cmd;
+    if (secret) {
+      displayCmd = displayCmd.split(escapedSecret).join('••••••••').split(secret).join('••••••••');
+    }
     setPendingSecret(null);
     setModalClosedManually(false);
 
     await startStreamingTask({
-      key: storeTaskKey,
+      key: `store:${reqSig}`,
       tab: 'store',
-      label: `${r.name} · ${node.id}`,
-      nodeId: node.id,
+      label: `${r.name} · ${targetNodeId}`,
+      nodeId: targetNodeId,
       command: cmd,
-      headerLine: `$ ${displayCmd}\nStreaming live install on ${node.id}…\n\n`,
+      headerLine: `$ ${displayCmd}\nStreaming live install on ${targetNodeId}…\n\n`,
       onFinish: (res) => {
         if (res.exit_code === 0) {
-          // Optimistically update shared cache immediately so UI flips Install -> Recreate on the spot
-          const prevCache = storeCache.get(reqSig) || { map: {}, rt: activeRt };
+          const prevCache = storeCache.get(reqSig) || { map: {}, rt };
           const nextRt =
             r.id === 'podman' ? 'podman' : r.id === 'docker' ? 'docker' : prevCache.rt;
           const nextMap = { ...prevCache.map, [r.id]: true };
@@ -285,10 +312,10 @@ export function StorePage({ node, toast }: StorePageProps) {
           if (activeSigRef.current === reqSig) {
             setInstalledMap(nextMap);
             setActiveRt(nextRt);
+            probeInstalled();
           }
           clearRuntimeCache();
-          toast(`Installed ${r.name}`);
-          probeInstalled();
+          toast(`Installed ${r.name} on ${targetNodeId}`);
         } else {
           toast(`${r.name} install failed`);
         }
@@ -306,15 +333,20 @@ export function StorePage({ node, toast }: StorePageProps) {
       return;
     }
     const isReinstall = !!installedMap[r.id];
+    const rt = activeRt || 'podman';
     if (r.needsSecretLabel) {
       setPendingSecret({
         recipe: r,
         secret: generateStrongSecret(18),
         reinstall: isReinstall,
+        nodeId: node.id,
+        nodeSig: sig,
+        nodeHostLabel: `${node.user}@${node.host}:${node.port}`,
+        rt,
       });
       return;
     }
-    executeRecipe(r, '', isReinstall);
+    executeRecipe(r, '', isReinstall, { nodeId: node.id, nodeSig: sig, rt });
   };
 
   const visible = RECIPES.filter((r) => {
@@ -415,62 +447,94 @@ export function StorePage({ node, toast }: StorePageProps) {
         compact
         onClose={() => setPendingSecret(null)}
       >
-        {pendingSecret && (
-          <div className="space-y-4 text-xs">
-            {pendingSecret.recipe.defaultUser && (
-              <div className="p-2.5 rounded-lg surface-alt border hairline mono flex items-center justify-between">
-                <span className="ink-muted">Default Username</span>
-                <span className="font-semibold">{pendingSecret.recipe.defaultUser}</span>
+        {pendingSecret && (() => {
+          const trimmedPw = pendingSecret.secret.trim();
+          const pwValid = STORE_PASSWORD_RE.test(trimmedPw);
+          return (
+            <div className="space-y-4 text-xs">
+              <div className="p-2.5 rounded-lg surface-alt border hairline mono text-[11px] space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="ink-muted">Target Host</span>
+                  <span className="font-bold">
+                    {pendingSecret.nodeId} ({pendingSecret.nodeHostLabel})
+                  </span>
+                </div>
+                {pendingSecret.recipe.containerName && (
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="ink-muted">Data Volume</span>
+                    <span>/srv/data/{pendingSecret.recipe.containerName}</span>
+                  </div>
+                )}
+                {pendingSecret.recipe.defaultUser && (
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="ink-muted">Default Username</span>
+                    <span className="font-semibold">{pendingSecret.recipe.defaultUser}</span>
+                  </div>
+                )}
               </div>
-            )}
-            <div>
-              <label className="text-[11px] font-medium ink-muted block mb-1">
-                {pendingSecret.recipe.needsSecretLabel}
-              </label>
-              <div className="flex gap-2">
-                <input
-                  value={pendingSecret.secret}
-                  onChange={(e) => setPendingSecret({ ...pendingSecret, secret: e.target.value })}
-                  className="flex-1 px-3 py-2 mono font-semibold surface border hairline focus:outline-none focus:border-[var(--accent)]"
-                />
+
+              <div>
+                <label className="text-[11px] font-medium ink-muted block mb-1">
+                  {pendingSecret.recipe.needsSecretLabel}
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    value={pendingSecret.secret}
+                    onChange={(e) => setPendingSecret({ ...pendingSecret, secret: e.target.value })}
+                    className="flex-1 px-3 py-2 mono font-semibold surface border hairline focus:outline-none focus:border-[var(--accent)]"
+                  />
+                  <button
+                    type="button"
+                    disabled={!pwValid}
+                    onClick={() => copyText(trimmedPw, 'Password')}
+                    className="btn-ghost px-3 py-2 cursor-pointer disabled:opacity-40"
+                  >
+                    Copy
+                  </button>
+                </div>
+                {!pwValid && trimmedPw.length > 0 ? (
+                  <div className="text-[11px] text-danger mt-1.5">
+                    Use 6–64 characters (letters, digits, or @#%^&amp;*()_+-=.,:?/~! — no spaces, quotes, or $).
+                  </div>
+                ) : (
+                  <div className="text-[11px] ink-muted mt-1.5">
+                    View or manage credentials &amp; accounts anytime in <b>Podman / Docker → Access</b>.
+                  </div>
+                )}
+              </div>
+              {pendingSecret.reinstall && (
+                <div className="p-2.5 rounded-lg bg-accent-soft border border-[var(--accent)] text-[11px] font-medium">
+                  Recreating on <b className="mono">{pendingSecret.nodeId}</b> will replace container{' '}
+                  <b className="mono">{pendingSecret.recipe.containerName}</b> while keeping{' '}
+                  <span className="mono">/srv/data/{pendingSecret.recipe.containerName}</span>.
+                </div>
+              )}
+              <div className="flex justify-end gap-2 pt-3 border-t hairline">
                 <button
                   type="button"
-                  onClick={() => copyText(pendingSecret.secret, 'Password')}
-                  className="btn-ghost px-3 py-2 cursor-pointer"
+                  onClick={() => setPendingSecret(null)}
+                  className="btn-ghost px-3 py-1.5 cursor-pointer"
                 >
-                  Copy
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={!pwValid}
+                  onClick={() =>
+                    executeRecipe(pendingSecret.recipe, trimmedPw, pendingSecret.reinstall, {
+                      nodeId: pendingSecret.nodeId,
+                      nodeSig: pendingSecret.nodeSig,
+                      rt: pendingSecret.rt,
+                    })
+                  }
+                  className="btn-accent px-4 py-1.5 cursor-pointer disabled:opacity-40"
+                >
+                  {pendingSecret.reinstall ? `Recreate on ${pendingSecret.nodeId}` : `Install on ${pendingSecret.nodeId}`}
                 </button>
               </div>
-              <div className="text-[11px] ink-muted mt-1.5">
-                View or manage credentials & accounts anytime in <b>Podman / Docker → Access</b>.
-              </div>
             </div>
-            {pendingSecret.reinstall && (
-              <div className="text-[11px] accent font-medium">
-                Recreating will replace the running {pendingSecret.recipe.containerName} container while keeping /srv/data/{pendingSecret.recipe.containerName}.
-              </div>
-            )}
-            <div className="flex justify-end gap-2 pt-3 border-t hairline">
-              <button
-                type="button"
-                onClick={() => setPendingSecret(null)}
-                className="btn-ghost px-3 py-1.5 cursor-pointer"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                disabled={pendingSecret.secret.trim().length < 6}
-                onClick={() =>
-                  executeRecipe(pendingSecret.recipe, pendingSecret.secret.trim(), pendingSecret.reinstall)
-                }
-                className="btn-accent px-4 py-1.5 cursor-pointer disabled:opacity-40"
-              >
-                Install
-              </button>
-            </div>
-          </div>
-        )}
+          );
+        })()}
       </Modal>
 
       {storeTask && modalClosedManually && (

@@ -128,51 +128,50 @@ pub fn spawn_alert_monitor(store: Arc<Store>) {
                             ),
                         ));
                     }
-                    continue;
                 } else {
                     fail_streak.insert(node.id.clone(), 0);
-                }
 
-                if cfg.rules.disk && tel.disk_pct > 85 {
-                    alerts.push((
-                        "disk",
-                        format!(
-                            "Node {} root filesystem at {}% ({} / {})",
-                            node.id, tel.disk_pct, tel.disk_used, tel.disk_total
-                        ),
-                    ));
-                }
-
-                if tel.mem_total_mb > 0 {
-                    let mem_pct = (tel.mem_used_mb * 100) / tel.mem_total_mb;
-                    if mem_pct > 90 {
-                        let m = mem_high_streak.entry(node.id.clone()).or_insert(0);
-                        *m += 1;
-                        if cfg.rules.mem && *m >= 3 {
-                            alerts.push((
-                                "mem",
-                                format!(
-                                    "Node {} memory at {}% ({} / {} MB) for 3+ min",
-                                    node.id, mem_pct, tel.mem_used_mb, tel.mem_total_mb
-                                ),
-                            ));
-                        }
-                    } else {
-                        mem_high_streak.insert(node.id.clone(), 0);
+                    if cfg.rules.disk && tel.disk_pct > 85 {
+                        alerts.push((
+                            "disk",
+                            format!(
+                                "Node {} root filesystem at {}% ({} / {})",
+                                node.id, tel.disk_pct, tel.disk_used, tel.disk_total
+                            ),
+                        ));
                     }
-                }
 
-                if cfg.rules.ssh_ban {
-                    if let Ok(logs) = ssh::collect_auth_logs(&node).await {
-                        let recent_fails = logs.iter().take(10).filter(|l| l.status == "FAILED").count();
-                        if recent_fails >= 5 {
-                            alerts.push((
-                                "ssh_ban",
-                                format!(
-                                    "Node {} observed {} recent failed SSH login attempts",
-                                    node.id, recent_fails
-                                ),
-                            ));
+                    if tel.mem_total_mb > 0 {
+                        let mem_pct = (tel.mem_used_mb * 100) / tel.mem_total_mb;
+                        if mem_pct > 90 {
+                            let m = mem_high_streak.entry(node.id.clone()).or_insert(0);
+                            *m += 1;
+                            if cfg.rules.mem && *m >= 3 {
+                                alerts.push((
+                                    "mem",
+                                    format!(
+                                        "Node {} memory at {}% ({} / {} MB) for 3+ min",
+                                        node.id, mem_pct, tel.mem_used_mb, tel.mem_total_mb
+                                    ),
+                                ));
+                            }
+                        } else {
+                            mem_high_streak.insert(node.id.clone(), 0);
+                        }
+                    }
+
+                    if cfg.rules.ssh_ban {
+                        if let Ok(logs) = ssh::collect_auth_logs(&node).await {
+                            let recent_fails = logs.iter().take(10).filter(|l| l.status == "FAILED").count();
+                            if recent_fails >= 5 {
+                                alerts.push((
+                                    "ssh_ban",
+                                    format!(
+                                        "Node {} observed {} recent failed SSH login attempts",
+                                        node.id, recent_fails
+                                    ),
+                                ));
+                            }
                         }
                     }
                 }

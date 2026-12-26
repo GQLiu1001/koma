@@ -109,42 +109,6 @@ impl Store {
             [],
         );
 
-        // Recover any interrupted EXECUTING approvals from a previous crash into FAILED audit entries
-        {
-            let mut stmt = conn.prepare(
-                "SELECT id, agent, node, tool, tier, cmd, snap FROM ai_approvals WHERE status = 'EXECUTING'",
-            )?;
-            let interrupted: Vec<(String, String, String, String, String, String, String)> = stmt
-                .query_map([], |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                    ))
-                })?
-                .filter_map(|x| x.ok())
-                .collect();
-            drop(stmt);
-
-            let now = Local::now().format("%m-%d %H:%M").to_string();
-            for (apr_id, agent, node, tool, tier, cmd, snap) in interrupted {
-                let aud_id = format!("aud_{}", short_hex(6));
-                conn.execute(
-                    "UPDATE ai_approvals SET status = 'FAILED' WHERE id = ?1",
-                    params![apr_id],
-                )?;
-                conn.execute(
-                    "INSERT INTO ai_audit (id, created_at, agent, node, tool, tier, status, ms, cmd, snap, output)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'INTERRUPTED', 0, ?7, ?8, 'Daemon exited while command was executing')",
-                    params![aud_id, now, agent, node, tool, tier, cmd, snap],
-                )?;
-            }
-        }
-
         let has_policy: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM settings WHERE k = 'ai_policy')",
@@ -175,6 +139,46 @@ impl Store {
         }
 
         Ok(())
+    }
+
+    /// Recover any interrupted EXECUTING approvals from a previous daemon crash into FAILED audit entries.
+    /// Must only be called once by the primary `koma serve` daemon startup (never by short-lived CLI commands).
+    pub fn recover_interrupted_approvals(&self) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, agent, node, tool, tier, cmd, snap FROM ai_approvals WHERE status = 'EXECUTING'",
+        )?;
+        let interrupted: Vec<(String, String, String, String, String, String, String)> = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })?
+            .filter_map(|x| x.ok())
+            .collect();
+        drop(stmt);
+
+        let count = interrupted.len();
+        let now = Local::now().format("%m-%d %H:%M").to_string();
+        for (apr_id, agent, node, tool, tier, cmd, snap) in interrupted {
+            let aud_id = format!("aud_{}", short_hex(6));
+            conn.execute(
+                "UPDATE ai_approvals SET status = 'FAILED' WHERE id = ?1",
+                params![apr_id],
+            )?;
+            conn.execute(
+                "INSERT INTO ai_audit (id, created_at, agent, node, tool, tier, status, ms, cmd, snap, output)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'INTERRUPTED', 0, ?7, ?8, 'Daemon exited while command was executing')",
+                params![aud_id, now, agent, node, tool, tier, cmd, snap],
+            )?;
+        }
+        Ok(count)
     }
 
     pub fn health_snapshot(&self) -> Result<(usize, usize, String)> {
@@ -308,6 +312,7 @@ impl Store {
 
     /// Atomic read-modify-write merge on a JSON object key inside SQLite so two open windows
     /// editing different sub-keys (e.g. different nodes' proxy routes or projects) never clobber each other.
+    /// Transparently migrates legacy JSON arrays (e.g. `ProjectCfg[]` keyed by `id`) into objects.
     pub fn patch_ui_state_map(&self, key: &str, field: &str, value: Option<Value>) -> Result<Value> {
         let db_key = format!("ui_state:{key}");
         let conn = self.conn.lock().unwrap();
@@ -316,7 +321,7 @@ impl Store {
             .ok();
         let mut obj = current_raw
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .and_then(|v| v.as_object().cloned())
+            .map(normalize_state_value_to_map)
             .unwrap_or_default();
         match value {
             Some(v) => {
@@ -336,7 +341,7 @@ impl Store {
         Ok(next_val)
     }
 
-    pub fn export_migration_bundle(&self) -> Result<Value> {
+    pub fn export_migration_bundle(&self, include_secrets: bool) -> Result<Value> {
         let nodes = self.list_nodes()?;
         let mut states = serde_json::Map::new();
         for k in [
@@ -346,8 +351,14 @@ impl Store {
             "guard_backup",
             "certs_dns",
         ] {
+            if !include_secrets && k == "certs_dns" {
+                continue;
+            }
             if let Some(raw) = self.get_ui_state(k)? {
-                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                if let Ok(mut v) = serde_json::from_str::<Value>(&raw) {
+                    if !include_secrets {
+                        redact_state_secrets(k, &mut v);
+                    }
                     states.insert(k.to_string(), v);
                 }
             }
@@ -355,20 +366,30 @@ impl Store {
         Ok(json!({
             "schema": "koma-bundle-v1",
             "exported_at": Local::now().to_rfc3339(),
+            "secrets_redacted": !include_secrets,
             "nodes": nodes,
             "state": states,
         }))
     }
 
-    pub fn import_migration_bundle(&self, bundle: &Value) -> Result<usize> {
+    pub fn import_migration_bundle(&self, bundle: &Value, replace: bool) -> Result<(usize, usize)> {
         if bundle.get("schema").and_then(|v| v.as_str()) != Some("koma-bundle-v1") {
             bail!("invalid .koma bundle schema");
         }
+        let secrets_redacted = bundle
+            .get("secrets_redacted")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let mut imported_nodes = 0usize;
+        let mut skipped_nodes = 0usize;
         if let Some(arr) = bundle.get("nodes").and_then(|v| v.as_array()) {
             for item in arr {
                 if let Ok(n) = serde_json::from_value::<Node>(item.clone()) {
                     if crate::ssh::validate_identifier(&n.id).is_ok() {
+                        if !replace && self.get_node(&n.id)?.is_some() {
+                            skipped_nodes += 1;
+                            continue;
+                        }
                         self.upsert_node(CreateNodeReq {
                             id: n.id,
                             host: n.host,
@@ -376,7 +397,7 @@ impl Store {
                             user: n.user,
                             key_path: n.key_path,
                             spec: n.spec,
-                            overwrite: true,
+                            overwrite: replace,
                         })?;
                         imported_nodes += 1;
                     }
@@ -385,15 +406,47 @@ impl Store {
         }
         if let Some(obj) = bundle.get("state").and_then(|v| v.as_object()) {
             for (k, v) in obj {
-                if matches!(
-                    k.as_str(),
-                    "release_projects" | "proxy_routes" | "guard_alerts" | "guard_backup" | "certs_dns"
-                ) {
-                    self.set_ui_state(k, &serde_json::to_string(v)?)?;
+                match k.as_str() {
+                    "release_projects" | "proxy_routes" => {
+                        let incoming_map = normalize_state_value_to_map(v.clone());
+                        if replace {
+                            let mut merged = incoming_map;
+                            if secrets_redacted && k == "release_projects" {
+                                if let Some(existing_raw) = self.get_ui_state(k)? {
+                                    if let Ok(existing_val) = serde_json::from_str::<Value>(&existing_raw) {
+                                        let existing_map = normalize_state_value_to_map(existing_val);
+                                        preserve_existing_project_secrets(&mut merged, &existing_map);
+                                    }
+                                }
+                            }
+                            self.set_ui_state(k, &serde_json::to_string(&Value::Object(merged))?)?;
+                        } else {
+                            let mut local_map = self
+                                .get_ui_state(k)?
+                                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                                .map(normalize_state_value_to_map)
+                                .unwrap_or_default();
+                            for (sub_k, sub_v) in incoming_map {
+                                local_map.entry(sub_k).or_insert(sub_v);
+                            }
+                            self.set_ui_state(k, &serde_json::to_string(&Value::Object(local_map))?)?;
+                        }
+                    }
+                    "guard_alerts" | "guard_backup" | "certs_dns" => {
+                        if secrets_redacted && matches!(k.as_str(), "guard_alerts" | "certs_dns") && !replace {
+                            if self.get_ui_state(k)?.is_some() {
+                                continue;
+                            }
+                        }
+                        if replace || self.get_ui_state(k)?.is_none() {
+                            self.set_ui_state(k, &serde_json::to_string(v)?)?;
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
-        Ok(imported_nodes)
+        Ok((imported_nodes, skipped_nodes))
     }
 
     pub fn get_ai_config(&self) -> Result<AiConfig> {
@@ -669,4 +722,331 @@ pub fn short_hex(len: usize) -> String {
 
 pub fn generate_token() -> String {
     format!("koma_mcp_{}", short_hex(24))
+}
+
+fn normalize_state_value_to_map(val: Value) -> serde_json::Map<String, Value> {
+    match val {
+        Value::Object(map) => map,
+        Value::Array(arr) => {
+            let mut map = serde_json::Map::new();
+            for item in arr {
+                if let Some(id) = item
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    map.insert(id.to_string(), item);
+                }
+            }
+            map
+        }
+        _ => serde_json::Map::new(),
+    }
+}
+
+fn redact_var_item(var_item: &mut Value) {
+    let is_secret = var_item
+        .get("secret")
+        .and_then(|b| b.as_bool())
+        .unwrap_or(false);
+    if is_secret {
+        if let Some(obj) = var_item.as_object_mut() {
+            if obj.contains_key("v") {
+                obj.insert("v".to_string(), Value::String(String::new()));
+            }
+            if obj.contains_key("value") {
+                obj.insert("value".to_string(), Value::String(String::new()));
+            }
+        }
+    }
+}
+
+fn redact_env_obj(env_cfg: &mut Value) {
+    for field in ["vars", "envVars"] {
+        if let Some(vars) = env_cfg.get_mut(field).and_then(|v| v.as_array_mut()) {
+            for var_item in vars.iter_mut() {
+                redact_var_item(var_item);
+            }
+        }
+    }
+}
+
+fn redact_project_env_secrets(proj: &mut Value) {
+    match proj.get_mut("envs") {
+        Some(Value::Array(arr)) => {
+            for env_cfg in arr.iter_mut() {
+                redact_env_obj(env_cfg);
+            }
+        }
+        Some(Value::Object(map)) => {
+            for (_env_name, env_cfg) in map.iter_mut() {
+                redact_env_obj(env_cfg);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn redact_state_secrets(key: &str, val: &mut Value) {
+    match key {
+        "release_projects" => match val {
+            Value::Object(map) => {
+                for (_id, proj) in map.iter_mut() {
+                    redact_project_env_secrets(proj);
+                }
+            }
+            Value::Array(arr) => {
+                for proj in arr.iter_mut() {
+                    redact_project_env_secrets(proj);
+                }
+            }
+            _ => {}
+        },
+        "guard_alerts" => {
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("urls".to_string(), json!({}));
+            }
+        }
+        "guard_backup" => {
+            if let Some(obj) = val.as_object_mut() {
+                if let Some(target) = obj.get("target").and_then(|v| v.as_str()) {
+                    if target != "local" {
+                        if obj.contains_key("path") {
+                            obj.insert("path".to_string(), Value::String(String::new()));
+                        }
+                        if obj.contains_key("dest") {
+                            obj.insert("dest".to_string(), Value::String(String::new()));
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn restore_vars_from_old(inc_env: &mut Value, old_env: &Value) {
+    for (arr_field, key_field, val_field) in [("vars", "k", "v"), ("envVars", "key", "value")] {
+        let Some(old_vars) = old_env.get(arr_field).and_then(|v| v.as_array()) else {
+            continue;
+        };
+        let Some(inc_vars) = inc_env.get_mut(arr_field).and_then(|v| v.as_array_mut()) else {
+            continue;
+        };
+        for var_item in inc_vars.iter_mut() {
+            let is_secret = var_item.get("secret").and_then(|b| b.as_bool()).unwrap_or(false);
+            let cur_val = var_item.get(val_field).and_then(|s| s.as_str()).unwrap_or("");
+            let var_key = var_item.get(key_field).and_then(|s| s.as_str()).unwrap_or("");
+            if is_secret && cur_val.is_empty() && !var_key.is_empty() {
+                if let Some(old_val) = old_vars.iter().find_map(|ov| {
+                    if ov.get(key_field).and_then(|s| s.as_str()) == Some(var_key) {
+                        ov.get(val_field).and_then(|s| s.as_str())
+                    } else {
+                        None
+                    }
+                }) {
+                    if !old_val.is_empty() {
+                        if let Some(obj) = var_item.as_object_mut() {
+                            obj.insert(val_field.to_string(), Value::String(old_val.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn preserve_existing_project_secrets(
+    incoming: &mut serde_json::Map<String, Value>,
+    existing: &serde_json::Map<String, Value>,
+) {
+    for (proj_id, inc_proj) in incoming.iter_mut() {
+        let Some(old_proj) = existing.get(proj_id) else {
+            continue;
+        };
+        match (inc_proj.get_mut("envs"), old_proj.get("envs")) {
+            (Some(Value::Array(inc_arr)), Some(Value::Array(old_arr))) => {
+                for inc_env in inc_arr.iter_mut() {
+                    let Some(env_name) = inc_env.get("name").and_then(|s| s.as_str()) else {
+                        continue;
+                    };
+                    if let Some(old_env) = old_arr
+                        .iter()
+                        .find(|oe| oe.get("name").and_then(|s| s.as_str()) == Some(env_name))
+                    {
+                        restore_vars_from_old(inc_env, old_env);
+                    }
+                }
+            }
+            (Some(Value::Object(inc_envs)), Some(Value::Object(old_envs))) => {
+                for (env_name, inc_env) in inc_envs.iter_mut() {
+                    if let Some(old_env) = old_envs.get(env_name) {
+                        restore_vars_from_old(inc_env, old_env);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patch_ui_state_migrates_legacy_array_without_losing_projects() {
+        let store = Store::open_in_memory().unwrap();
+        let legacy = json!([
+            { "id": "proj-a", "name": "Alpha" },
+            { "id": "proj-b", "name": "Beta" },
+            { "id": "proj-c", "name": "Gamma" }
+        ]);
+        store
+            .set_ui_state("release_projects", &serde_json::to_string(&legacy).unwrap())
+            .unwrap();
+
+        let after_edit = store
+            .patch_ui_state_map(
+                "release_projects",
+                "proj-a",
+                Some(json!({ "id": "proj-a", "name": "Alpha v2" })),
+            )
+            .unwrap();
+        let map = after_edit.as_object().unwrap();
+        assert_eq!(map.len(), 3);
+        assert_eq!(map["proj-a"]["name"], "Alpha v2");
+        assert_eq!(map["proj-b"]["name"], "Beta");
+        assert_eq!(map["proj-c"]["name"], "Gamma");
+
+        // Also test when first post-upgrade operation is deleting proj-a
+        store
+            .set_ui_state("release_projects", &serde_json::to_string(&legacy).unwrap())
+            .unwrap();
+        let after_del = store
+            .patch_ui_state_map("release_projects", "proj-a", None)
+            .unwrap();
+        let map_del = after_del.as_object().unwrap();
+        assert_eq!(map_del.len(), 2);
+        assert!(map_del.contains_key("proj-b"));
+        assert!(map_del.contains_key("proj-c"));
+    }
+
+    #[test]
+    fn export_redacts_secrets_by_default_and_import_merges_safely() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .upsert_node(CreateNodeReq {
+                id: "edge-1".into(),
+                host: "198.51.100.10".into(),
+                port: 22,
+                user: "root".into(),
+                key_path: "~/.ssh/id_ed25519".into(),
+                spec: String::new(),
+                overwrite: false,
+            })
+            .unwrap();
+        store
+            .set_ui_state(
+                "release_projects",
+                &serde_json::to_string(&json!({
+                    "app-a": {
+                        "id": "app-a",
+                        "envs": [
+                            {
+                                "name": "production",
+                                "vars": [
+                                    { "k": "PUBLIC_MODE", "v": "prod", "secret": false },
+                                    { "k": "DB_PASS", "v": "super-secret", "secret": true }
+                                ]
+                            }
+                        ]
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        store
+            .set_ui_state(
+                "certs_dns",
+                &serde_json::to_string(&json!({ "cloudflare": { "key": "cf_k", "sec": "cf_s" } })).unwrap(),
+            )
+            .unwrap();
+        store
+            .set_ui_state(
+                "guard_alerts",
+                &serde_json::to_string(&json!({ "urls": { "bark": "https://api.day.app/secret" }, "rules": { "down": true } })).unwrap(),
+            )
+            .unwrap();
+
+        let redacted = store.export_migration_bundle(false).unwrap();
+        assert_eq!(redacted["secrets_redacted"], true);
+        assert!(redacted["state"].get("certs_dns").is_none());
+        assert_eq!(redacted["state"]["guard_alerts"]["urls"], json!({}));
+        assert_eq!(
+            redacted["state"]["release_projects"]["app-a"]["envs"][0]["vars"][1]["v"],
+            ""
+        );
+
+        let full = store.export_migration_bundle(true).unwrap();
+        assert_eq!(full["secrets_redacted"], false);
+        assert_eq!(full["state"]["certs_dns"]["cloudflare"]["sec"], "cf_s");
+        assert_eq!(
+            full["state"]["release_projects"]["app-a"]["envs"][0]["vars"][1]["v"],
+            "super-secret"
+        );
+
+        // Merge import into another store that already has app-local and edge-1
+        let target = Store::open_in_memory().unwrap();
+        target
+            .upsert_node(CreateNodeReq {
+                id: "edge-1".into(),
+                host: "203.0.113.99".into(),
+                port: 22,
+                user: "ubuntu".into(),
+                key_path: "~/.ssh/id_ed25519".into(),
+                spec: String::new(),
+                overwrite: false,
+            })
+            .unwrap();
+        target
+            .set_ui_state(
+                "release_projects",
+                &serde_json::to_string(&json!({ "app-local": { "id": "app-local" } })).unwrap(),
+            )
+            .unwrap();
+
+        let (imported, skipped) = target.import_migration_bundle(&redacted, false).unwrap();
+        assert_eq!(imported, 0);
+        assert_eq!(skipped, 1);
+        assert_eq!(target.get_node("edge-1").unwrap().unwrap().host, "203.0.113.99");
+
+        let merged_raw = target.get_ui_state("release_projects").unwrap().unwrap();
+        let merged_val: Value = serde_json::from_str(&merged_raw).unwrap();
+        assert!(merged_val.get("app-local").is_some());
+        assert!(merged_val.get("app-a").is_some());
+    }
+
+    #[test]
+    fn opening_store_does_not_interrupt_in_flight_approvals() {
+        let tmp = std::env::temp_dir().join(format!("koma_test_{}.db", short_hex(8)));
+        let s1 = Store::open_path(&tmp).unwrap();
+        let apr = s1
+            .create_approval("agent", "n1", "root@127.0.0.1:22", "exec", "uptime", "check")
+            .unwrap();
+        let claimed = s1.claim_approval_for_execution(&apr.id).unwrap().unwrap();
+        assert_eq!(claimed.status, "EXECUTING");
+
+        // Second handle (simulating `koma nodes` or `koma mcp`) must NOT mark EXECUTING as FAILED
+        let _s2 = Store::open_path(&tmp).unwrap();
+        let audit_during = s1.list_audit(10).unwrap();
+        assert!(audit_during.is_empty());
+
+        // Explicit daemon crash recovery marks it INTERRUPTED
+        let recovered = s1.recover_interrupted_approvals().unwrap();
+        assert_eq!(recovered, 1);
+        let audit_after = s1.list_audit(10).unwrap();
+        assert_eq!(audit_after[0].status, "INTERRUPTED");
+        let _ = std::fs::remove_file(tmp);
+    }
 }

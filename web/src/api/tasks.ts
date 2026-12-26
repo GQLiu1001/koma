@@ -5,6 +5,7 @@ import type { TabId } from '../types/koma';
 export interface BgTaskState {
   key: string;
   tab: TabId;
+  nodeId: string;
   label: string;
   running: boolean;
   startedAt: number;
@@ -89,6 +90,7 @@ export async function startStreamingTask(opts: {
   const initial: BgTaskState = {
     key: opts.key,
     tab: opts.tab,
+    nodeId: opts.nodeId,
     label: opts.label,
     running: true,
     startedAt: Date.now(),
@@ -100,8 +102,9 @@ export async function startStreamingTask(opts: {
   ensureTicker();
   emit();
 
+  let streamResult: { exit_code: number; output: string };
   try {
-    const res = await api.execStream(opts.nodeId, opts.command, (streamedBody) => {
+    streamResult = await api.execStream(opts.nodeId, opts.command, (streamedBody) => {
       const cur = tasks.get(opts.key);
       if (!cur) return;
       tasks.set(opts.key, {
@@ -112,20 +115,16 @@ export async function startStreamingTask(opts: {
     });
 
     const cur = tasks.get(opts.key);
-    const finalLog = `${prefix}${res.output}\n[exit ${res.exit_code}]`;
+    const finalLog = `${prefix}${streamResult.output}\n[exit ${streamResult.exit_code}]`;
     if (cur) {
       tasks.set(opts.key, {
         ...cur,
         running: false,
         log: finalLog,
-        exitCode: res.exit_code,
+        exitCode: streamResult.exit_code,
       });
       emit();
     }
-    if (opts.onFinish) {
-      await opts.onFinish(res);
-    }
-    return res;
   } catch (e) {
     const cur = tasks.get(opts.key);
     const errLog = `${cur?.log || prefix}\nERROR: ${String(e)}`;
@@ -136,9 +135,15 @@ export async function startStreamingTask(opts: {
       exitCode: -1,
     });
     emit();
-    if (opts.onFinish) {
-      await opts.onFinish({ exit_code: -1, output: errLog });
-    }
-    return { exit_code: -1, output: errLog };
+    streamResult = { exit_code: -1, output: errLog };
   }
+
+  if (opts.onFinish) {
+    try {
+      await opts.onFinish(streamResult);
+    } catch (cbErr) {
+      console.error('Background task onFinish callback error:', cbErr);
+    }
+  }
+  return streamResult;
 }

@@ -89,7 +89,47 @@ function formatShortTime(iso: string): string {
 interface ReleasePageProps {
   nodes: NodeItem[];
   currentNodeId: string;
+  onSelectNode?: (id: string) => void;
   toast: (msg: string) => void;
+}
+
+interface SlotLiveProbe {
+  running: boolean;
+  image: string;
+  httpCode: number;
+}
+
+interface LiveTopologyState {
+  status: 'probing' | 'verified' | 'unreachable';
+  proxyEngine: 'caddy' | 'nginx' | 'none';
+  routedPort: number | null;
+  blue: SlotLiveProbe;
+  green: SlotLiveProbe;
+}
+
+function allocateNextSlotPortPair(
+  map: Record<string, ProjectCfg>,
+  nodeId: string,
+  extraEnvs: EnvCfg[] = [],
+): number {
+  const used = new Set<number>();
+  for (const p of Object.values(map)) {
+    if (!nodeId || !p.targetNodeId || p.targetNodeId === nodeId) {
+      for (const e of p.envs) {
+        used.add(e.bluePort);
+        used.add(e.greenPort);
+      }
+    }
+  }
+  for (const e of extraEnvs) {
+    used.add(e.bluePort);
+    used.add(e.greenPort);
+  }
+  let candidate = 18080;
+  while (used.has(candidate) || used.has(candidate + 1)) {
+    candidate += 2;
+  }
+  return candidate;
 }
 
 type StageId = 'start' | 'health' | 'switch' | 'drain';
@@ -183,7 +223,7 @@ function parsePipelineFromLog(
   return { targetSlot, candidateTag, stages, activities };
 }
 
-export function ReleasePage({ nodes, currentNodeId, toast }: ReleasePageProps) {
+export function ReleasePage({ nodes, currentNodeId, onSelectNode, toast }: ReleasePageProps) {
   const [projMap, setProjMap] = useState<Record<string, ProjectCfg>>(releaseMapCache ?? {});
   const projects = Object.values(projMap);
   const [projId, setProjId] = useState(projects[0]?.id ?? '');
@@ -218,6 +258,14 @@ export function ReleasePage({ nodes, currentNodeId, toast }: ReleasePageProps) {
   const [newVarV, setNewVarV] = useState('');
   const [newVarSec, setNewVarSec] = useState(false);
   const [releaseTag, setReleaseTag] = useState('');
+  const [liveTopo, setLiveTopo] = useState<LiveTopologyState>({
+    status: 'probing',
+    proxyEngine: 'none',
+    routedPort: null,
+    blue: { running: false, image: '', httpCode: 0 },
+    green: { running: false, image: '', httpCode: 0 },
+  });
+  const liveProbeKeyRef = useRef('');
 
   const syncProjects = () => {
     api
@@ -311,6 +359,7 @@ fi | grep -v '^<none>$' | sort -u`,
       branch: string;
       timeLabel: string;
       building: boolean;
+      likelyImageWorkflow: boolean;
     };
     const ghRuns: GhRunLite[] = [];
 
@@ -325,6 +374,10 @@ fi | grep -v '^<none>$' | sort -u`,
               const status = String(run.status || '');
               const conclusion = String(run.conclusion || '');
               if (status === 'completed' && conclusion !== 'success') continue;
+              const wfMeta = `${String(run.name || '')} ${String(run.path || '')}`.toLowerCase();
+              if (/\b(lint|eslint|prettier|codeql|stale|labeler|docs-only)\b/.test(wfMeta) && !/\b(docker|image|build|deploy|release|publish)\b/.test(wfMeta)) {
+                continue;
+              }
               const sha7 = String(run.head_sha || '').slice(0, 7);
               if (!sha7 || seenSha.has(sha7)) continue;
               seenSha.add(sha7);
@@ -335,6 +388,7 @@ fi | grep -v '^<none>$' | sort -u`,
                 branch: String(run.head_branch || ''),
                 timeLabel: formatShortTime(String(run.updated_at || run.created_at || '')),
                 building: status !== 'completed',
+                likelyImageWorkflow: /\b(docker|image|build|deploy|release|publish|ci|cd)\b/.test(wfMeta),
               });
             }
           })
@@ -362,20 +416,21 @@ fi | grep -v '^<none>$' | sort -u`,
       });
     }
 
-    // 2. Successful CI builds (if registry returned tags, prefer those confirmed in registry first)
+    // 2. Successful CI builds: only mark Latest/confirmed when verified in registry (or explicitly labeled unverified if registry listing is unavailable)
     for (const r of ghRuns.filter((x) => !x.building)) {
-      const confirmed = registryTags.size === 0 || registryTags.has(r.sha7);
-      if (!confirmed) continue;
+      if (registryTags.size > 0 && !registryTags.has(r.sha7)) continue;
+      if (registryTags.size === 0 && !r.likelyImageWorkflow) continue;
+      const inReg = registryTags.has(r.sha7);
       addedTags.add(r.sha7);
       merged.push({
         tag: r.sha7,
         fullImage: `${repo}:${r.sha7}`,
         runNumber: r.runNumber,
-        title: r.title,
+        title: inReg ? r.title : `${r.title} (unverified tag)`,
         branch: r.branch,
         timeLabel: r.timeLabel,
         status: 'ready',
-        inRegistry: registryTags.has(r.sha7),
+        inRegistry: inReg,
       });
     }
 
@@ -422,18 +477,20 @@ fi | grep -v '^<none>$' | sort -u`,
       }
     }
 
-    const firstReady = merged.find((v) => v.status === 'ready');
-    if (firstReady) firstReady.isLatestBuild = true;
+    const firstVerifiedReady = merged.find((v) => v.status === 'ready' && v.inRegistry);
+    const firstReady = firstVerifiedReady || merged.find((v) => v.status === 'ready');
+    if (firstVerifiedReady) firstVerifiedReady.isLatestBuild = true;
 
     setVersionList(merged);
     setLoadingVersions(false);
 
     if (autoSelectLatest && firstReady) {
+      const autoPick = firstVerifiedReady?.fullImage || curProj.image;
       setReleaseTag((prev) => {
-        if (!prev) return firstReady.fullImage;
+        if (!prev) return autoPick;
         const parsedPrev = splitImageRepoAndTag(prev);
-        if (parsedPrev.repo !== repo || parsedPrev.tag === 'latest') {
-          return firstReady.fullImage;
+        if (parsedPrev.repo !== repo || (parsedPrev.tag === 'latest' && firstVerifiedReady)) {
+          return autoPick;
         }
         return prev;
       });
@@ -467,6 +524,100 @@ fi | grep -v '^<none>$' | sort -u`,
     [releaseLog, releasing, releaseTask?.exitCode],
   );
 
+  const probeLiveTopology = async (silent = false) => {
+    if (!curProj || !curEnv || !targetNode) {
+      setLiveTopo({
+        status: 'unreachable',
+        proxyEngine: 'none',
+        routedPort: null,
+        blue: { running: false, image: '', httpCode: 0 },
+        green: { running: false, image: '', httpCode: 0 },
+      });
+      return;
+    }
+    const probeKey = `${targetNode.id}|${curProj.id}|${curEnv.name}|${curEnv.bluePort}|${curEnv.greenPort}`;
+    liveProbeKeyRef.current = probeKey;
+    if (!silent) {
+      setLiveTopo((prev) => ({ ...prev, status: 'probing' }));
+    }
+
+    const blueC = `${curProj.id}-${curEnv.name}-blue`;
+    const greenC = `${curProj.id}-${curEnv.name}-green`;
+    const caddyConf = `/etc/caddy/conf.d/koma-${curProj.id}-${curEnv.name}.caddy`;
+    const nginxConf = `/etc/nginx/conf.d/koma-${curProj.id}-${curEnv.name}.conf`;
+
+    const cmd = [
+      'RT=$(command -v podman >/dev/null 2>&1 && echo podman || (command -v docker >/dev/null 2>&1 && echo docker || echo ""))',
+      'PROXY="none"; RPORT=""',
+      `if systemctl is-active --quiet caddy 2>/dev/null; then PROXY="caddy"; if [ -f '${caddyConf}' ]; then RPORT=$(grep -Eo '127\\.0\\.0\\.1:[0-9]+' '${caddyConf}' 2>/dev/null | head -n1 | cut -d: -f2); fi`,
+      `elif systemctl is-active --quiet nginx 2>/dev/null; then PROXY="nginx"; if [ -f '${nginxConf}' ]; then RPORT=$(grep -Eo '127\\.0\\.0\\.1:[0-9]+' '${nginxConf}' 2>/dev/null | head -n1 | cut -d: -f2); fi; fi`,
+      'echo "PROXY:$PROXY:$RPORT"',
+      'if [ -n "$RT" ]; then',
+      `  B_RUN=$($RT inspect -f '{{.State.Running}}' '${blueC}' 2>/dev/null || echo false)`,
+      `  B_IMG=$($RT inspect -f '{{.Config.Image}}' '${blueC}' 2>/dev/null || echo "")`,
+      `  B_CODE="000"; if [ "$B_RUN" = "true" ]; then B_CODE=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:${curEnv.bluePort}/" 2>/dev/null || echo 000); fi`,
+      '  echo "BLUE:$B_RUN:$B_CODE:$B_IMG"',
+      `  G_RUN=$($RT inspect -f '{{.State.Running}}' '${greenC}' 2>/dev/null || echo false)`,
+      `  G_IMG=$($RT inspect -f '{{.Config.Image}}' '${greenC}' 2>/dev/null || echo "")`,
+      `  G_CODE="000"; if [ "$G_RUN" = "true" ]; then G_CODE=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:${curEnv.greenPort}/" 2>/dev/null || echo 000); fi`,
+      '  echo "GREEN:$G_RUN:$G_CODE:$G_IMG"',
+      'fi',
+    ].join('\n');
+
+    try {
+      const res = await api.exec(targetNode.id, cmd);
+      if (liveProbeKeyRef.current !== probeKey) return;
+      if (res.exit_code !== 0) {
+        setLiveTopo((prev) => ({ ...prev, status: 'unreachable' }));
+        return;
+      }
+      let proxyEngine: 'caddy' | 'nginx' | 'none' = 'none';
+      let routedPort: number | null = null;
+      const blue: SlotLiveProbe = { running: false, image: '', httpCode: 0 };
+      const green: SlotLiveProbe = { running: false, image: '', httpCode: 0 };
+
+      for (const line of res.stdout.split('\n')) {
+        if (line.startsWith('PROXY:')) {
+          const [, eng, rp] = line.split(':');
+          if (eng === 'caddy' || eng === 'nginx') proxyEngine = eng;
+          const p = parseInt(rp || '', 10);
+          if (!Number.isNaN(p) && p > 0) routedPort = p;
+        } else if (line.startsWith('BLUE:')) {
+          const parts = line.slice(5).split(':');
+          blue.running = parts[0] === 'true';
+          blue.httpCode = parseInt(parts[1] || '0', 10) || 0;
+          blue.image = parts.slice(2).join(':').trim();
+        } else if (line.startsWith('GREEN:')) {
+          const parts = line.slice(6).split(':');
+          green.running = parts[0] === 'true';
+          green.httpCode = parseInt(parts[1] || '0', 10) || 0;
+          green.image = parts.slice(2).join(':').trim();
+        }
+      }
+
+      setLiveTopo({
+        status: 'verified',
+        proxyEngine,
+        routedPort,
+        blue,
+        green,
+      });
+    } catch {
+      if (liveProbeKeyRef.current !== probeKey) return;
+      setLiveTopo((prev) => ({ ...prev, status: 'unreachable' }));
+    }
+  };
+
+  useEffect(() => {
+    probeLiveTopology(false);
+    const id = window.setInterval(() => {
+      if (document.visibilityState === 'visible' && !releasing) {
+        probeLiveTopology(true);
+      }
+    }, 15000);
+    return () => window.clearInterval(id);
+  }, [curProj?.id, curEnv?.name, curEnv?.bluePort, curEnv?.greenPort, targetNode?.id]);
+
   const createProject = async () => {
     const clean = newProjId.trim().replace(/[^a-zA-Z0-9_-]/g, '');
     if (!clean) {
@@ -477,6 +628,7 @@ fi | grep -v '^<none>$' | sort -u`,
       toast(`Project '${clean}' already exists`);
       return;
     }
+    const basePort = allocateNextSlotPortPair(projMap, currentNodeId);
     const cleanGh = newProjGhRepo.trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/i, '').replace(/^\/+|\/+$/g, '');
     const p: ProjectCfg = {
       id: clean,
@@ -488,8 +640,8 @@ fi | grep -v '^<none>$' | sort -u`,
         {
           name: 'production',
           domain: `${clean}.example.com`,
-          bluePort: 18080,
-          greenPort: 18081,
+          bluePort: basePort,
+          greenPort: basePort + 1,
           activeSlot: null,
           deployedImage: '',
           vars: [{ k: 'APP_ENV', v: 'production', secret: false }],
@@ -517,7 +669,22 @@ fi | grep -v '^<none>$' | sort -u`,
       toast(`Environment '${clean}' already exists`);
       return;
     }
-    const p1 = parseInt(newEnvPort, 10) || 18080;
+    const p1 = parseInt(newEnvPort, 10) || allocateNextSlotPortPair(projMap, effectiveNodeId, curProj.envs);
+    const conflict = Object.values(projMap).some(
+      (p) =>
+        (!p.targetNodeId || p.targetNodeId === effectiveNodeId) &&
+        p.envs.some(
+          (e) =>
+            e.bluePort === p1 ||
+            e.greenPort === p1 ||
+            e.bluePort === p1 + 1 ||
+            e.greenPort === p1 + 1,
+        ),
+    );
+    if (conflict) {
+      toast(`Ports ${p1}/${p1 + 1} are already assigned to another release slot on this host`);
+      return;
+    }
     const nextEnv: EnvCfg = {
       name: clean,
       domain: newEnvDom.trim() || `${clean}-${curProj.id}.example.com`,
@@ -528,7 +695,8 @@ fi | grep -v '^<none>$' | sort -u`,
       vars: [{ k: 'APP_ENV', v: clean, secret: false }],
     };
     try {
-      await saveProject({ ...curProj, envs: [...curProj.envs, nextEnv] });
+      const latestProj = releaseMapCache?.[curProj.id] || curProj;
+      await saveProject({ ...latestProj, envs: [...latestProj.envs, nextEnv] });
       setEnvName(clean);
       setAddEnvOpen(false);
     } catch {
@@ -540,10 +708,12 @@ fi | grep -v '^<none>$' | sort -u`,
     if (!curProj || !curEnv) return;
     const k = newVarK.trim().replace(/[^a-zA-Z0-9_]/g, '');
     if (!k) return;
-    const nextVars = [...curEnv.vars.filter((x) => x.k !== k), { k, v: newVarV, secret: newVarSec }];
+    const latestProj = releaseMapCache?.[curProj.id] || curProj;
+    const latestEnv = latestProj.envs.find((e) => e.name === curEnv.name) || curEnv;
+    const nextVars = [...latestEnv.vars.filter((x) => x.k !== k), { k, v: newVarV, secret: newVarSec }];
     await saveProject({
-      ...curProj,
-      envs: curProj.envs.map((e) => (e.name === curEnv.name ? { ...e, vars: nextVars } : e)),
+      ...latestProj,
+      envs: latestProj.envs.map((e) => (e.name === curEnv.name ? { ...e, vars: nextVars } : e)),
     });
     setNewVarK('');
     setNewVarV('');
@@ -552,9 +722,10 @@ fi | grep -v '^<none>$' | sort -u`,
 
   const removeEnvVar = async (key: string) => {
     if (!curProj || !curEnv) return;
+    const latestProj = releaseMapCache?.[curProj.id] || curProj;
     await saveProject({
-      ...curProj,
-      envs: curProj.envs.map((e) =>
+      ...latestProj,
+      envs: latestProj.envs.map((e) =>
         e.name === curEnv.name ? { ...e, vars: e.vars.filter((v) => v.k !== key) } : e,
       ),
     });
@@ -598,10 +769,12 @@ fi | grep -v '^<none>$' | sort -u`,
       ? [
           `echo "__STAGE__:start:running:$(ts)|Rolling back to standby ${targetSlot} slot (:${targetPort})"`,
           `($RT network inspect koma-net >/dev/null 2>&1 || $RT network create koma-net >/dev/null 2>&1 || true)`,
-          `if $RT container inspect '${newContainer}' >/dev/null 2>&1; then`,
+          `EXISTING_IMG=$($RT inspect -f '{{.Config.Image}}' '${newContainer}' 2>/dev/null || echo "")`,
+          `if [ -n "$EXISTING_IMG" ] && ( [ "$EXISTING_IMG" = '${img}' ] || [ "\${EXISTING_IMG##*/}" = '${shortTag(img)}' ] ); then`,
           `  if ! $RT start '${newContainer}'; then echo "__STAGE__:start:failed:$(ts)|Failed to wake standby container"; exit 12; fi`,
-          `  echo "__STAGE__:start:ok:$(ts)|Woke preserved ${targetSlot} container (${shortTag(img)})"`,
+          `  echo "__STAGE__:start:ok:$(ts)|Woke verified ${targetSlot} container (${shortTag(img)})"`,
           `else`,
+          `  $RT rm -f '${newContainer}' >/dev/null 2>&1 || true`,
           `  if ! $RT run -d --restart=always --network koma-net --name '${newContainer}' ${envFlags} -p 127.0.0.1:${targetPort}:${curProj.containerPort} '${img}'; then echo "__STAGE__:start:failed:$(ts)|Rollback container launch failed"; exit 12; fi`,
           `  echo "__STAGE__:start:ok:$(ts)|Recreated ${targetSlot} container (${shortTag(img)})"`,
           `fi`,
@@ -625,18 +798,19 @@ fi | grep -v '^<none>$' | sort -u`,
       'RT=$(command -v podman >/dev/null 2>&1 && echo podman || (command -v docker >/dev/null 2>&1 && echo docker || echo ""))',
       'if [ -z "$RT" ]; then echo "__STAGE__:start:failed:$(ts)|No container runtime (Podman/Docker) installed"; exit 12; fi',
       startStepScript,
-      `echo "__STAGE__:health:running:$(ts)|GET http://127.0.0.1:${targetPort} health probe..."`,
-      'OK=0',
-      `for i in $(seq 1 45); do sleep 1; if ! $RT inspect -f '{{.State.Running}}' '${newContainer}' 2>/dev/null | grep -qx true; then break; fi; if curl -sSI --max-time 2 "http://127.0.0.1:${targetPort}" >/dev/null 2>&1; then OK=1; break; fi; done`,
-      `if [ "$OK" -ne 1 ]; then echo "__STAGE__:health:failed:$(ts)|Health check failed on :${targetPort}"; $RT logs --tail 100 '${newContainer}' >&2 || true; ${failCleanupCmd}; exit 13; fi`,
-      `echo "__STAGE__:health:ok:$(ts)|Health check passed (127.0.0.1:${targetPort})"`,
+      `echo "__STAGE__:health:running:$(ts)|GET http://127.0.0.1:${targetPort}/ health probe (expect HTTP 2xx/3xx)..."`,
+      'OK=0; LAST_CODE="000"',
+      `for i in $(seq 1 45); do sleep 1; if ! $RT inspect -f '{{.State.Running}}' '${newContainer}' 2>/dev/null | grep -qx true; then LAST_CODE="exited"; break; fi; CODE=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 3 "http://127.0.0.1:${targetPort}/" 2>/dev/null || echo 000); LAST_CODE="$CODE"; if [ "$CODE" -ge 200 ] 2>/dev/null && [ "$CODE" -lt 400 ] 2>/dev/null; then OK=1; break; fi; done`,
+      `if [ "$OK" -ne 1 ]; then echo "__STAGE__:health:failed:$(ts)|Health check failed on :${targetPort} (HTTP $LAST_CODE)"; $RT logs --tail 100 '${newContainer}' >&2 || true; ${failCleanupCmd}; exit 13; fi`,
+      `echo "__STAGE__:health:ok:$(ts)|Health check passed (HTTP $LAST_CODE on 127.0.0.1:${targetPort})"`,
       `echo "__STAGE__:switch:running:$(ts)|Switching proxy traffic -> ${targetSlot} (:${targetPort})"`,
-      // Strict proxy switch: NO `|| true` swallowing reload failures! Roll back config & abort if proxy reload fails!
+      // Strict proxy switch: require an active host reverse proxy, roll back config & remove failed candidate if reload fails!
       `if systemctl is-active --quiet nginx 2>/dev/null && [ -d /etc/nginx/conf.d ]; then
          cp -f '${nginxConf}' '${nginxConf}.bak' 2>/dev/null || true
          printf 'server { listen 80; server_name %s; location / { proxy_pass http://127.0.0.1:%d; proxy_set_header Host $host; } }\\n' '${safeDomain}' ${targetPort} > '${nginxConf}'
          if ! (nginx -t && systemctl reload nginx); then
            if [ -f '${nginxConf}.bak' ]; then mv -f '${nginxConf}.bak' '${nginxConf}'; else rm -f '${nginxConf}'; fi
+           ${failCleanupCmd}
            echo "__STAGE__:switch:failed:$(ts)|Nginx config validation/reload failed (rolled back)"
            exit 14
          fi
@@ -647,9 +821,14 @@ fi | grep -v '^<none>$' | sort -u`,
          printf '%s {\\n    reverse_proxy 127.0.0.1:%d\\n}\\n' '${caddySiteLabel}' ${targetPort} > '${caddyConf}'
          if ! (caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1 && systemctl reload caddy); then
            if [ -f '${caddyConf}.bak' ]; then mv -f '${caddyConf}.bak' '${caddyConf}'; else rm -f '${caddyConf}'; fi
+           ${failCleanupCmd}
            echo "__STAGE__:switch:failed:$(ts)|Caddy reload failed (rolled back)"
            exit 14
          fi
+       else
+         ${failCleanupCmd}
+         echo "__STAGE__:switch:failed:$(ts)|No active host reverse proxy (Caddy or Nginx) running — traffic not switched"
+         exit 14
        fi`,
       `echo "__STAGE__:switch:ok:$(ts)|100% traffic routed to ${targetSlot} (:${targetPort})"`,
       `echo "__STAGE__:drain:running:$(ts)|Draining previous ${oldSlot} slot"`,
@@ -677,11 +856,22 @@ fi | grep -v '^<none>$' | sort -u`,
             at: stamp,
             kind: isRollback ? 'rollback' : 'release',
           };
+          // Re-read freshest project state so concurrent edits to other environments' vars are never overwritten
+          let freshBase = releaseMapCache?.[projSnapshot.id] || projSnapshot;
+          try {
+            const latestState = await api.getState<unknown>('release_projects');
+            if (latestState.exists && latestState.value) {
+              const latestMap = normalizeLoaded(latestState.value);
+              if (latestMap[projSnapshot.id]) freshBase = latestMap[projSnapshot.id];
+            }
+          } catch {
+            // fallback to in-memory cache
+          }
           const nextProj: ProjectCfg = {
-            ...projSnapshot,
+            ...freshBase,
             targetNodeId: nodeSnapshot.id,
-            image: isRollback ? projSnapshot.image : img,
-            envs: projSnapshot.envs.map((e) => {
+            image: isRollback ? freshBase.image : img,
+            envs: freshBase.envs.map((e) => {
               if (e.name !== envSnapshot.name) return e;
               const prevHist = e.history || [];
               return {
@@ -694,22 +884,45 @@ fi | grep -v '^<none>$' | sort -u`,
               };
             }),
           };
-          await saveProject(nextProj);
+          try {
+            await saveProject(nextProj);
+          } catch {
+            toast('Traffic switched on server, but failed to persist local project record — retrying sync');
+            syncProjects();
+          }
           clearProxyCache();
+          probeLiveTopology(true);
           toast(`${isRollback ? 'Rolled back to' : 'Live on'} ${targetSlot} (:${targetPort})`);
         } else {
           setRawLogOpen(true);
+          probeLiveTopology(true);
           toast(`${isRollback ? 'Rollback' : 'Release'} aborted — live traffic unchanged`);
         }
       },
     });
   };
 
-  // Determine real-time visual traffic routing state from live pipeline + persisted activeSlot
+  // Determine real-time visual traffic routing state from verified server probe + active release pipeline
+  const liveRoutedSlot: 'blue' | 'green' | null =
+    liveTopo.status === 'verified'
+      ? liveTopo.routedPort === curEnv?.bluePort
+        ? 'blue'
+        : liveTopo.routedPort === curEnv?.greenPort
+          ? 'green'
+          : null
+      : null;
+
   const effectiveLiveSlot: 'blue' | 'green' | null =
     pipeline.stages.switch === 'ok' && pipeline.targetSlot
       ? pipeline.targetSlot
-      : curEnv?.activeSlot ?? null;
+      : liveTopo.status === 'verified'
+        ? liveRoutedSlot
+        : curEnv?.activeSlot ?? null;
+
+  const proxyDrift =
+    liveTopo.status === 'verified' &&
+    Boolean(curEnv?.activeSlot) &&
+    liveRoutedSlot !== curEnv?.activeSlot;
 
   const nextCandidateSlot: 'blue' | 'green' = effectiveLiveSlot === 'blue' ? 'green' : 'blue';
   const standbyPrevImage = curEnv
@@ -719,13 +932,31 @@ fi | grep -v '^<none>$' | sort -u`,
     : undefined;
   const canInstantRollback = Boolean(effectiveLiveSlot && standbyPrevImage && !releasing && targetNode);
 
-  const getSlotVisualState = (slot: 'blue' | 'green'): 'live' | 'checking' | 'failed' | 'standby' => {
+  type SlotVisualState = 'probing' | 'live' | 'degraded' | 'stopped' | 'checking' | 'failed' | 'standby';
+
+  const getSlotVisualState = (slot: 'blue' | 'green'): SlotVisualState => {
     const anyFailed = Object.values(pipeline.stages).some((s) => s === 'failed');
     if (pipeline.targetSlot === slot) {
       if (anyFailed && effectiveLiveSlot !== slot) return 'failed';
       if (releasing && effectiveLiveSlot !== slot) return 'checking';
     }
-    if (effectiveLiveSlot === slot) return 'live';
+    if (liveTopo.status === 'probing' && !releasing) {
+      return 'probing';
+    }
+    if (liveTopo.status === 'unreachable') {
+      return 'standby';
+    }
+    const slotProbe = slot === 'blue' ? liveTopo.blue : liveTopo.green;
+    const isRoutedHere = effectiveLiveSlot === slot;
+    if (isRoutedHere) {
+      if (!slotProbe.running && !(pipeline.stages.switch === 'ok' && pipeline.targetSlot === slot)) {
+        return 'stopped';
+      }
+      if (slotProbe.running && (slotProbe.httpCode < 200 || slotProbe.httpCode >= 400)) {
+        return 'degraded';
+      }
+      return 'live';
+    }
     return 'standby';
   };
 
@@ -833,6 +1064,7 @@ fi | grep -v '^<none>$' | sort -u`,
                     type="button"
                     onClick={() => {
                       setEnvDrop(false);
+                      setNewEnvPort(String(allocateNextSlotPortPair(projMap, effectiveNodeId, curProj.envs)));
                       setAddEnvOpen(true);
                     }}
                     className="w-full text-left px-3 py-1.5 rounded-lg text-xs ink-soft hover:bg-[var(--surface-alt)] cursor-pointer"
@@ -1078,9 +1310,20 @@ fi | grep -v '^<none>$' | sort -u`,
                     )}
                   </div>
 
-                  <div className="flex items-center gap-2.5 shrink-0">
-                    <span className="text-xs ink-muted hidden lg:inline">
-                      Host: <b className="ink">{targetNode ? targetNode.id : 'None'}</b>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span
+                      className={`px-2 py-1 rounded-md border text-[11px] mono shrink-0 ${
+                        curProj.targetNodeId && curProj.targetNodeId !== currentNodeId
+                          ? 'bg-accent-soft border-[var(--accent)] font-semibold'
+                          : 'surface-alt hairline ink-soft'
+                      }`}
+                      title={
+                        targetNode
+                          ? `Target host: ${targetNode.id} (${targetNode.user}@${targetNode.host}:${targetNode.port})`
+                          : 'Target host missing'
+                      }
+                    >
+                      Host: <b className="ink">{targetNode ? targetNode.id : curProj.targetNodeId || 'None'}</b>
                     </span>
                     <button
                       type="button"
@@ -1114,6 +1357,54 @@ fi | grep -v '^<none>$' | sort -u`,
             );
           })()}
 
+          {curProj.targetNodeId && curProj.targetNodeId !== currentNodeId && (
+            <div className="panel-card px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs border-[var(--accent)] bg-accent-soft">
+              <span>
+                Project <b>{curProj.id}</b> is bound to host <b className="mono">{curProj.targetNodeId}</b>, while the top bar currently displays <b className="mono">{currentNodeId || 'no host'}</b>.
+              </span>
+              <div className="flex items-center gap-2">
+                {targetNode && onSelectNode && (
+                  <button
+                    type="button"
+                    onClick={() => onSelectNode(targetNode.id)}
+                    className="btn-ghost px-2.5 py-1 text-xs cursor-pointer"
+                  >
+                    View {targetNode.id}
+                  </button>
+                )}
+                {currentNodeId && (
+                  <button
+                    type="button"
+                    onClick={() => saveProject({ ...curProj, targetNodeId: currentNodeId })}
+                    className="btn-primary px-2.5 py-1 text-xs cursor-pointer"
+                  >
+                    Bind to {currentNodeId}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {proxyDrift && (
+            <div className="panel-card px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs border-[var(--accent)] bg-accent-soft">
+              <span>
+                Live reverse proxy drift detected on <b className="mono">{targetNode?.id}</b>:{' '}
+                {liveTopo.proxyEngine === 'none'
+                  ? 'neither Caddy nor Nginx is currently active.'
+                  : liveRoutedSlot
+                    ? `${liveTopo.proxyEngine} is routing to ${liveRoutedSlot} (:${liveTopo.routedPort}), while last recorded slot was ${curEnv.activeSlot}.`
+                    : `${liveTopo.proxyEngine} has no active route file for ${curEnv.domain}.`}
+              </span>
+              <button
+                type="button"
+                onClick={() => probeLiveTopology(false)}
+                className="btn-ghost px-2.5 py-1 text-xs cursor-pointer"
+              >
+                Re-verify
+              </button>
+            </div>
+          )}
+
           {/* Live SVG Traffic Topology Canvas */}
           <div className="panel-card topology-canvas p-6 space-y-6">
             <div className="w-full overflow-x-auto">
@@ -1144,20 +1435,36 @@ fi | grep -v '^<none>$' | sort -u`,
                   </g>
 
                   {/* Entry Ingress Line -> Proxy Router */}
-                  <line
-                    x1="180"
-                    y1="118"
-                    x2="268"
-                    y2="118"
-                    stroke={effectiveLiveSlot ? 'var(--ink)' : 'var(--ink-muted)'}
-                    strokeWidth={effectiveLiveSlot ? '2' : '1.5'}
-                    strokeDasharray={effectiveLiveSlot ? undefined : '4 4'}
-                  />
-                  {effectiveLiveSlot && (
-                    <circle r="3" fill="var(--ink)">
-                      <animateMotion dur="1.8s" repeatCount="indefinite" path="M 180 118 L 268 118" />
-                    </circle>
-                  )}
+                  {(() => {
+                    const activeSlotState = effectiveLiveSlot ? getSlotVisualState(effectiveLiveSlot) : 'standby';
+                    const verifiedFlow = activeSlotState === 'live';
+                    return (
+                      <>
+                        <line
+                          x1="180"
+                          y1="118"
+                          x2="268"
+                          y2="118"
+                          stroke={
+                            verifiedFlow
+                              ? 'var(--ink)'
+                              : activeSlotState === 'degraded' || proxyDrift
+                                ? 'var(--accent)'
+                                : activeSlotState === 'stopped'
+                                  ? 'var(--danger)'
+                                  : 'var(--ink-muted)'
+                          }
+                          strokeWidth={verifiedFlow ? '2' : '1.5'}
+                          strokeDasharray={verifiedFlow ? undefined : '4 4'}
+                        />
+                        {verifiedFlow && (
+                          <circle r="3" fill="var(--ink)">
+                            <animateMotion dur="1.8s" repeatCount="indefinite" path="M 180 118 L 268 118" />
+                          </circle>
+                        )}
+                      </>
+                    );
+                  })()}
 
                   {/* Center Router Box */}
                   <g transform="translate(268, 86)">
@@ -1168,7 +1475,7 @@ fi | grep -v '^<none>$' | sort -u`,
                       height="64"
                       rx="14"
                       fill="var(--surface)"
-                      stroke="var(--line-strong)"
+                      stroke={proxyDrift ? 'var(--accent)' : 'var(--line-strong)'}
                       strokeWidth="1.6"
                     />
                     {/* Split routing arrows icon */}
@@ -1188,124 +1495,94 @@ fi | grep -v '^<none>$' | sort -u`,
                       fontSize="11"
                       fontWeight="600"
                     >
-                      Router
+                      {liveTopo.proxyEngine === 'caddy'
+                        ? 'Caddy'
+                        : liveTopo.proxyEngine === 'nginx'
+                          ? 'Nginx'
+                          : 'Router'}
                     </text>
                   </g>
 
-                  {/* Upper Branch -> Blue Slot */}
-                  {(() => {
-                    const st = getSlotVisualState('blue');
-                    const isLive = st === 'live';
+                  {/* Upper Branch -> Blue Slot & Lower Branch -> Green Slot */}
+                  {(['blue', 'green'] as const).map((slot) => {
+                    const branchPath = slot === 'blue' ? upperPath : lowerPath;
+                    const labelY = slot === 'blue' ? 42 : 194;
+                    const st = getSlotVisualState(slot);
+                    const isVerifiedLive = st === 'live';
+                    const isRouted = effectiveLiveSlot === slot && st !== 'probing';
                     const stroke =
-                      st === 'failed'
+                      st === 'failed' || st === 'stopped'
                         ? 'var(--danger)'
-                        : st === 'checking'
+                        : st === 'checking' || st === 'degraded'
                           ? 'var(--accent)'
-                          : isLive
+                          : isVerifiedLive
                             ? 'var(--ink)'
                             : 'var(--ink-muted)';
+                    const branchLabel =
+                      st === 'probing'
+                        ? '…'
+                        : isVerifiedLive
+                          ? '100%'
+                          : st === 'degraded'
+                            ? 'Degraded'
+                            : st === 'stopped'
+                              ? 'Down'
+                              : '0%';
                     return (
-                      <g>
+                      <g key={`branch-${slot}`}>
                         <path
-                          d={upperPath}
+                          d={branchPath}
                           fill="none"
                           stroke={stroke}
-                          strokeWidth={isLive ? '2.2' : '1.6'}
-                          strokeDasharray={isLive ? undefined : '4 4'}
-                          opacity={st === 'standby' ? 0.55 : 1}
+                          strokeWidth={isVerifiedLive ? '2.2' : '1.6'}
+                          strokeDasharray={isVerifiedLive ? undefined : '4 4'}
+                          opacity={st === 'standby' || st === 'probing' ? 0.55 : 1}
                         />
                         <text
                           x="418"
-                          y="42"
+                          y={labelY}
                           textAnchor="middle"
                           dominantBaseline="central"
-                          fill={isLive ? 'var(--ink)' : 'var(--ink-muted)'}
+                          fill={isRouted ? stroke : 'var(--ink-muted)'}
                           fontSize="11"
                           fontWeight="600"
                           fontFamily="ui-monospace, monospace"
                         >
-                          {isLive ? '100%' : '0%'}
+                          {branchLabel}
                         </text>
-                        {isLive &&
+                        {isVerifiedLive &&
                           [0, 0.7, 1.4].map((delay, i) => (
                             <circle key={i} r="3.2" fill="var(--ink)">
                               <animateMotion
                                 dur="2.1s"
                                 begin={`${delay}s`}
                                 repeatCount="indefinite"
-                                path={upperPath}
+                                path={branchPath}
                               />
                             </circle>
                           ))}
                       </g>
                     );
-                  })()}
-
-                  {/* Lower Branch -> Green Slot */}
-                  {(() => {
-                    const st = getSlotVisualState('green');
-                    const isLive = st === 'live';
-                    const stroke =
-                      st === 'failed'
-                        ? 'var(--danger)'
-                        : st === 'checking'
-                          ? 'var(--accent)'
-                          : isLive
-                            ? 'var(--ink)'
-                            : 'var(--ink-muted)';
-                    return (
-                      <g>
-                        <path
-                          d={lowerPath}
-                          fill="none"
-                          stroke={stroke}
-                          strokeWidth={isLive ? '2.2' : '1.6'}
-                          strokeDasharray={isLive ? undefined : '4 4'}
-                          opacity={st === 'standby' ? 0.55 : 1}
-                        />
-                        <text
-                          x="418"
-                          y="194"
-                          textAnchor="middle"
-                          dominantBaseline="central"
-                          fill={isLive ? 'var(--ink)' : 'var(--ink-muted)'}
-                          fontSize="11"
-                          fontWeight="600"
-                          fontFamily="ui-monospace, monospace"
-                        >
-                          {isLive ? '100%' : '0%'}
-                        </text>
-                        {isLive &&
-                          [0, 0.7, 1.4].map((delay, i) => (
-                            <circle key={i} r="3.2" fill="var(--ink)">
-                              <animateMotion
-                                dur="2.1s"
-                                begin={`${delay}s`}
-                                repeatCount="indefinite"
-                                path={lowerPath}
-                              />
-                            </circle>
-                          ))}
-                      </g>
-                    );
-                  })()}
+                  })}
 
                   {/* Slot Blue Card (Top Right) & Slot Green Card (Bottom Right) */}
                   {(['blue', 'green'] as const).map((slot) => {
                     const y = slot === 'blue' ? 14 : 138;
                     const port = slot === 'blue' ? curEnv.bluePort : curEnv.greenPort;
                     const st = getSlotVisualState(slot);
+                    const liveProbe = slot === 'blue' ? liveTopo.blue : liveTopo.green;
                     const slotImg =
                       pipeline.targetSlot === slot && pipeline.candidateTag
                         ? pipeline.candidateTag
-                        : (slot === 'blue' ? curEnv.blueImage : curEnv.greenImage) ||
+                        : liveProbe.image ||
+                          (slot === 'blue' ? curEnv.blueImage : curEnv.greenImage) ||
                           (effectiveLiveSlot === slot ? curEnv.deployedImage : '') ||
                           curProj.image;
 
                     const borderStroke =
-                      st === 'checking'
+                      st === 'checking' || st === 'degraded'
                         ? 'var(--accent)'
-                        : st === 'failed'
+                        : st === 'failed' || st === 'stopped'
                           ? 'var(--danger)'
                           : st === 'live'
                             ? 'var(--line-strong)'
@@ -1314,20 +1591,28 @@ fi | grep -v '^<none>$' | sort -u`,
                     const statusColor =
                       st === 'live'
                         ? 'var(--ok)'
-                        : st === 'checking'
+                        : st === 'checking' || st === 'degraded'
                           ? 'var(--accent)'
-                          : st === 'failed'
+                          : st === 'failed' || st === 'stopped'
                             ? 'var(--danger)'
                             : 'var(--ink-muted)';
 
                     const statusText =
                       st === 'live'
-                        ? 'Live'
-                        : st === 'checking'
-                          ? 'Checking…'
-                          : st === 'failed'
-                            ? 'Failed'
-                            : 'Standby';
+                        ? 'Live · Verified'
+                        : st === 'probing'
+                          ? 'Verifying…'
+                          : st === 'checking'
+                            ? 'Checking…'
+                            : st === 'degraded'
+                              ? `Unhealthy (HTTP ${liveProbe.httpCode || 'ERR'})`
+                              : st === 'stopped'
+                                ? 'Container Stopped'
+                                : st === 'failed'
+                                  ? 'Failed'
+                                  : liveTopo.status === 'unreachable'
+                                    ? 'Host Unreachable'
+                                    : 'Standby';
 
                     return (
                       <g key={slot} transform={`translate(472, ${y})`}>
@@ -1703,17 +1988,6 @@ fi | grep -v '^<none>$' | sort -u`,
               value={newEnvDom}
               onChange={(e) => setNewEnvDom(e.target.value)}
               placeholder="staging-api.example.com"
-              className="w-full px-3 py-2 mono surface border hairline focus:outline-none focus:border-[var(--accent)]"
-            />
-          </div>
-          <div>
-            <label className="text-[11px] font-medium ink-muted block mb-1">
-              GitHub Repository <span className="ink-muted font-normal">(optional · enriches build dropdown)</span>
-            </label>
-            <input
-              value={newProjGhRepo}
-              onChange={(e) => setNewProjGhRepo(e.target.value)}
-              placeholder="owner/repo"
               className="w-full px-3 py-2 mono surface border hairline focus:outline-none focus:border-[var(--accent)]"
             />
           </div>

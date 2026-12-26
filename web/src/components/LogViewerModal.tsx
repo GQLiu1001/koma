@@ -20,39 +20,54 @@ export function LogViewerModal({ open, title, fetchLogs, onClose }: LogViewerMod
   const [wrap, setWrap] = useState(true);
   const [copied, setCopied] = useState(false);
   const [scanSummary, setScanSummary] = useState<string | null>(null);
-  const inFlightRef = useRef(false);
+  const sessionSeqRef = useRef(0);
+  const reqSeqRef = useRef(0);
+  const inFlightSessionRef = useRef<number | null>(null);
+  const fetchLogsRef = useRef(fetchLogs);
+  fetchLogsRef.current = fetchLogs;
 
   useTopModalEscape(open, onClose);
 
-  const load = async (n = tail) => {
-    if (inFlightRef.current) return;
-    inFlightRef.current = true;
+  const load = async (n = tail, force = false) => {
+    const mySession = sessionSeqRef.current;
+    if (!force && inFlightSessionRef.current === mySession) return;
+    inFlightSessionRef.current = mySession;
+    const myReq = ++reqSeqRef.current;
     try {
-      const txt = await fetchLogs(n);
+      const txt = await fetchLogsRef.current(n);
+      if (sessionSeqRef.current !== mySession || reqSeqRef.current !== myReq) return;
       setRaw(txt || '(empty)');
       setLoaded(true);
     } catch (e) {
+      if (sessionSeqRef.current !== mySession || reqSeqRef.current !== myReq) return;
       setRaw(`ERROR: ${String(e)}`);
       setLoaded(true);
     } finally {
-      inFlightRef.current = false;
+      if (inFlightSessionRef.current === mySession && reqSeqRef.current === myReq) {
+        inFlightSessionRef.current = null;
+      }
     }
   };
 
   useEffect(() => {
+    sessionSeqRef.current += 1;
+    inFlightSessionRef.current = null;
     if (!open) {
       setScanSummary(null);
       setLoaded(false);
-      inFlightRef.current = false;
       return;
     }
+    setScanSummary(null);
     setLoaded(false);
     setRaw('');
-    load(tail);
-    if (!follow) return;
-    const t = setInterval(() => load(tail), 3000);
+    load(tail, true);
+  }, [open, title, tail]);
+
+  useEffect(() => {
+    if (!open || !follow) return;
+    const t = setInterval(() => load(tail, false), 3000);
     return () => clearInterval(t);
-  }, [open, tail, follow, title]);
+  }, [open, follow, tail, title]);
 
   if (!open) return null;
 

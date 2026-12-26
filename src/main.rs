@@ -56,10 +56,15 @@ async fn main() -> Result<()> {
                 )
                 .init();
 
+            let recovered = store.recover_interrupted_approvals()?;
+            if recovered > 0 {
+                tracing::warn!("Recovered {recovered} interrupted AI approval(s) from previous session");
+            }
             let ai = store.get_ai_config()?;
             monitor::spawn_alert_monitor(store.clone());
 
-            let state = Arc::new(AppState::new(store, Arc::new(TunnelManager::new())));
+            let tunnels = Arc::new(TunnelManager::new());
+            let state = Arc::new(AppState::new(store, tunnels.clone()));
             let app = build_router(state);
             let addr: SocketAddr = format!("{host}:{port}").parse()?;
 
@@ -67,7 +72,10 @@ async fn main() -> Result<()> {
             tracing::info!("MCP HTTP gateway: http://{}/mcp (policy: {})", addr, ai.policy);
 
             let listener = tokio::net::TcpListener::bind(addr).await?;
-            axum::serve(listener, app).await?;
+            axum::serve(listener, app)
+                .with_graceful_shutdown(shutdown_signal())
+                .await?;
+            tunnels.close_all();
         }
         Commands::Mcp => {
             mcp::run_stdio_server(store).await?;
@@ -93,4 +101,27 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
 }

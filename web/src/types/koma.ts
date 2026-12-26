@@ -20,9 +20,16 @@ export interface NodeItem {
   created_at: string;
 }
 
+export type NodeReachability = 'healthy' | 'offline' | 'unknown';
+
 export function nodeSignature(n: NodeItem | null | undefined): string {
   if (!n) return '';
   return `${n.id}|${n.user}@${n.host}:${n.port}|${n.key_path}|${n.spec}`;
+}
+
+export function nodeTargetFingerprint(n: NodeItem | null | undefined): string {
+  if (!n) return '';
+  return `${n.user}@${n.host}:${n.port}`;
 }
 
 export interface SshConfigHost {
@@ -89,6 +96,7 @@ export interface ContainerInfo {
   status: string;
   ports: string;
   up: boolean;
+  health?: 'healthy' | 'unhealthy' | 'starting' | 'none' | string;
 }
 
 export interface SftpEntry {

@@ -48,6 +48,15 @@ function detectGuiPort(ports: string): number | null {
   return null;
 }
 
+function containerStatusDot(c: ContainerInfo): string {
+  if (!c.up) return 'dot-off';
+  const h = (c.health || '').toLowerCase();
+  const s = (c.status || '').toLowerCase();
+  if (h === 'unhealthy' || s.includes('(unhealthy)')) return 'dot-error';
+  if (h === 'starting' || s.includes('(health: starting)') || s.includes('(starting)')) return 'dot-warn';
+  return 'dot-healthy';
+}
+
 type RuntimeCacheEntry = {
   status: 'ready' | 'missing' | 'error';
   containers: ContainerInfo[];
@@ -80,7 +89,7 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
   const [inlineLog, setInlineLog] = useState<Record<string, string>>({});
   const [rawTabMap, setRawTabMap] = useState<Record<string, string>>({});
   const [composeMap, setComposeMap] = useState<Record<string, string[]>>({});
-  const [busyOp, setBusyOp] = useState<string | null>(null);
+  const [busyOps, setBusyOps] = useState<Record<string, boolean>>({});
   const [accessContainer, setAccessContainer] = useState<ContainerInfo | null>(null);
 
   if (boundKey !== cacheKey) {
@@ -111,6 +120,11 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
   const [rEnv, setREnv] = useState('');
 
   const [composeOpen, setComposeOpen] = useState(false);
+
+  useEffect(() => {
+    setRunOpen(false);
+    setComposeOpen(false);
+  }, [cacheKey]);
   const [stackName, setStackName] = useState('web-stack');
   const [composeYaml, setComposeYaml] = useState(
     `services:\n  redis:\n    image: redis:7.4-alpine\n    restart: always\n    ports:\n      - "127.0.0.1:6379:6379"\n`,
@@ -120,35 +134,40 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
   const activeKeyRef = useRef(cacheKey);
   activeKeyRef.current = cacheKey;
 
-  const loadContainers = async (forceSpinner = false) => {
-    if (!node) {
-      setStatus('idle');
+  const loadContainers = async (forceSpinner = false, targetNode: NodeItem | null = node) => {
+    if (!targetNode) {
+      if (activeKeyRef.current === `:${runtime}`) setStatus('idle');
       return;
     }
-    const reqKey = `${sig}:${runtime}`;
-    const reqNodeId = node.id;
-    const hit = runtimeCache.get(reqKey);
-    if (hit && !forceSpinner) {
-      setStatus(hit.status);
-      setContainers(hit.containers);
-      setErrMsg(hit.errMsg);
-    } else {
-      setStatus('loading');
+    const reqSig = nodeSignature(targetNode);
+    const reqKey = `${reqSig}:${runtime}`;
+    const reqNodeId = targetNode.id;
+    const isCurrentView = () => activeKeyRef.current === reqKey;
+
+    if (isCurrentView()) {
+      const hit = runtimeCache.get(reqKey);
+      if (hit && !forceSpinner) {
+        setStatus(hit.status);
+        setContainers(hit.containers);
+        setErrMsg(hit.errMsg);
+      } else {
+        setStatus('loading');
+      }
     }
     try {
       const list = await api.listContainers(reqNodeId, runtime);
-      if (activeKeyRef.current !== reqKey) return;
       runtimeCache.set(reqKey, { status: 'ready', containers: list, errMsg: '' });
+      if (!isCurrentView()) return;
       setContainers(list);
       setErrMsg('');
       setStatus('ready');
     } catch (e) {
-      if (activeKeyRef.current !== reqKey) return;
       const msg = String(e);
       const nextStatus = /command not found|no such file.*podman|no such file.*docker/i.test(msg)
         ? 'missing'
         : 'error';
       runtimeCache.set(reqKey, { status: nextStatus, containers: [], errMsg: msg });
+      if (!isCurrentView()) return;
       setErrMsg(msg);
       setContainers([]);
       setStatus(nextStatus);
@@ -279,26 +298,34 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
 
   const handleAction = async (name: string, act: 'start' | 'stop' | 'restart' | 'rm') => {
     if (!node) return;
-    const rmKey = `${cacheKey}:${name}`;
+    const actionNode = node;
+    const actionKey = `${nodeSignature(actionNode)}:${runtime}`;
+    const rmKey = `${actionKey}:${name}`;
     if (act === 'rm' && armedRmKey !== rmKey) {
       setArmedRmKey(rmKey);
       window.setTimeout(() => setArmedRmKey((cur) => (cur === rmKey ? null : cur)), 3200);
       return;
     }
     setArmedRmKey(null);
-    const opKey = `${cacheKey}:${name}:${act}`;
-    if (busyOp) return;
-    setBusyOp(opKey);
+    const containerLockKey = `${actionKey}:${name}`;
+    const opKey = `${containerLockKey}:${act}`;
+    if (busyOps[containerLockKey]) return;
+    setBusyOps((prev) => ({ ...prev, [containerLockKey]: true, [opKey]: true }));
     try {
-      const res = await api.containerAction(node.id, runtime, name, act);
+      const res = await api.containerAction(actionNode.id, runtime, name, act);
       if (res.exit_code !== 0) {
         toast(`Failed: ${(res.stderr || res.stdout || act).trim().slice(0, 80)}`);
       }
-      await loadContainers(false);
+      await loadContainers(false, actionNode);
     } catch (e) {
       toast(`Failed: ${String(e)}`);
     } finally {
-      setBusyOp(null);
+      setBusyOps((prev) => {
+        const next = { ...prev };
+        delete next[containerLockKey];
+        delete next[opKey];
+        return next;
+      });
     }
   };
 
@@ -552,7 +579,10 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
               const hostPorts = extractHostPorts(c.ports);
               const managedKind = detectManagedKind(c);
               const rmKey = `${cacheKey}:${c.name}`;
+              const containerBusy = Boolean(busyOps[rmKey]);
               const expanded = expandedContainer === c.name;
+              const isUnhealthy = c.up && (c.health === 'unhealthy' || /\(unhealthy\)/i.test(c.status));
+              const isStarting = c.up && (c.health === 'starting' || /\(health:\s*starting\)/i.test(c.status));
 
               return (
                 <div key={c.name} className="group">
@@ -567,7 +597,7 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
                         size={13}
                         className={`ink-muted shrink-0 transition-transform ${expanded ? 'rotate-90' : ''}`}
                       />
-                      <span className={`${c.up ? 'dot-healthy' : 'dot-off'} shrink-0`} />
+                      <span className={`${containerStatusDot(c)} shrink-0`} />
                       <span className="font-semibold text-sm truncate" title={c.name}>
                         {c.name}
                       </span>
@@ -606,14 +636,23 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
                         </span>
                       ) : null}
 
-                      <span className="text-[11px] ink-muted w-24 text-right truncate hidden md:inline" title={c.status}>
-                        {c.status}
+                      <span
+                        className={`text-[11px] w-28 text-right truncate hidden md:inline ${
+                          isUnhealthy
+                            ? 'text-danger font-semibold'
+                            : isStarting
+                              ? 'accent font-semibold'
+                              : 'ink-muted'
+                        }`}
+                        title={c.status}
+                      >
+                        {isUnhealthy ? 'Unhealthy' : isStarting ? 'Starting…' : c.status}
                       </span>
 
                       {/* Fixed-width hover-revealed actions (zero column jump!) */}
                       <div
                         className={`w-[222px] flex items-center justify-end gap-1 transition-opacity ${
-                          armedRmKey === rmKey || busyOp?.startsWith(`${cacheKey}:${c.name}:`)
+                          armedRmKey === rmKey || containerBusy
                             ? 'opacity-100'
                             : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100'
                         }`}
@@ -641,19 +680,19 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
                         </button>
                         <button
                           type="button"
-                          disabled={busyOp === `${cacheKey}:${c.name}:restart`}
+                          disabled={containerBusy}
                           onClick={() => handleAction(c.name, 'restart')}
                           className="btn-ghost px-2 py-0.5 text-[11px] cursor-pointer disabled:opacity-50"
                         >
-                          {busyOp === `${cacheKey}:${c.name}:restart` ? '…' : 'Restart'}
+                          {busyOps[`${rmKey}:restart`] ? '…' : 'Restart'}
                         </button>
                         <button
                           type="button"
-                          disabled={busyOp === `${cacheKey}:${c.name}:${c.up ? 'stop' : 'start'}`}
+                          disabled={containerBusy}
                           onClick={() => handleAction(c.name, c.up ? 'stop' : 'start')}
                           className="btn-ghost px-2 py-0.5 text-[11px] cursor-pointer disabled:opacity-50"
                         >
-                          {busyOp === `${cacheKey}:${c.name}:${c.up ? 'stop' : 'start'}`
+                          {busyOps[`${rmKey}:${c.up ? 'stop' : 'start'}`]
                             ? '…'
                             : c.up
                               ? 'Stop'
@@ -661,13 +700,13 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
                         </button>
                         <button
                           type="button"
-                          disabled={busyOp === `${cacheKey}:${c.name}:rm`}
+                          disabled={containerBusy}
                           onClick={() => handleAction(c.name, 'rm')}
                           className={`${
                             armedRmKey === rmKey ? 'btn-danger' : 'btn-ghost text-danger'
                           } px-2 py-0.5 text-[11px] cursor-pointer disabled:opacity-50`}
                         >
-                          {busyOp === `${cacheKey}:${c.name}:rm` ? '…' : armedRmKey === rmKey ? 'Sure?' : '×'}
+                          {busyOps[`${rmKey}:rm`] ? '…' : armedRmKey === rmKey ? 'Sure?' : '×'}
                         </button>
                       </div>
                     </div>
