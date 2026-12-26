@@ -380,6 +380,22 @@ pub async fn container_logs(node: &Node, runtime: &str, name: &str, tail: u32) -
     Ok(res.stdout)
 }
 
+fn is_git_forge_entry(h: &SshConfigHost) -> bool {
+    if h.user.eq_ignore_ascii_case("git") {
+        return true;
+    }
+    let host = h.host.to_ascii_lowercase();
+    matches!(
+        host.as_str(),
+        "github.com"
+            | "ssh.github.com"
+            | "gitlab.com"
+            | "gitee.com"
+            | "bitbucket.org"
+            | "codeberg.org"
+    )
+}
+
 pub fn parse_ssh_config_str(content: &str) -> Vec<SshConfigHost> {
     let mut hosts = Vec::new();
     let mut cur: Option<SshConfigHost> = None;
@@ -399,7 +415,7 @@ pub fn parse_ssh_config_str(content: &str) -> Vec<SshConfigHost> {
         match key.to_ascii_lowercase().as_str() {
             "host" => {
                 if let Some(prev) = cur.take() {
-                    if !prev.host.is_empty() {
+                    if !prev.host.is_empty() && !is_git_forge_entry(&prev) {
                         hosts.push(prev);
                     }
                 }
@@ -441,7 +457,7 @@ pub fn parse_ssh_config_str(content: &str) -> Vec<SshConfigHost> {
     }
 
     if let Some(last) = cur {
-        if !last.host.is_empty() {
+        if !last.host.is_empty() && !is_git_forge_entry(&last) {
             hosts.push(last);
         }
     }
@@ -479,6 +495,10 @@ Host hk-01
 Host sh-02
     HostName 101.132.44.19
     User ops
+
+Host github.com
+    HostName github.com
+    User git
 "#;
         let parsed = parse_ssh_config_str(sample);
         assert_eq!(parsed.len(), 2);
