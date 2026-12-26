@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { ChevronRight, RefreshCw } from 'lucide-react';
 import { api } from '../api/client';
+import { TermSkeleton } from '../components/TermSkeleton';
 import { nodeSignature, type NodeItem } from '../types/koma';
 
 interface ServiceRow {
@@ -20,12 +21,14 @@ interface ServicesPageProps {
 const INFRA_RE = /^(mysql|mariadb|postgres|redis|rabbitmq|minio|nacos|mongod|caddy|nginx|docker|podman|sing-box)/i;
 const MAX_UNITS = 300;
 const servicesCache = new Map<string, { units: ServiceRow[]; truncated: boolean }>();
+const serviceDetailCache = new Map<string, string>();
 
 export function ServicesPage({ node, onOpenLogs, toast }: ServicesPageProps) {
   const nodeId = node?.id || '';
   const sig = nodeSignature(node);
   const cached = sig ? servicesCache.get(sig) : undefined;
 
+  const [boundSig, setBoundSig] = useState(sig);
   const [units, setUnits] = useState<ServiceRow[]>(cached?.units ?? []);
   const [truncated, setTruncated] = useState(cached?.truncated ?? false);
   const [query, setQuery] = useState('');
@@ -34,6 +37,14 @@ export function ServicesPage({ node, onOpenLogs, toast }: ServicesPageProps) {
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [expandedUnit, setExpandedUnit] = useState<string | null>(null);
   const [unitDetail, setUnitDetail] = useState<Record<string, string>>({});
+
+  if (boundSig !== sig) {
+    setBoundSig(sig);
+    setUnits(cached?.units ?? []);
+    setTruncated(cached?.truncated ?? false);
+    setLoading(Boolean(nodeId && !cached));
+    setExpandedUnit(null);
+  }
 
   const activeSigRef = useRef(sig);
   activeSigRef.current = sig;
@@ -105,19 +116,32 @@ export function ServicesPage({ node, onOpenLogs, toast }: ServicesPageProps) {
     }
   }, [sig]);
 
-  const toggleExpand = async (unit: string) => {
+  const fetchUnitStatus = async (unit: string) => {
+    if (!node) return;
+    const reqSig = sig;
+    const cacheKey = `${reqSig}:${unit}`;
+    const clean = unit.replace(/[^a-zA-Z0-9._@-]/g, '');
+    const res = await api
+      .exec(node.id, `systemctl status '${clean}' --no-pager -n 12 2>&1`)
+      .catch((e) => ({ stdout: String(e), stderr: '', exit_code: 1, duration_ms: 0 }));
+    if (activeSigRef.current !== reqSig) return;
+    const out = (res.stdout || res.stderr || '(empty)').trim();
+    serviceDetailCache.set(cacheKey, out);
+    setUnitDetail((m) => ({ ...m, [cacheKey]: out }));
+  };
+
+  const toggleExpand = (unit: string) => {
     if (expandedUnit === unit) {
       setExpandedUnit(null);
       return;
     }
+    const cacheKey = `${sig}:${unit}`;
+    const hit = serviceDetailCache.get(cacheKey);
+    if (hit !== undefined && unitDetail[cacheKey] === undefined) {
+      setUnitDetail((m) => ({ ...m, [cacheKey]: hit }));
+    }
     setExpandedUnit(unit);
-    if (!node) return;
-    const clean = unit.replace(/[^a-zA-Z0-9._@-]/g, '');
-    setUnitDetail((m) => ({ ...m, [unit]: 'Loading unit status…' }));
-    const res = await api
-      .exec(node.id, `systemctl status '${clean}' --no-pager -n 12 2>&1`)
-      .catch((e) => ({ stdout: String(e), stderr: '', exit_code: 1, duration_ms: 0 }));
-    setUnitDetail((m) => ({ ...m, [unit]: (res.stdout || res.stderr || '(empty)').trim() }));
+    fetchUnitStatus(unit);
   };
 
   const act = async (unit: string, op: 'restart' | 'stop' | 'start') => {
@@ -131,6 +155,9 @@ export function ServicesPage({ node, onOpenLogs, toast }: ServicesPageProps) {
         toast(`Failed: ${res.stderr.trim() || `${op} ${unit}`}`);
       }
       await loadUnits(true);
+      if (expandedUnit === unit) {
+        await fetchUnitStatus(unit);
+      }
     } finally {
       setBusyKey(null);
     }
@@ -151,6 +178,8 @@ export function ServicesPage({ node, onOpenLogs, toast }: ServicesPageProps) {
     const failed = u.active === 'failed';
     const clean = u.unit.replace(/[^a-zA-Z0-9._@-]/g, '');
     const expanded = expandedUnit === u.unit;
+    const detailKey = `${sig}:${u.unit}`;
+    const detail = unitDetail[detailKey] ?? serviceDetailCache.get(detailKey);
 
     return (
       <div key={u.unit} className="group">
@@ -162,7 +191,7 @@ export function ServicesPage({ node, onOpenLogs, toast }: ServicesPageProps) {
           >
             <ChevronRight
               size={13}
-              className={`ink-muted shrink-0 transition-transform ${expanded ? 'rotate-90' : ''}`}
+              className={`ink-muted shrink-0 transition-transform duration-150 ${expanded ? 'rotate-90' : ''}`}
             />
             <span
               className={`${
@@ -232,16 +261,22 @@ export function ServicesPage({ node, onOpenLogs, toast }: ServicesPageProps) {
           </div>
         </div>
 
-        {expanded && (
-          <div className="px-9 pb-3 pt-1 surface-alt border-t hairline sub-anim">
-            <pre
-              className="p-3 rounded-lg mono text-[11px] leading-5 max-h-48 overflow-y-auto whitespace-pre-wrap break-all"
-              style={{ background: 'var(--term-bg)', color: 'var(--term-ink)' }}
-            >
-              {unitDetail[u.unit] || 'Loading…'}
-            </pre>
+        <div className="koma-collapse" data-open={expanded}>
+          <div className="koma-collapse-inner">
+            <div className="px-9 pb-3 pt-2 surface-alt border-t hairline">
+              {detail === undefined ? (
+                <TermSkeleton lines={5} className="h-40 p-3.5 rounded-lg" />
+              ) : (
+                <pre
+                  className="h-40 p-3 rounded-lg mono text-[11px] leading-5 overflow-y-auto whitespace-pre-wrap break-all"
+                  style={{ background: 'var(--term-bg)', color: 'var(--term-ink)' }}
+                >
+                  {detail}
+                </pre>
+              )}
+            </div>
           </div>
-        )}
+        </div>
       </div>
     );
   };
@@ -278,7 +313,7 @@ export function ServicesPage({ node, onOpenLogs, toast }: ServicesPageProps) {
           <button
             type="button"
             onClick={() => loadUnits(false)}
-            title="Refresh units"
+            title="Refresh"
             className="btn-ghost p-1.5 cursor-pointer"
           >
             <RefreshCw size={12} />
@@ -286,43 +321,43 @@ export function ServicesPage({ node, onOpenLogs, toast }: ServicesPageProps) {
         </div>
       </div>
 
-      {truncated && (
-        <div className="panel-card px-4 py-2 text-xs accent font-medium">
-          Showing first {MAX_UNITS} systemd units — use filter to narrow results.
-        </div>
-      )}
-
       {!nodeId ? (
         <div className="panel-card p-10 text-center text-xs ink-muted">Connect an SSH host first</div>
       ) : loading ? (
         <div className="panel-card divide-y divide-[var(--line)]">
-          {[0, 1, 2, 3, 4, 5, 6].map((i) => (
-            <div key={i} className="px-4 py-3 flex items-center justify-between">
+          {[0, 1, 2, 3, 4, 5].map((i) => (
+            <div key={i} className="px-4 py-3 flex items-center justify-between gap-3">
               <div className="flex items-center gap-3">
-                <span className="skel h-2 w-2 rounded-full" />
-                <span className="skel h-4" style={{ width: `${120 + ((i * 37) % 100)}px` }} />
-                <span className="skel h-3.5 hidden sm:inline-block" style={{ width: `${180 + ((i * 41) % 120)}px` }} />
+                <span className="skel h-2.5 w-2.5 rounded-full" />
+                <span className="skel h-3.5 w-40" />
+                <span className="skel h-3 w-56 hidden sm:inline-block" />
               </div>
-              <span className="skel h-4 w-16" />
+              <span className="skel h-4 w-20" />
             </div>
           ))}
         </div>
       ) : (
         <div className="space-y-4">
+          {truncated && (
+            <div className="px-3 py-2 rounded-lg bg-accent-soft text-xs font-medium">
+              Showing first {MAX_UNITS} systemd services — use filter to narrow down.
+            </div>
+          )}
+
           {infra.length > 0 && (
-            <div className="space-y-2">
-              <div className="text-xs font-semibold ink-soft px-1">Infrastructure ({infra.length})</div>
+            <div className="space-y-1.5">
+              <div className="text-xs font-medium ink-muted px-1">Infrastructure ({infra.length})</div>
               <div className="panel-card divide-y divide-[var(--line)]">{infra.map(renderRow)}</div>
             </div>
           )}
 
-          <div className="space-y-2">
-            <div className="text-xs font-semibold ink-soft px-1">System &amp; Applications ({apps.length})</div>
+          <div className="space-y-1.5">
+            <div className="text-xs font-medium ink-muted px-1">System &amp; Applications ({apps.length})</div>
             <div className="panel-card divide-y divide-[var(--line)]">
-              {apps.length ? (
-                apps.map(renderRow)
+              {apps.length === 0 ? (
+                <div className="py-10 text-center text-xs ink-muted">No matching systemd services</div>
               ) : (
-                <div className="py-8 text-center text-xs ink-muted">No matching systemd units</div>
+                apps.map(renderRow)
               )}
             </div>
           </div>

@@ -121,6 +121,7 @@ export function NodePage({
   const sig = nodeSignature(node);
   const initial = sig ? nodeCache.get(sig) : undefined;
 
+  const [boundSig, setBoundSig] = useState(sig);
   const [tel, setTel] = useState<NodeTelemetry | null>(initial?.tel ?? null);
   const [samples, setSamples] = useState<TelemetrySample[]>(initial?.samples ?? []);
   const [activeMetric, setActiveMetric] = useState<MetricKey>('cpu');
@@ -128,6 +129,14 @@ export function NodePage({
   const [expandedPid, setExpandedPid] = useState<string | null>(null);
   const [live, setLive] = useState(true);
   const [busyDaemon, setBusyDaemon] = useState<string | null>(null);
+
+  if (boundSig !== sig) {
+    setBoundSig(sig);
+    setTel(initial?.tel ?? null);
+    setSamples(initial?.samples ?? []);
+    setHoverIdx(null);
+    setExpandedPid(null);
+  }
 
   const lastNetRef = useRef<{ sig: string; ts: number; rx: number; tx: number } | null>(
     initial?.lastNet ?? null,
@@ -370,7 +379,32 @@ export function NodePage({
     },
   ];
 
-  const displayedProcs = inspectedSample?.processes ?? tel?.processes ?? [];
+  const rawProcs = inspectedSample?.processes ?? tel?.processes ?? [];
+  const frozenOrderRef = useRef<string[]>([]);
+
+  // Freeze process row order while a row is expanded so 3s telemetry polling updates bars in place without jumping rows
+  const displayedProcs = useMemo(() => {
+    if (!expandedPid || hoverIdx !== null) {
+      frozenOrderRef.current = rawProcs.map((p) => p.pid);
+      return rawProcs;
+    }
+    const order = frozenOrderRef.current;
+    if (!order.length) return rawProcs;
+    const byPid = new Map(rawProcs.map((p) => [p.pid, p]));
+    const anchored: ProcRow[] = [];
+    for (const pid of order) {
+      const hit = byPid.get(pid);
+      if (hit) {
+        anchored.push(hit);
+        byPid.delete(pid);
+      }
+    }
+    for (const rest of byPid.values()) {
+      anchored.push(rest);
+    }
+    return anchored;
+  }, [rawProcs, expandedPid, hoverIdx]);
+
   const skelRows = [0, 1, 2, 3, 4];
 
   // SVG Hero Chart coordinates
@@ -641,7 +675,7 @@ export function NodePage({
       </div>
 
       {/* Bottom Grid: Time-Linked Processes (8 cols) + Ports & Daemons (4 cols) */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
         <div className="lg:col-span-8 panel-card flex flex-col">
           <div className="px-4 h-11 border-b hairline flex items-center justify-between">
             <div className="flex items-center gap-2">
@@ -727,32 +761,45 @@ export function NodePage({
                       <div className="col-span-2 mono text-right ink-soft">{p.rss_mb}</div>
                     </button>
 
-                    {open && (
-                      <div className="px-8 py-2.5 surface-alt border-t hairline flex flex-wrap items-center justify-between gap-2 mono text-[11px]">
-                        <div className="ink-soft">
-                          PID <b>{p.pid}</b> · CPU <b>{p.cpu}</b> · RSS <b>{p.rss_mb}</b>
-                          {matchedDaemon && (
-                            <span className="ml-2 text-ok">● {matchedDaemon.name}</span>
-                          )}
-                        </div>
-                        <div className="flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => onSwitchTab('services')}
-                            className="btn-ghost px-2 py-0.5 text-[10px] cursor-pointer"
-                          >
-                            Services →
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => onSwitchTab('shell')}
-                            className="btn-ghost px-2 py-0.5 text-[10px] cursor-pointer"
-                          >
-                            Terminal →
-                          </button>
+                    <div className="koma-collapse" data-open={open}>
+                      <div className="koma-collapse-inner">
+                        <div className="px-8 h-11 surface-alt border-t hairline flex items-center justify-between gap-3 mono text-[11px]">
+                          <div className="flex items-center gap-3 min-w-0">
+                            <div className="w-24 shrink-0">
+                              <MiniLine
+                                values={samples.map((s) => {
+                                  const hit = s.processes.find((x) => x.pid === p.pid);
+                                  return hit ? parseFloat(hit.cpu.replace('%', '')) || 0 : 0;
+                                })}
+                                active
+                              />
+                            </div>
+                            <span className="ink-soft truncate">
+                              PID <b>{p.pid}</b> · RSS <b>{p.rss_mb}</b>
+                              {matchedDaemon && (
+                                <span className="ml-2 text-ok">● {matchedDaemon.name}</span>
+                              )}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => onSwitchTab('services')}
+                              className="btn-ghost px-2 py-0.5 text-[10px] cursor-pointer"
+                            >
+                              Services →
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onSwitchTab('shell')}
+                              className="btn-ghost px-2 py-0.5 text-[10px] cursor-pointer"
+                            >
+                              Terminal →
+                            </button>
+                          </div>
                         </div>
                       </div>
-                    )}
+                    </div>
                   </div>
                 );
               })

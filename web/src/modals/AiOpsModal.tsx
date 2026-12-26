@@ -314,7 +314,7 @@ export function AiOpsModal({ open, onClose, onChanged, toast }: AiOpsModalProps)
                   </button>
                 </div>
                 <pre
-                  className="p-2.5 rounded-lg text-[10px] leading-4 overflow-x-auto"
+                  className="p-2.5 h-44 rounded-lg text-[10px] leading-4 overflow-auto"
                   style={{ background: 'var(--term-bg)', color: 'var(--term-ink)' }}
                 >
                   {displaySnippet}
@@ -439,13 +439,17 @@ export function AiOpsModal({ open, onClose, onChanged, toast }: AiOpsModalProps)
                           </span>
                         </div>
                       </div>
-                      {openOut && e.output && (
-                        <pre
-                          className="p-2.5 rounded-lg text-[10px] leading-4 whitespace-pre-wrap break-words max-h-32 overflow-y-auto"
-                          style={{ background: 'var(--term-bg)', color: 'var(--term-ink)' }}
-                        >
-                          {e.output}
-                        </pre>
+                      {e.output && (
+                        <div className="koma-collapse" data-open={openOut}>
+                          <div className="koma-collapse-inner">
+                            <pre
+                              className="p-2.5 mt-1 rounded-lg text-[10px] leading-4 whitespace-pre-wrap break-words h-28 overflow-y-auto"
+                              style={{ background: 'var(--term-bg)', color: 'var(--term-ink)' }}
+                            >
+                              {e.output}
+                            </pre>
+                          </div>
+                        </div>
                       )}
                     </div>
                   );

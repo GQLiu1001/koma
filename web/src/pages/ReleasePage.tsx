@@ -961,68 +961,70 @@ export function ReleasePage({ nodes, currentNodeId, toast }: ReleasePageProps) {
             </div>
           </div>
 
-          {/* Environment Variables Inline Drawer (when toggled) */}
-          {envDrawerOpen && (
-            <div className="panel-card p-4 space-y-3 text-xs sub-anim">
-              <div className="flex items-center justify-between">
-                <span className="font-semibold flex items-center gap-1.5">
-                  <Lock size={12} className="ink-muted" />
-                  Environment Variables · <span className="mono">{curEnv.name}</span>
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setEnvDrawerOpen(false)}
-                  className="text-xs ink-muted hover:ink cursor-pointer"
-                >
-                  Close
-                </button>
-              </div>
-              <div className="divide-y divide-[var(--line)] border hairline rounded-lg px-3 mono">
-                {curEnv.vars.map((v) => (
-                  <div key={v.k} className="py-2 flex items-center justify-between gap-2">
-                    <div className="min-w-0 truncate">
-                      <span className="font-semibold">{v.k}</span>
-                      <span className="ink-muted mx-1.5">=</span>
-                      <span className="ink-soft">{v.secret ? '••••••••' : v.v}</span>
+          {/* Environment Variables Inline Drawer (smooth zero-snap accordion) */}
+          <div className="koma-collapse" data-open={envDrawerOpen}>
+            <div className="koma-collapse-inner">
+              <div className="panel-card p-4 space-y-3 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold flex items-center gap-1.5">
+                    <Lock size={12} className="ink-muted" />
+                    Environment Variables · <span className="mono">{curEnv.name}</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setEnvDrawerOpen(false)}
+                    className="text-xs ink-muted hover:ink cursor-pointer"
+                  >
+                    Close
+                  </button>
+                </div>
+                <div className="divide-y divide-[var(--line)] border hairline rounded-lg px-3 mono">
+                  {curEnv.vars.map((v) => (
+                    <div key={v.k} className="py-2 flex items-center justify-between gap-2">
+                      <div className="min-w-0 truncate">
+                        <span className="font-semibold">{v.k}</span>
+                        <span className="ink-muted mx-1.5">=</span>
+                        <span className="ink-soft">{v.secret ? '••••••••' : v.v}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => removeEnvVar(v.k)}
+                        className="ink-muted hover:ink px-1.5 cursor-pointer"
+                      >
+                        ×
+                      </button>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => removeEnvVar(v.k)}
-                      className="ink-muted hover:ink px-1.5 cursor-pointer"
-                    >
-                      ×
-                    </button>
-                  </div>
-                ))}
-              </div>
-              <div className="grid grid-cols-12 gap-2 mono">
-                <input
-                  value={newVarK}
-                  onChange={(e) => setNewVarK(e.target.value)}
-                  placeholder="KEY"
-                  className="col-span-4 px-2.5 py-1.5 font-semibold surface border hairline focus:outline-none focus:border-[var(--accent)]"
-                />
-                <input
-                  type={newVarSec ? 'password' : 'text'}
-                  value={newVarV}
-                  onChange={(e) => setNewVarV(e.target.value)}
-                  placeholder="Value"
-                  className="col-span-5 px-2.5 py-1.5 surface border hairline focus:outline-none focus:border-[var(--accent)]"
-                />
-                <label className="col-span-1 flex items-center justify-center gap-1 text-[11px] cursor-pointer">
-                  <input type="checkbox" checked={newVarSec} onChange={(e) => setNewVarSec(e.target.checked)} />
-                  Sec
-                </label>
-                <button
-                  type="button"
-                  onClick={addEnvVar}
-                  className="col-span-2 btn-ghost py-1.5 text-center text-xs cursor-pointer"
-                >
-                  Add
-                </button>
+                  ))}
+                </div>
+                <div className="grid grid-cols-12 gap-2 mono">
+                  <input
+                    value={newVarK}
+                    onChange={(e) => setNewVarK(e.target.value)}
+                    placeholder="KEY"
+                    className="col-span-4 px-2.5 py-1.5 font-semibold surface border hairline focus:outline-none focus:border-[var(--accent)]"
+                  />
+                  <input
+                    type={newVarSec ? 'password' : 'text'}
+                    value={newVarV}
+                    onChange={(e) => setNewVarV(e.target.value)}
+                    placeholder="Value"
+                    className="col-span-5 px-2.5 py-1.5 surface border hairline focus:outline-none focus:border-[var(--accent)]"
+                  />
+                  <label className="col-span-1 flex items-center justify-center gap-1 text-[11px] cursor-pointer">
+                    <input type="checkbox" checked={newVarSec} onChange={(e) => setNewVarSec(e.target.checked)} />
+                    Sec
+                  </label>
+                  <button
+                    type="button"
+                    onClick={addEnvVar}
+                    className="col-span-2 btn-ghost py-1.5 text-center text-xs cursor-pointer"
+                  >
+                    Add
+                  </button>
+                </div>
               </div>
             </div>
-          )}
+          </div>
 
           {/* Clean Activity Timeline + Expandable Raw SSH Log */}
           {(pipeline.activities.length > 0 || releaseLog) && (
@@ -1060,14 +1062,16 @@ export function ReleasePage({ nodes, currentNodeId, toast }: ReleasePageProps) {
                 </div>
               )}
 
-              {rawLogOpen && (
-                <pre
-                  className="p-3 rounded-lg mono text-[11px] leading-5 max-h-52 overflow-y-auto whitespace-pre-wrap break-all mt-2"
-                  style={{ background: 'var(--term-bg)', color: 'var(--term-ink)' }}
-                >
-                  {releaseLog}
-                </pre>
-              )}
+              <div className="koma-collapse" data-open={rawLogOpen}>
+                <div className="koma-collapse-inner">
+                  <pre
+                    className="p-3 rounded-lg mono text-[11px] leading-5 h-48 overflow-y-auto whitespace-pre-wrap break-all mt-2"
+                    style={{ background: 'var(--term-bg)', color: 'var(--term-ink)' }}
+                  >
+                    {releaseLog}
+                  </pre>
+                </div>
+              </div>
             </div>
           )}
         </div>

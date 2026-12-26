@@ -159,7 +159,6 @@ export default function App() {
         pendingApprovals={pendingApprovals}
         onSelectNode={(id) => {
           setCurrentNodeId(id);
-          toast(`NODE // ${id.toUpperCase()}`);
         }}
         onSelectTab={handleSelectTab}
         onEditNode={(n) => {
@@ -233,7 +232,6 @@ export default function App() {
                 engine={proxyEngine}
                 onChangeEngine={(e) => {
                   setProxyEngine(e);
-                  toast(`PROXY ENGINE // ${e.toUpperCase()}`);
                 }}
                 onOpenCerts={() => setCertsOpen(true)}
                 toast={toast}
@@ -253,7 +251,6 @@ export default function App() {
         onSelectTab={handleSelectTab}
         onSelectNode={(id) => {
           setCurrentNodeId(id);
-          toast(`NODE // ${id.toUpperCase()}`);
         }}
         onOpenAddNode={() => {
           setEditingNode(null);

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useTopModalEscape } from './Modal';
+import { TermSkeleton } from './TermSkeleton';
 
 interface LogViewerModalProps {
   open: boolean;
@@ -45,7 +46,7 @@ export function LogViewerModal({ open, title, fetchLogs, onClose }: LogViewerMod
       return;
     }
     setLoaded(false);
-    setRaw('Fetching live logs over SSH...');
+    setRaw('');
     load(tail);
     if (!follow) return;
     const t = setInterval(() => load(tail), 3000);
@@ -185,16 +186,20 @@ export function LogViewerModal({ open, title, fetchLogs, onClose }: LogViewerMod
           </div>
         </div>
 
-        <pre
-          className="flex-1 p-3.5 mono overflow-auto leading-relaxed"
-          style={{
-            fontSize: `${fontSize}px`,
-            whiteSpace: wrap ? 'pre-wrap' : 'pre',
-            wordBreak: wrap ? 'break-all' : 'normal',
-          }}
-        >
-          {filtered.join('\n')}
-        </pre>
+        {!loaded ? (
+          <TermSkeleton lines={11} className="flex-1 p-4" />
+        ) : (
+          <pre
+            className="flex-1 p-3.5 mono overflow-auto leading-relaxed"
+            style={{
+              fontSize: `${fontSize}px`,
+              whiteSpace: wrap ? 'pre-wrap' : 'pre',
+              wordBreak: wrap ? 'break-all' : 'normal',
+            }}
+          >
+            {filtered.join('\n')}
+          </pre>
+        )}
 
         {scanSummary && (
           <div

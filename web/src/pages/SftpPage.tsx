@@ -23,12 +23,22 @@ export function SftpPage({ node, toast }: SftpPageProps) {
   const initialCwd = (sig && sftpCwdCache.get(sig)) || '/root';
   const initialHit = sig ? sftpCache.get(`${sig}:${initialCwd}`) : undefined;
 
+  const [boundSig, setBoundSig] = useState(sig);
   const [cwd, setCwd] = useState(initialCwd);
   const [pathInput, setPathInput] = useState(initialCwd);
   const [editingPath, setEditingPath] = useState(false);
   const [entries, setEntries] = useState<SftpEntry[]>(initialHit?.entries ?? []);
   const [truncated, setTruncated] = useState(initialHit?.truncated ?? false);
   const [loading, setLoading] = useState(Boolean(nodeId && !initialHit));
+
+  if (boundSig !== sig) {
+    setBoundSig(sig);
+    setCwd(initialCwd);
+    setPathInput(initialCwd);
+    setEntries(initialHit?.entries ?? []);
+    setTruncated(initialHit?.truncated ?? false);
+    setLoading(Boolean(nodeId && !initialHit));
+  }
   const [uploading, setUploading] = useState(false);
   const [savingFile, setSavingFile] = useState(false);
   const [dragOver, setDragOver] = useState(false);
@@ -40,6 +50,7 @@ export function SftpPage({ node, toast }: SftpPageProps) {
     nodeLabel: string;
     path: string;
     content: string;
+    loading?: boolean;
   } | null>(null);
   const [createModal, setCreateModal] = useState<'file' | 'dir' | null>(null);
   const [newName, setNewName] = useState('');
@@ -130,18 +141,33 @@ export function SftpPage({ node, toast }: SftpPageProps) {
     const reqSig = sig;
     const reqNode = node;
     const full = joinPath(cwd, name);
+    const label = `${reqNode.id} (${reqNode.user}@${reqNode.host})`;
+    setEditFile({
+      nodeId: reqNode.id,
+      nodeSig: reqSig,
+      nodeLabel: label,
+      path: full,
+      content: '',
+      loading: true,
+    });
     try {
       const res = await api.sftpRead(reqNode.id, full);
       if (activeSigRef.current !== reqSig) return;
-      setEditFile({
-        nodeId: reqNode.id,
-        nodeSig: reqSig,
-        nodeLabel: `${reqNode.id} (${reqNode.user}@${reqNode.host})`,
-        path: res.path,
-        content: res.content,
-      });
+      setEditFile((cur) =>
+        cur && cur.nodeSig === reqSig && cur.path === full
+          ? {
+              nodeId: reqNode.id,
+              nodeSig: reqSig,
+              nodeLabel: label,
+              path: res.path,
+              content: res.content,
+              loading: false,
+            }
+          : cur,
+      );
     } catch (e) {
-      toast(`ERR // ${String(e)}`);
+      setEditFile(null);
+      toast(`Failed to read file: ${String(e)}`);
     }
   };
 
@@ -531,16 +557,24 @@ export function SftpPage({ node, toast }: SftpPageProps) {
 
       <Modal
         open={!!editFile}
-        title={editFile ? `EDIT // ${editFile.nodeLabel} · ${editFile.path}` : 'EDIT'}
+        title={editFile ? `Edit · ${editFile.nodeLabel} · ${editFile.path}` : 'Edit'}
         onClose={() => setEditFile(null)}
       >
         {editFile && (
           <div className="flex flex-col flex-1 min-h-0 gap-3 mono text-xs">
-            <textarea
-              value={editFile.content}
-              onChange={(e) => setEditFile({ ...editFile, content: e.target.value })}
-              className="flex-1 w-full p-3 surface-alt border hairline focus:outline-none focus:border-[var(--accent)] resize-none"
-            />
+            {editFile.loading ? (
+              <div className="flex-1 w-full p-4 rounded-lg surface-alt border hairline space-y-2.5 overflow-hidden">
+                {[65, 82, 50, 74, 42, 68, 58, 79].map((w, idx) => (
+                  <span key={idx} className="skel block h-3" style={{ width: `${w}%` }} />
+                ))}
+              </div>
+            ) : (
+              <textarea
+                value={editFile.content}
+                onChange={(e) => setEditFile({ ...editFile, content: e.target.value })}
+                className="flex-1 w-full p-3 surface-alt border hairline focus:outline-none focus:border-[var(--accent)] resize-none"
+              />
+            )}
             <div className="shrink-0 flex items-center justify-between gap-2 pt-2 border-t hairline">
               <span className="text-[10px] ink-muted truncate" title={editFile.nodeLabel}>
                 TARGET: {editFile.nodeLabel}
@@ -555,7 +589,7 @@ export function SftpPage({ node, toast }: SftpPageProps) {
                 </button>
                 <button
                   type="button"
-                  disabled={savingFile}
+                  disabled={savingFile || Boolean(editFile.loading)}
                   onClick={saveFile}
                   className="btn-accent w-28 py-1.5 text-center cursor-pointer disabled:opacity-50"
                 >

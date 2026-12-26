@@ -3,6 +3,7 @@ import { ChevronRight, ExternalLink, Folder, Plus, RefreshCw } from 'lucide-reac
 import { api } from '../api/client';
 import { clearTask, startStreamingTask, useTask } from '../api/tasks';
 import { Modal } from '../components/Modal';
+import { TermSkeleton } from '../components/TermSkeleton';
 import { nodeSignature, type ContainerInfo, type NodeItem } from '../types/koma';
 
 interface RuntimePageProps {
@@ -52,6 +53,9 @@ type RuntimeCacheEntry = {
   errMsg: string;
 };
 const runtimeCache = new Map<string, RuntimeCacheEntry>();
+const containerLogCache = new Map<string, string>();
+const rawSubTabCache = new Map<string, string>();
+const composeSubTabCache = new Map<string, string[]>();
 
 export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePageProps) {
   const nodeId = node?.id || '';
@@ -60,6 +64,7 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
   const cached = sig ? runtimeCache.get(cacheKey) : undefined;
   const titleLabel = runtime === 'podman' ? 'Podman' : 'Docker';
 
+  const [boundKey, setBoundKey] = useState(cacheKey);
   const [subTab, setSubTab] = useState<SubTab>('containers');
   const [status, setStatus] = useState<'idle' | 'loading' | 'ready' | 'missing' | 'error'>(
     !nodeId ? 'idle' : cached ? cached.status : 'loading',
@@ -68,9 +73,22 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
   const [containers, setContainers] = useState<ContainerInfo[]>(cached?.containers || []);
   const [expandedContainer, setExpandedContainer] = useState<string | null>(null);
   const [inlineLog, setInlineLog] = useState<Record<string, string>>({});
-  const [rawTabOut, setRawTabOut] = useState('');
-  const [composeDirs, setComposeDirs] = useState<string[]>([]);
+  const [rawTabMap, setRawTabMap] = useState<Record<string, string>>({});
+  const [composeMap, setComposeMap] = useState<Record<string, string[]>>({});
   const [busyOp, setBusyOp] = useState<string | null>(null);
+
+  if (boundKey !== cacheKey) {
+    setBoundKey(cacheKey);
+    setStatus(!nodeId ? 'idle' : cached ? cached.status : 'loading');
+    setContainers(cached?.containers || []);
+    setErrMsg(cached?.errMsg || '');
+    setExpandedContainer(null);
+    setSubTab('containers');
+  }
+
+  const activeSubKey = `${cacheKey}:${subTab}`;
+  const rawTabOut: string | null = rawTabMap[activeSubKey] ?? rawSubTabCache.get(activeSubKey) ?? null;
+  const composeDirs: string[] | null = composeMap[activeSubKey] ?? composeSubTabCache.get(activeSubKey) ?? null;
   const [armedRmKey, setArmedRmKey] = useState<string | null>(null);
 
   const installTaskKey = `rt-install:${cacheKey}`;
@@ -133,6 +151,7 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
   const loadSubTab = async (tab: Exclude<SubTab, 'containers'>) => {
     if (!node) return;
     const reqKey = `${sig}:${runtime}`;
+    const subKey = `${reqKey}:${tab}`;
     const reqNodeId = node.id;
     if (tab === 'compose') {
       const res = await api
@@ -142,15 +161,14 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
         )
         .catch(() => ({ stdout: '', stderr: '', exit_code: 1, duration_ms: 0 }));
       if (activeKeyRef.current !== reqKey) return;
-      setComposeDirs(
-        res.stdout
-          .split('\n')
-          .map((s) => s.trim())
-          .filter(Boolean),
-      );
+      const dirs = res.stdout
+        .split('\n')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      composeSubTabCache.set(subKey, dirs);
+      setComposeMap((m) => ({ ...m, [subKey]: dirs }));
       return;
     }
-    setRawTabOut('Loading…');
     const cmd =
       tab === 'images'
         ? `${runtime} images`
@@ -159,7 +177,9 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
           : `${runtime} volume ls`;
     const res = await api.exec(reqNodeId, cmd).catch((e) => ({ stdout: '', stderr: String(e) }));
     if (activeKeyRef.current !== reqKey) return;
-    setRawTabOut((res.stdout || res.stderr || '(empty)').trim());
+    const out = (res.stdout || res.stderr || '(empty)').trim();
+    rawSubTabCache.set(subKey, out);
+    setRawTabMap((m) => ({ ...m, [subKey]: out }));
   };
 
   const handleRefresh = () => {
@@ -195,14 +215,25 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
       setExpandedContainer(null);
       return;
     }
+    const logKey = `${cacheKey}:${name}`;
+    const hit = containerLogCache.get(logKey);
+    if (hit !== undefined && inlineLog[logKey] === undefined) {
+      setInlineLog((m) => ({ ...m, [logKey]: hit }));
+    }
     setExpandedContainer(name);
     if (!node) return;
-    setInlineLog((m) => ({ ...m, [name]: 'Loading recent logs…' }));
+    const reqKey = cacheKey;
     try {
       const res = await api.containerLogs(node.id, runtime, name, 25);
-      setInlineLog((m) => ({ ...m, [name]: res.logs.trim() || '(no log output)' }));
+      if (activeKeyRef.current !== reqKey) return;
+      const out = res.logs.trim() || '(no log output)';
+      containerLogCache.set(logKey, out);
+      setInlineLog((m) => ({ ...m, [logKey]: out }));
     } catch (e) {
-      setInlineLog((m) => ({ ...m, [name]: `Error: ${String(e)}` }));
+      if (activeKeyRef.current !== reqKey) return;
+      const out = `Error: ${String(e)}`;
+      containerLogCache.set(logKey, out);
+      setInlineLog((m) => ({ ...m, [logKey]: out }));
     }
   };
 
@@ -418,11 +449,13 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
 
           {status === 'missing' && !installLog && (
             <div
-              className="rounded-lg p-3.5 mono text-xs break-all"
+              className="rounded-lg p-3.5 min-h-[58px] flex items-center mono text-xs break-all"
               style={{ background: 'var(--term-bg)', color: 'var(--term-ink)' }}
             >
-              <span style={{ color: 'var(--accent)', fontWeight: 700 }}>$ </span>
-              {INSTALL_CMDS[runtime]}
+              <span>
+                <span style={{ color: 'var(--accent)', fontWeight: 700 }}>$ </span>
+                {INSTALL_CMDS[runtime]}
+              </span>
             </div>
           )}
 
@@ -611,41 +644,66 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
                     </div>
                   </div>
 
-                  {expanded && (
-                    <div className="px-9 pb-3.5 pt-1 surface-alt border-t hairline space-y-2 sub-anim">
-                      <div className="flex items-center justify-between text-[11px] ink-muted">
-                        <span className="mono">{c.image} · {c.ports || 'no published ports'}</span>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onOpenLogs(`${titleLabel} · ${c.name}`, async (tail) => {
-                              const d = await api.containerLogs(nodeId, runtime, c.name, tail);
-                              return d.logs;
-                            })
-                          }
-                          className="hover:ink underline cursor-pointer"
-                        >
-                          Open full log viewer →
-                        </button>
+                  <div className="koma-collapse" data-open={expanded}>
+                    <div className="koma-collapse-inner">
+                      <div className="px-9 pb-3.5 pt-2 surface-alt border-t hairline space-y-2">
+                        <div className="flex items-center justify-between text-[11px] ink-muted">
+                          <span className="mono">{c.image} · {c.ports || 'no published ports'}</span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onOpenLogs(`${titleLabel} · ${c.name}`, async (tail) => {
+                                const d = await api.containerLogs(nodeId, runtime, c.name, tail);
+                                return d.logs;
+                              })
+                            }
+                            className="hover:ink underline cursor-pointer"
+                          >
+                            Open full log viewer →
+                          </button>
+                        </div>
+                        {(() => {
+                          const logKey = `${cacheKey}:${c.name}`;
+                          const logText = inlineLog[logKey] ?? containerLogCache.get(logKey);
+                          return logText === undefined ? (
+                            <TermSkeleton lines={5} className="h-40 p-3.5 rounded-lg" />
+                          ) : (
+                            <pre
+                              className="h-40 p-3 rounded-lg mono text-[11px] leading-5 overflow-y-auto whitespace-pre-wrap break-all"
+                              style={{ background: 'var(--term-bg)', color: 'var(--term-ink)' }}
+                            >
+                              {logText}
+                            </pre>
+                          );
+                        })()}
                       </div>
-                      <pre
-                        className="p-3 rounded-lg mono text-[11px] leading-5 max-h-44 overflow-y-auto whitespace-pre-wrap break-all"
-                        style={{ background: 'var(--term-bg)', color: 'var(--term-ink)' }}
-                      >
-                        {inlineLog[c.name] || 'Loading…'}
-                      </pre>
                     </div>
-                  )}
+                  </div>
                 </div>
               );
             })
           )}
         </div>
       ) : subTab === 'compose' ? (
-        <div className="sub-anim panel-card divide-y divide-[var(--line)] text-xs">
-          {composeDirs.length === 0 ? (
-            <div className="p-10 text-center ink-muted">
-              No Compose stacks in <code className="mono">/srv/compose</code> — click <b>+ Compose</b> to deploy one.
+        <div className="panel-card divide-y divide-[var(--line)] text-xs min-h-[224px]">
+          {composeDirs === null ? (
+            [0, 1, 2].map((i) => (
+              <div key={i} className="px-4 py-3.5 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <span className="skel h-3.5 w-3.5 rounded" />
+                  <span className="skel h-3.5 w-52" />
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <span className="skel h-6 w-12" />
+                  <span className="skel h-6 w-14" />
+                </div>
+              </div>
+            ))
+          ) : composeDirs.length === 0 ? (
+            <div className="h-[224px] flex items-center justify-center px-6 text-center ink-muted">
+              <span>
+                No Compose stacks in <code className="mono">/srv/compose</code> — click <b>+ Compose</b> to deploy one.
+              </span>
             </div>
           ) : (
             composeDirs.map((fp) => (
@@ -677,13 +735,17 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
           )}
         </div>
       ) : (
-        <div className="sub-anim panel-card overflow-hidden">
-          <pre
-            className="p-4 mono text-xs leading-6 overflow-x-auto max-h-96"
-            style={{ background: 'var(--term-bg)', color: 'var(--term-ink)' }}
-          >
-            {rawTabOut}
-          </pre>
+        <div className="panel-card overflow-hidden">
+          {rawTabOut === null ? (
+            <TermSkeleton lines={6} className="h-56 p-4" />
+          ) : (
+            <pre
+              className="p-4 mono text-xs leading-6 overflow-auto h-56"
+              style={{ background: 'var(--term-bg)', color: 'var(--term-ink)' }}
+            >
+              {rawTabOut}
+            </pre>
+          )}
         </div>
       )}
 

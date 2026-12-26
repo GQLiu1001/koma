@@ -120,6 +120,7 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
   const stateKey = `${nodeId}:${engine}`;
   const hit = sig ? proxyCache.get(cacheKey) : undefined;
 
+  const [boundKey, setBoundKey] = useState(cacheKey);
   const [status, setStatus] = useState<'idle' | 'loading' | 'ready' | 'missing' | 'error'>(
     !nodeId ? 'idle' : hit ? hit.status : 'loading',
   );
@@ -131,6 +132,16 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
   const [remoteRaw, setRemoteRaw] = useState(hit?.raw || '');
   const [applying, setApplying] = useState(false);
   const [rawConfigOpen, setRawConfigOpen] = useState(false);
+
+  // Synchronous Frame-0 reset before paint when switching Caddy / Nginx / Sing-box or SSH host
+  if (boundKey !== cacheKey) {
+    setBoundKey(cacheKey);
+    setStatus(!nodeId ? 'idle' : hit ? hit.status : 'loading');
+    setVer(hit?.ver || '');
+    setErrMsg(hit?.err || '');
+    setRealityMeta(hit?.reality ?? null);
+    setRemoteRaw(hit?.raw || '');
+  }
 
   // Sing-box Reality setup state
   const [sbPort, setSbPort] = useState('443');
@@ -472,7 +483,7 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
     return (
       <section className="page-enter space-y-5">
         {headerBar}
-        <div className="panel-card p-8 max-w-2xl mx-auto mt-4 space-y-5">
+        <div className="panel-card p-8 max-w-2xl mx-auto space-y-5">
           <div className="flex items-center justify-between gap-4">
             <div className="space-y-2">
               <span className="skel block h-5 w-32" />
@@ -492,7 +503,7 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
       return (
         <section className="page-enter space-y-5">
           {headerBar}
-          <div className="panel-card p-6 max-w-2xl mx-auto mt-2 space-y-5 text-xs">
+          <div className="panel-card p-6 max-w-2xl mx-auto space-y-5 text-xs">
             <div className="flex items-start justify-between gap-4">
               <div className="space-y-1">
                 <div className="text-base font-bold flex items-center gap-2">
@@ -686,7 +697,7 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
     return (
       <section className="page-enter space-y-5">
         {headerBar}
-        <div className="panel-card p-8 max-w-2xl mx-auto mt-4 space-y-5">
+        <div className="panel-card p-8 max-w-2xl mx-auto space-y-5">
           <div className="flex items-center justify-between gap-4">
             <div>
               <div className="text-base font-bold">{label}</div>
@@ -716,11 +727,13 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
           </div>
           {status === 'missing' && !installLog && (
             <div
-              className="rounded-lg p-3.5 mono text-xs break-all"
+              className="rounded-lg p-3.5 min-h-[58px] flex items-center mono text-xs break-all"
               style={{ background: 'var(--term-bg)', color: 'var(--term-ink)' }}
             >
-              <span style={{ color: 'var(--accent)', fontWeight: 700 }}>$ </span>
-              {INSTALL_CMDS[engine]}
+              <span>
+                <span style={{ color: 'var(--accent)', fontWeight: 700 }}>$ </span>
+                {INSTALL_CMDS[engine]}
+              </span>
             </div>
           )}
           {installLog && (
@@ -738,7 +751,7 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
 
   // ---------- CADDY / NGINX VISUAL CONNECTION TOPOLOGY ----------
   return (
-    <section className="page-enter space-y-4">
+    <section className="page-enter space-y-5">
       {headerBar}
 
       {/* Visual Domain -> Proxy -> Upstream Connection Rows */}
@@ -784,7 +797,7 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
 
       {/* Collapsible Server Configuration Drawer */}
       <div className="panel-card overflow-hidden text-xs">
-        <div className="px-4 py-2.5 flex items-center justify-between surface-alt border-b hairline">
+        <div className="px-4 py-2.5 flex items-center justify-between surface-alt">
           <button
             type="button"
             onClick={() => setRawConfigOpen((v) => !v)}
@@ -814,14 +827,16 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
             </button>
           </div>
         </div>
-        {(rawConfigOpen || routes.length > 0) && (
-          <pre
-            className="p-4 mono text-xs leading-6 max-h-72 overflow-y-auto whitespace-pre-wrap break-all"
-            style={{ background: 'var(--term-bg)', color: 'var(--term-ink)' }}
-          >
-            {previewText}
-          </pre>
-        )}
+        <div className="koma-collapse" data-open={rawConfigOpen || routes.length > 0}>
+          <div className="koma-collapse-inner">
+            <pre
+              className="p-4 h-56 mono text-xs leading-6 border-t hairline overflow-y-auto whitespace-pre-wrap break-all"
+              style={{ background: 'var(--term-bg)', color: 'var(--term-ink)' }}
+            >
+              {previewText}
+            </pre>
+          </div>
+        </div>
       </div>
 
       <Modal open={addOpen} title="New Reverse Proxy Route" compact onClose={() => setAddOpen(false)}>

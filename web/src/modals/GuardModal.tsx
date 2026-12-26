@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { Modal } from '../components/Modal';
+import { TermSkeleton } from '../components/TermSkeleton';
 import { nodeSignature, type AuthLogRow, type NodeItem } from '../types/koma';
 
 export type GuardTab = 'alerts' | 'firewall' | 'auth' | 'cron' | 'backup';
@@ -45,7 +46,21 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
   const [remotePath, setRemotePath] = useState('/srv/backups');
   const [backupFiles, setBackupFiles] = useState<string[]>([]);
   const [runningBackup, setRunningBackup] = useState(false);
+  const [boundSig, setBoundSig] = useState(sig);
+  const [loadedTabs, setLoadedTabs] = useState<Record<string, boolean>>({});
   const [loading, setLoading] = useState(false);
+
+  if (boundSig !== sig) {
+    setBoundSig(sig);
+    setUfwRaw('');
+    setAuthLogs([]);
+    setCronLines([]);
+    setBackupFiles([]);
+    setLoadedTabs({});
+  }
+
+  const activeTabKey = `${sig}:${tab}`;
+  const isTabLoading = Boolean(nodeId && tab !== 'alerts' && (loading || !loadedTabs[activeTabKey]));
 
   const activeSigRef = useRef(sig);
   activeSigRef.current = sig;
@@ -105,14 +120,21 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
     if (!node) return;
     const reqSig = sig;
     const reqNodeId = node.id;
+    const tKey = `${reqSig}:${target}`;
     setLoading(true);
     try {
       if (target === 'firewall') {
         const res = await api.exec(reqNodeId, 'ufw status numbered 2>&1 || iptables -S INPUT | head -n 30');
-        if (activeSigRef.current === reqSig) setUfwRaw((res.stdout || res.stderr || '').trim());
+        if (activeSigRef.current === reqSig) {
+          setUfwRaw((res.stdout || res.stderr || '').trim());
+          setLoadedTabs((m) => ({ ...m, [tKey]: true }));
+        }
       } else if (target === 'auth') {
         const rows = await api.authLogs(reqNodeId);
-        if (activeSigRef.current === reqSig) setAuthLogs(rows);
+        if (activeSigRef.current === reqSig) {
+          setAuthLogs(rows);
+          setLoadedTabs((m) => ({ ...m, [tKey]: true }));
+        }
       } else if (target === 'cron') {
         const res = await api.exec(reqNodeId, 'crontab -l 2>/dev/null || true');
         if (activeSigRef.current === reqSig) {
@@ -122,15 +144,19 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
               .map((l) => l.trim())
               .filter((l) => l && !l.startsWith('#')),
           );
+          setLoadedTabs((m) => ({ ...m, [tKey]: true }));
         }
       } else if (target === 'backup') {
         const res = await api.exec(reqNodeId, 'ls -lh /srv/backups 2>/dev/null | tail -n +2 || true');
         if (activeSigRef.current === reqSig) {
           setBackupFiles(res.stdout.split('\n').map((l) => l.trim()).filter(Boolean));
+          setLoadedTabs((m) => ({ ...m, [tKey]: true }));
         }
       }
     } catch {
-      // keep clean empty state
+      if (activeSigRef.current === reqSig) {
+        setLoadedTabs((m) => ({ ...m, [tKey]: true }));
+      }
     } finally {
       if (activeSigRef.current === reqSig) setLoading(false);
     }
@@ -402,16 +428,23 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
                   </button>
                 </div>
               </div>
-              <pre
-                className="flex-1 min-h-0 p-3.5 rounded-xl border hairline overflow-y-auto text-[11px] leading-5 whitespace-pre-wrap"
-                style={{ background: 'var(--term-bg)', color: 'var(--term-ink)' }}
-              >
-                {!nodeId
-                  ? 'SELECT OR ADD AN SSH NODE TO INSPECT LIVE UFW / IPTABLES RULES'
-                  : loading
-                    ? 'Querying UFW status over SSH...'
-                    : ufwRaw || 'UFW inactive or no rules'}
-              </pre>
+              {!nodeId ? (
+                <pre
+                  className="flex-1 min-h-0 p-3.5 rounded-xl border hairline overflow-y-auto text-[11px] leading-5 whitespace-pre-wrap"
+                  style={{ background: 'var(--term-bg)', color: 'var(--term-ink)' }}
+                >
+                  SELECT OR ADD AN SSH NODE TO INSPECT LIVE UFW / IPTABLES RULES
+                </pre>
+              ) : isTabLoading && !ufwRaw ? (
+                <TermSkeleton lines={7} className="flex-1 min-h-0 p-4 rounded-xl border hairline" />
+              ) : (
+                <pre
+                  className="flex-1 min-h-0 p-3.5 rounded-xl border hairline overflow-y-auto text-[11px] leading-5 whitespace-pre-wrap"
+                  style={{ background: 'var(--term-bg)', color: 'var(--term-ink)' }}
+                >
+                  {ufwRaw || 'UFW inactive or no rules'}
+                </pre>
+              )}
             </>
           )}
 
@@ -445,7 +478,7 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
                 </button>
               </div>
               <div className="flex-1 min-h-0 border hairline rounded-xl divide-y divide-[var(--line)] overflow-y-auto">
-                {loading ? (
+                {isTabLoading && authLogs.length === 0 ? (
                   [0, 1, 2, 3, 4].map((i) => (
                     <div key={i} className="px-3.5 py-3 flex items-center justify-between gap-3">
                       <div className="space-y-1.5 flex-1">
@@ -496,7 +529,7 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
           {tab === 'cron' && (
             <>
               <div className="flex-1 min-h-0 border hairline rounded-xl divide-y divide-[var(--line)] overflow-y-auto">
-                {loading ? (
+                {isTabLoading && cronLines.length === 0 ? (
                   [0, 1, 2, 3].map((i) => (
                     <div key={i} className="px-3.5 py-3">
                       <span className="skel block h-3.5" style={{ width: `${45 + ((i * 17) % 40)}%` }} />
@@ -655,7 +688,13 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
                   </button>
                 </div>
                 <div className="divide-y divide-[var(--line)] border-t hairline">
-                  {backupFiles.length === 0 ? (
+                  {isTabLoading && backupFiles.length === 0 ? (
+                    [0, 1].map((i) => (
+                      <div key={i} className="py-2">
+                        <span className="skel block h-3 w-52" />
+                      </div>
+                    ))
+                  ) : backupFiles.length === 0 ? (
                     <div className="py-4 text-center ink-muted text-[10px]">NO SNAPSHOTS IN /srv/backups</div>
                   ) : (
                     backupFiles.map((f, i) => (

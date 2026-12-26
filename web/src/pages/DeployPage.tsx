@@ -6,7 +6,7 @@ import { nodeSignature, type NodeItem, type TabId } from '../types/koma';
 const PRESETS = [
   {
     id: 'java',
-    name: 'JAVA',
+    name: 'Java',
     image: 'eclipse-temurin:21-jre-alpine',
     port: '8080',
     mem: '512m',
@@ -15,7 +15,7 @@ const PRESETS = [
   },
   {
     id: 'frontend',
-    name: 'FRONTEND',
+    name: 'Frontend',
     image: 'nginx:1.27-alpine',
     port: '8080',
     mem: '128m',
@@ -24,7 +24,7 @@ const PRESETS = [
   },
   {
     id: 'go',
-    name: 'GO',
+    name: 'Go',
     image: 'alpine:3.20',
     port: '9090',
     mem: '128m',
@@ -33,7 +33,7 @@ const PRESETS = [
   },
   {
     id: 'python',
-    name: 'PYTHON',
+    name: 'Python',
     image: 'python:3.12-slim',
     port: '8000',
     mem: '512m',
@@ -42,7 +42,7 @@ const PRESETS = [
   },
   {
     id: 'node',
-    name: 'NODE.JS',
+    name: 'Node.js',
     image: 'node:22-alpine',
     port: '3000',
     mem: '512m',
@@ -51,7 +51,7 @@ const PRESETS = [
   },
   {
     id: 'image',
-    name: 'IMAGE',
+    name: 'Image',
     image: 'nginx:1.27-alpine',
     port: '8088',
     mem: '256m',
@@ -85,8 +85,8 @@ export function DeployPage({ node, onSwitchTab, toast }: DeployPageProps) {
   const [cmd, setCmd] = useState(PRESETS[0].cmd);
   const deployTaskKey = `deploy:${sig}`;
   const deployTask = useTask(deployTaskKey);
-  const [lastVerifyStatus, setLastVerifyStatus] = useState<'IDLE' | 'LIVE' | 'CRASHED' | 'ERR'>('IDLE');
-  const status = deployTask?.running ? 'RUNNING' : lastVerifyStatus;
+  const [lastVerifyStatus, setLastVerifyStatus] = useState<'Idle' | 'Live' | 'Exited' | 'Failed'>('Idle');
+  const status = deployTask?.running ? 'Running' : lastVerifyStatus;
   const log = deployTask?.log || '$ ready';
 
   useEffect(() => {
@@ -137,7 +137,7 @@ export function DeployPage({ node, onSwitchTab, toast }: DeployPageProps) {
 
   const runDeploy = async () => {
     if (!node || deployTask?.running) {
-      if (!node) toast('ERR // ADD AN SSH NODE FIRST');
+      if (!node) toast('Connect an SSH host first');
       return;
     }
     const hostDir = mount.trim().split(':')[0];
@@ -147,20 +147,20 @@ export function DeployPage({ node, onSwitchTab, toast }: DeployPageProps) {
     await startStreamingTask({
       key: deployTaskKey,
       tab: 'deploy',
-      label: `DEPLOY ${cleanName} · ${node.id}`,
+      label: `Deploy ${cleanName} · ${node.id}`,
       nodeId: node.id,
       command: verifyScript,
-      headerLine: `$ ${fullCmd}\nStreaming deploy & container health verification on ${node.id}...\n\n`,
+      headerLine: `$ ${fullCmd}\nStreaming deploy & container health verification on ${node.id}…\n\n`,
       onFinish: (res) => {
         if (res.exit_code !== 0) {
-          setLastVerifyStatus('ERR');
-          toast('ERR // DEPLOY COMMAND FAILED');
+          setLastVerifyStatus('Failed');
+          toast('Deploy command failed');
         } else if (res.output.includes('INSPECT:true ')) {
-          setLastVerifyStatus('LIVE');
-          toast(`LIVE // ${cleanName} RUNNING`);
+          setLastVerifyStatus('Live');
+          toast(`${cleanName} is running`);
         } else {
-          setLastVerifyStatus('CRASHED');
-          toast(`ERR // ${cleanName} EXITED AFTER START — CHECK LOGS`);
+          setLastVerifyStatus('Exited');
+          toast(`${cleanName} exited after start — check logs`);
         }
       },
     });
@@ -170,140 +170,164 @@ export function DeployPage({ node, onSwitchTab, toast }: DeployPageProps) {
     <section className="page-enter space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-4 border-b hairline pb-3 min-h-[48px]">
         <h1 className="text-lg font-bold tracking-tight">Deploy</h1>
-        <div className="flex items-center gap-2 mono text-xs">
+        <div className="flex items-center gap-2 text-xs">
           {detectedRuntimes && !detectedRuntimes.podman && !detectedRuntimes.docker && (
             <button
               type="button"
               onClick={() => onSwitchTab(runtime)}
-              className="text-[10px] font-bold px-2.5 py-1 rounded bg-accent-soft hover:underline cursor-pointer"
+              className="text-[11px] font-semibold px-2.5 py-1 rounded bg-accent-soft hover:underline cursor-pointer"
             >
-              NO RUNTIME · INSTALL {runtime.toUpperCase()} →
+              Install {runtime === 'podman' ? 'Podman' : 'Docker'} →
             </button>
           )}
           <div className="inline-flex items-center gap-1 p-1 rounded-lg border hairline surface">
-            {(['podman', 'docker'] as const).map((rt) => (
+            {(
+              [
+                ['podman', 'Podman'],
+                ['docker', 'Docker'],
+              ] as const
+            ).map(([rt, lbl]) => (
               <button
                 key={rt}
                 type="button"
                 onClick={() => setRuntime(rt)}
-                className={`${runtime === rt ? 'btn-primary' : 'seg-off'} w-20 py-1 text-center text-[10px] uppercase cursor-pointer`}
+                className={`${runtime === rt ? 'btn-primary' : 'seg-off'} w-20 py-1 text-center text-xs cursor-pointer`}
               >
-                {rt}
+                {lbl}
               </button>
             ))}
           </div>
         </div>
       </div>
 
-      <div className="grid grid-cols-3 sm:grid-cols-6 gap-1 p-1 rounded-xl border hairline surface mono text-xs w-full">
+      <div className="grid grid-cols-3 sm:grid-cols-6 gap-1 p-1 rounded-xl border hairline surface text-xs w-full">
         {PRESETS.map((p) => (
           <button
             key={p.id}
             type="button"
             onClick={() => pick(p.id)}
-            className={`${stack === p.id ? 'btn-primary' : 'seg-off'} w-full py-2 text-center text-[11px] uppercase cursor-pointer`}
+            className={`${stack === p.id ? 'btn-primary' : 'seg-off'} w-full py-2 text-center text-xs cursor-pointer`}
           >
             {p.name}
           </button>
         ))}
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-        <div className="lg:col-span-6 panel-card p-5 space-y-4 mono text-xs">
+      {/* Flush-aligned 2-column workspace: zero height shift across all preset & runtime tabs */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 lg:items-stretch">
+        <div className="lg:col-span-6 panel-card p-5 space-y-4 text-xs">
           <div className="grid grid-cols-12 gap-3">
             <div className="col-span-6">
-              <label className="text-[10px] font-bold ink-muted block mb-1">NAME</label>
+              <label className="text-[11px] font-medium ink-muted block mb-1">Name</label>
               <input
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                className="w-full px-3 py-2 font-bold surface border hairline focus:outline-none focus:border-[var(--accent)]"
+                className="w-full px-3 py-2 mono font-semibold surface border hairline focus:outline-none focus:border-[var(--accent)]"
               />
             </div>
             <div className="col-span-3">
-              <label className="text-[10px] font-bold ink-muted block mb-1">PORT</label>
+              <label className="text-[11px] font-medium ink-muted block mb-1">Port</label>
               <input
                 value={port}
                 onChange={(e) => setPort(e.target.value)}
-                className="w-full px-3 py-2 surface border hairline focus:outline-none focus:border-[var(--accent)]"
+                className="w-full px-3 py-2 mono surface border hairline focus:outline-none focus:border-[var(--accent)]"
               />
             </div>
             <div className="col-span-3">
-              <label className="text-[10px] font-bold ink-muted block mb-1">MEMORY</label>
+              <label className="text-[11px] font-medium ink-muted block mb-1">Memory</label>
               <input
                 value={mem}
                 onChange={(e) => setMem(e.target.value)}
-                className="w-full px-3 py-2 surface border hairline focus:outline-none focus:border-[var(--accent)]"
+                className="w-full px-3 py-2 mono surface border hairline focus:outline-none focus:border-[var(--accent)]"
               />
             </div>
           </div>
 
           <div>
-            <label className="text-[10px] font-bold ink-muted block mb-1">IMAGE</label>
+            <label className="text-[11px] font-medium ink-muted block mb-1">Image</label>
             <input
               value={image}
               onChange={(e) => setImage(e.target.value)}
-              className="w-full px-3 py-2 font-bold surface border hairline focus:outline-none focus:border-[var(--accent)]"
+              className="w-full px-3 py-2 mono font-semibold surface border hairline focus:outline-none focus:border-[var(--accent)]"
             />
           </div>
 
           <div>
-            <label className="text-[10px] font-bold ink-muted block mb-1">
-              HOST BIND MOUNT (UPLOAD ARTIFACT VIA SFTP FIRST, OR LEAVE BLANK)
+            <label className="text-[11px] font-medium ink-muted block mb-1">
+              Host Bind Mount (upload artifact via SFTP first, or leave blank)
             </label>
             <input
               value={mount}
               onChange={(e) => setMount(e.target.value)}
               placeholder="/srv/app:/app"
-              className="w-full px-3 py-2 surface border hairline focus:outline-none focus:border-[var(--accent)]"
+              className="w-full px-3 py-2 mono surface border hairline focus:outline-none focus:border-[var(--accent)]"
             />
           </div>
 
           <div>
-            <label className="text-[10px] font-bold ink-muted block mb-1">COMMAND (OPTIONAL)</label>
+            <label className="text-[11px] font-medium ink-muted block mb-1">Command (optional)</label>
             <input
               value={cmd}
               onChange={(e) => setCmd(e.target.value)}
-              className="w-full px-3 py-2 surface border hairline focus:outline-none focus:border-[var(--accent)]"
+              placeholder="Default container entrypoint"
+              className="w-full px-3 py-2 mono surface border hairline focus:outline-none focus:border-[var(--accent)]"
             />
           </div>
 
           <button
             type="button"
-            disabled={status === 'RUNNING'}
+            disabled={status === 'Running'}
             onClick={runDeploy}
-            className="btn-accent w-full py-2.5 text-center text-xs uppercase tracking-wider cursor-pointer disabled:opacity-75"
+            className="btn-accent w-full py-2.5 text-center text-xs cursor-pointer disabled:opacity-75"
           >
-            {status === 'RUNNING'
-              ? `DEPLOYING · ${deployTask?.elapsedSec ?? 0}S...`
-              : `DEPLOY TO ${nodeId ? nodeId.toUpperCase() : 'NODE'}`}
+            {status === 'Running'
+              ? `Deploying · ${deployTask?.elapsedSec ?? 0}s…`
+              : `Deploy to ${nodeId || 'Node'}`}
           </button>
         </div>
 
-        <div className="lg:col-span-6 space-y-3 mono text-xs">
-          <div
-            className="border strong-border rounded-xl overflow-hidden"
-            style={{ background: 'var(--term-bg)', color: 'var(--term-ink)' }}
-          >
-            <div className="px-4 py-2 border-b border-white/10 flex justify-between text-[10px]">
-              <span className="font-bold" style={{ color: 'var(--term-muted)' }}>
-                COMMAND PREVIEW
-              </span>
-              <span className="font-bold accent">{runtime.toUpperCase()}</span>
+        {/* Right column locked to exact height of left card on desktop (lg:inset-0) */}
+        <div className="lg:col-span-6 lg:relative">
+          <div className="flex flex-col gap-3 lg:absolute lg:inset-0 mono text-xs">
+            <div
+              className="shrink-0 border strong-border rounded-xl overflow-hidden"
+              style={{ background: 'var(--term-bg)', color: 'var(--term-ink)' }}
+            >
+              <div className="h-9 px-4 border-b border-white/10 flex items-center justify-between text-[11px]">
+                <span className="font-semibold" style={{ color: 'var(--term-muted)' }}>
+                  Command Preview
+                </span>
+                <span className="font-semibold capitalize accent">{runtime}</span>
+              </div>
+              <pre className="h-[92px] p-3.5 text-[11px] leading-5 overflow-y-auto whitespace-pre-wrap break-all">
+                {fullCmd}
+              </pre>
             </div>
-            <pre className="p-3.5 text-[11px] leading-5 whitespace-pre-wrap break-all">{fullCmd}</pre>
-          </div>
 
-          <div
-            className="border strong-border rounded-xl overflow-hidden"
-            style={{ background: 'var(--term-bg)', color: 'var(--term-ink)' }}
-          >
-            <div className="px-4 py-2 border-b border-white/10 flex justify-between text-[10px]">
-              <span className="font-bold" style={{ color: 'var(--term-muted)' }}>
-                DEPLOY & HEALTH LOG
-              </span>
-              <span className="font-bold accent">{status}</span>
+            <div
+              className="flex-1 min-h-0 flex flex-col border strong-border rounded-xl overflow-hidden"
+              style={{ background: 'var(--term-bg)', color: 'var(--term-ink)' }}
+            >
+              <div className="h-9 px-4 border-b border-white/10 flex items-center justify-between text-[11px] shrink-0">
+                <span className="font-semibold" style={{ color: 'var(--term-muted)' }}>
+                  Deploy &amp; Health Log
+                </span>
+                <span
+                  className={`font-semibold ${
+                    status === 'Live'
+                      ? 'text-ok'
+                      : status === 'Failed' || status === 'Exited'
+                        ? 'text-danger'
+                        : 'accent'
+                  }`}
+                >
+                  {status}
+                </span>
+              </div>
+              <pre className="h-52 lg:h-0 lg:flex-1 p-3.5 text-[11px] leading-5 overflow-y-auto whitespace-pre-wrap break-all">
+                {log}
+              </pre>
             </div>
-            <pre className="p-3.5 text-[11px] leading-5 h-52 overflow-y-auto whitespace-pre-wrap break-all">{log}</pre>
           </div>
         </div>
       </div>
