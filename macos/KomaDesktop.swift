@@ -1,18 +1,22 @@
 import AppKit
+import Darwin
 import Foundation
 import WebKit
 
 final class KomaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelegate, WKNavigationDelegate, WKDownloadDelegate {
     private var window: NSWindow!
     private var webView: WKWebView!
-    private let port: Int = Int(ProcessInfo.processInfo.environment["KOMA_PORT"] ?? "9000") ?? 9000
-    private var baseURL: URL { URL(string: "http://127.0.0.1:\(port)")! }
+    private let preferredPort: Int = Int(ProcessInfo.processInfo.environment["KOMA_PORT"] ?? "9000") ?? 9000
+    private var activePort: Int = 9000
+    private var ownedDaemon: Process?
+    private var baseURL: URL { URL(string: "http://127.0.0.1:\(activePort)")! }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        activePort = preferredPort
         setupMenuBar()
-        ensureDaemonRunning()
         setupWindow()
-        loadApp()
+        showInlineStatus(title: "STARTING KOMA", detail: "Connecting to local Rust SSH & MCP engine...")
+        ensureDaemonAndLoadAsync(forceReload: false)
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -27,50 +31,212 @@ final class KomaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         return false
     }
 
-    private func ensureDaemonRunning() {
-        if isHealthy() { return }
-        let binURL = Bundle.main.bundleURL
-            .appendingPathComponent("Contents/MacOS/koma-bin")
-        guard FileManager.default.isExecutableFile(atPath: binURL.path) else { return }
-
-        let logDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".koma")
-        try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
-        let logFile = logDir.appendingPathComponent("koma.log")
-        if !FileManager.default.fileExists(atPath: logFile.path) {
-            FileManager.default.createFile(atPath: logFile.path, contents: nil)
+    func applicationWillTerminate(_ notification: Notification) {
+        if let proc = ownedDaemon, proc.isRunning {
+            proc.terminate()
+            proc.waitUntilExit()
         }
-
-        let proc = Process()
-        proc.executableURL = binURL
-        proc.arguments = ["serve", "--host", "127.0.0.1", "--port", "\(port)"]
-        if let fh = try? FileHandle(forWritingTo: logFile) {
-            fh.seekToEndOfFile()
-            proc.standardOutput = fh
-            proc.standardError = fh
-        }
-        proc.standardInput = FileHandle.nullDevice
-        try? proc.run()
-
-        for _ in 0..<25 {
-            if isHealthy() { break }
-            Thread.sleep(forTimeInterval: 0.12)
-        }
+        ownedDaemon = nil
     }
 
-    private func isHealthy() -> Bool {
-        guard let url = URL(string: "http://127.0.0.1:\(port)/api/health") else { return false }
-        var req = URLRequest(url: url, timeoutInterval: 0.4)
+    private func showInlineStatus(title: String, detail: String, showRetry: Bool = false) {
+        let retryBtn = showRetry
+            ? "<button onclick=\"window.location.reload()\" style=\"margin-top:16px;padding:8px 18px;border-radius:8px;border:1px solid #D9531E;background:#D9531E;color:#FFF;font-family:ui-monospace,monospace;font-weight:700;cursor:pointer;\">RETRY</button>"
+            : ""
+        let html = """
+        <!doctype html><html><body style="margin:0;height:100vh;display:flex;align-items:center;justify-content:center;background:#0B0B0C;color:#F5F5F4;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;">
+          <div style="text-align:center;max-width:440px;padding:24px;">
+            <div style="font-size:13px;font-weight:800;letter-spacing:0.18em;">\(title)</div>
+            <div style="font-size:11px;color:#8C8C94;margin-top:8px;line-height:1.6;">\(detail)</div>
+            \(retryBtn)
+          </div>
+        </body></html>
+        """
+        webView.loadHTMLString(html, baseURL: nil)
+    }
+
+    private enum HealthProbe {
+        case komaHealthy
+        case foreignServiceOnPort
+        case unreachable
+    }
+
+    private func probePort(_ port: Int) -> HealthProbe {
+        guard let url = URL(string: "http://127.0.0.1:\(port)/api/health") else { return .unreachable }
+        var req = URLRequest(url: url, timeoutInterval: 0.45)
         req.httpMethod = "GET"
         let sem = DispatchSemaphore(value: 0)
-        var ok = false
-        URLSession.shared.dataTask(with: req) { _, resp, _ in
-            if let http = resp as? HTTPURLResponse, http.statusCode == 200 {
-                ok = true
+        var result: HealthProbe = .unreachable
+        URLSession.shared.dataTask(with: req) { data, resp, _ in
+            defer { sem.signal() }
+            guard let http = resp as? HTTPURLResponse else {
+                result = .unreachable
+                return
             }
-            sem.signal()
+            if http.statusCode == 200,
+               let data = data,
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               (obj["service"] as? String) == "koma",
+               (obj["ok"] as? Bool) == true {
+                result = .komaHealthy
+            } else {
+                result = .foreignServiceOnPort
+            }
         }.resume()
-        _ = sem.wait(timeout: .now() + 0.5)
-        return ok
+        _ = sem.wait(timeout: .now() + 0.55)
+        return result
+    }
+
+    private func isTcpPortInUse(_ port: Int) -> Bool {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { Darwin.close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = in_port_t(UInt16(port).bigEndian)
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let connected = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        return connected == 0
+    }
+
+    private func allocateFreePort() -> Int? {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let bound = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0 else { return nil }
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let got = withUnsafeMutablePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.getsockname(fd, $0, &len)
+            }
+        }
+        guard got == 0 else { return nil }
+        return Int(UInt16(bigEndian: addr.sin_port))
+    }
+
+    private func ensureDaemonAndLoadAsync(forceReload: Bool) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+
+            // 1. Check current activePort (or preferredPort)
+            let initialProbe = self.probePort(self.activePort)
+            if initialProbe == .komaHealthy {
+                DispatchQueue.main.async {
+                    if forceReload {
+                        self.webView.reload()
+                    } else {
+                        self.webView.load(URLRequest(url: self.baseURL))
+                    }
+                }
+                return
+            }
+
+            // 2. If preferred port is occupied by another non-KOMA process, pick an ephemeral free port!
+            var targetPort = self.preferredPort
+            if initialProbe == .foreignServiceOnPort || self.isTcpPortInUse(targetPort) {
+                if self.probePort(targetPort) == .komaHealthy {
+                    self.activePort = targetPort
+                    DispatchQueue.main.async { self.webView.load(URLRequest(url: self.baseURL)) }
+                    return
+                }
+                if let free = self.allocateFreePort() {
+                    targetPort = free
+                } else {
+                    DispatchQueue.main.async {
+                        self.showInlineStatus(
+                            title: "PORT CONFLICT",
+                            detail: "Port \(self.preferredPort) is occupied by another service and no free port could be allocated.",
+                            showRetry: true
+                        )
+                    }
+                    return
+                }
+            }
+
+            // 3. Spawn bundled koma-bin on targetPort
+            let binURL = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/koma-bin")
+            guard FileManager.default.isExecutableFile(atPath: binURL.path) else {
+                DispatchQueue.main.async {
+                    self.showInlineStatus(
+                        title: "BINARY MISSING",
+                        detail: "Bundled koma-bin executable was not found inside KOMA.app.",
+                        showRetry: false
+                    )
+                }
+                return
+            }
+
+            let logDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".koma")
+            try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+            let logFile = logDir.appendingPathComponent("koma.log")
+            if !FileManager.default.fileExists(atPath: logFile.path) {
+                FileManager.default.createFile(atPath: logFile.path, contents: nil)
+            }
+
+            let proc = Process()
+            proc.executableURL = binURL
+            proc.arguments = ["serve", "--host", "127.0.0.1", "--port", "\(targetPort)"]
+            if let fh = try? FileHandle(forWritingTo: logFile) {
+                fh.seekToEndOfFile()
+                proc.standardOutput = fh
+                proc.standardError = fh
+            }
+            proc.standardInput = FileHandle.nullDevice
+
+            do {
+                try proc.run()
+            } catch {
+                DispatchQueue.main.async {
+                    self.showInlineStatus(
+                        title: "DAEMON LAUNCH FAILED",
+                        detail: error.localizedDescription,
+                        showRetry: true
+                    )
+                }
+                return
+            }
+
+            var ready = false
+            for _ in 0..<30 {
+                if !proc.isRunning { break }
+                if self.probePort(targetPort) == .komaHealthy {
+                    ready = true
+                    break
+                }
+                Thread.sleep(forTimeInterval: 0.1)
+            }
+
+            DispatchQueue.main.async {
+                if ready {
+                    self.ownedDaemon = proc
+                    self.activePort = targetPort
+                    self.window.title = targetPort == 9000 ? "KOMA" : "KOMA (:\(targetPort))"
+                    self.webView.load(URLRequest(url: self.baseURL))
+                } else {
+                    if proc.isRunning { proc.terminate() }
+                    self.showInlineStatus(
+                        title: "ENGINE STARTUP FAILED",
+                        detail: "koma-bin failed to pass health verification on 127.0.0.1:\(targetPort). Inspect ~/.koma/koma.log.",
+                        showRetry: true
+                    )
+                }
+            }
+        }
     }
 
     private func setupWindow() {
@@ -101,12 +267,8 @@ final class KomaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    private func loadApp() {
-        webView.load(URLRequest(url: baseURL))
-    }
-
     @objc private func reloadPage() {
-        webView.reload()
+        ensureDaemonAndLoadAsync(forceReload: true)
     }
 
     @objc private func openInBrowser() {
@@ -153,7 +315,6 @@ final class KomaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         NSApp.mainMenu = mainMenu
     }
 
-    // Open target="_blank" / SSH tunnel Web UI links in system browser
     func webView(
         _ webView: WKWebView,
         createWebViewWith configuration: WKWebViewConfiguration,
@@ -166,7 +327,6 @@ final class KomaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         return nil
     }
 
-    // Native file upload picker (<input type="file">)
     func webView(
         _ webView: WKWebView,
         runOpenPanelWith parameters: WKOpenPanelParameters,
@@ -182,13 +342,16 @@ final class KomaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         }
     }
 
-    // Handle SFTP downloads natively
     func webView(
         _ webView: WKWebView,
         decidePolicyFor navigationResponse: WKNavigationResponse,
         decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
     ) {
-        if !navigationResponse.canShowMIMEType || navigationResponse.response.mimeType == "application/octet-stream" {
+        let disp = (navigationResponse.response as? HTTPURLResponse)?
+            .value(forHTTPHeaderField: "Content-Disposition") ?? ""
+        if !navigationResponse.canShowMIMEType
+            || navigationResponse.response.mimeType == "application/octet-stream"
+            || disp.lowercased().contains("attachment") {
             decisionHandler(.download)
             return
         }
@@ -207,15 +370,37 @@ final class KomaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     ) {
         let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser
-        var dest = downloads.appendingPathComponent(suggestedFilename)
-        if FileManager.default.fileExists(atPath: dest.path) {
-            let stem = dest.deletingPathExtension().lastPathComponent
-            let ext = dest.pathExtension
-            let ts = Int(Date().timeIntervalSince1970)
-            let name = ext.isEmpty ? "\(stem)-\(ts)" : "\(stem)-\(ts).\(ext)"
-            dest = downloads.appendingPathComponent(name)
+        let baseDest = downloads.appendingPathComponent(suggestedFilename)
+        if !FileManager.default.fileExists(atPath: baseDest.path) {
+            completionHandler(baseDest)
+            return
         }
-        completionHandler(dest)
+        let stem = baseDest.deletingPathExtension().lastPathComponent
+        let ext = baseDest.pathExtension
+        var counter = 1
+        while true {
+            let candidateName = ext.isEmpty ? "\(stem) (\(counter))" : "\(stem) (\(counter)).\(ext)"
+            let candidate = downloads.appendingPathComponent(candidateName)
+            if !FileManager.default.fileExists(atPath: candidate.path) {
+                completionHandler(candidate)
+                return
+            }
+            counter += 1
+        }
+    }
+
+    func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        DispatchQueue.main.async { [weak self] in
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Download Failed"
+            alert.informativeText = error.localizedDescription
+            if let win = self?.window {
+                alert.beginSheetModal(for: win, completionHandler: nil)
+            } else {
+                alert.runModal()
+            }
+        }
     }
 }
 

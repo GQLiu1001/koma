@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import { FitAddon } from '@xterm/addon-fit';
 import { Terminal } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
-import type { NodeItem } from '../types/koma';
+import { api } from '../api/client';
+import { nodeSignature, type NodeItem } from '../types/koma';
 
 interface ShellPageProps {
   node: NodeItem | null;
@@ -17,12 +18,15 @@ export function ShellPage({ node, toast }: ShellPageProps) {
   const [connState, setConnState] = useState<'idle' | 'connecting' | 'live' | 'closed'>('idle');
   const [sessionSeq, setSessionSeq] = useState(0);
 
+  const sig = nodeSignature(node);
+
   useEffect(() => {
     if (!node || !hostRef.current) {
       setConnState('idle');
       return;
     }
 
+    let cancelled = false;
     const container = hostRef.current;
     container.innerHTML = '';
 
@@ -60,50 +64,21 @@ export function ShellPage({ node, toast }: ShellPageProps) {
     termRef.current = term;
     fitRef.current = fit;
 
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${proto}//${window.location.host}/api/nodes/${encodeURIComponent(node.id)}/pty?cols=${term.cols}&rows=${term.rows}`;
-
     setConnState('connecting');
     term.writeln(`\x1b[90m$ connecting SSH PTY -> ${node.user}@${node.host}:${node.port}...\x1b[0m`);
 
-    const ws = new WebSocket(wsUrl);
-    wsRef.current = ws;
-
-    ws.onopen = () => {
-      setConnState('live');
-      term.focus();
-      ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
-    };
-
-    ws.onmessage = (ev) => {
-      if (typeof ev.data === 'string') {
-        term.write(ev.data);
-      } else if (ev.data instanceof Blob) {
-        ev.data.text().then((t) => term.write(t));
-      }
-    };
-
-    ws.onerror = () => {
-      setConnState('closed');
-      toast('ERR // PTY CONNECTION FAILED');
-    };
-
-    ws.onclose = () => {
-      setConnState('closed');
-      term.writeln('\r\n\x1b[90m[SSH PTY session closed — click RECONNECT to start a new session]\x1b[0m');
-    };
-
+    let activeWs: WebSocket | null = null;
     const dataSub = term.onData((data) => {
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send(data);
+      if (activeWs && activeWs.readyState === WebSocket.OPEN) {
+        activeWs.send(data);
       }
     });
 
     const ro = new ResizeObserver(() => {
       try {
         fit.fit();
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
+        if (activeWs && activeWs.readyState === WebSocket.OPEN) {
+          activeWs.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
         }
       } catch {
         // ignore layout race
@@ -111,18 +86,64 @@ export function ShellPage({ node, toast }: ShellPageProps) {
     });
     ro.observe(container);
 
+    api
+      .ptyWsUrl(node.id, term.cols, term.rows)
+      .then((wsUrl) => {
+        if (cancelled) return;
+        const ws = new WebSocket(wsUrl);
+        ws.binaryType = 'arraybuffer';
+        activeWs = ws;
+        wsRef.current = ws;
+
+        ws.onopen = () => {
+          if (cancelled) return;
+          setConnState('live');
+          term.focus();
+          ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
+        };
+
+        ws.onmessage = (ev) => {
+          if (ev.data instanceof ArrayBuffer) {
+            term.write(new Uint8Array(ev.data));
+          } else if (typeof ev.data === 'string') {
+            term.write(ev.data);
+          } else if (ev.data instanceof Blob) {
+            ev.data.arrayBuffer().then((buf) => term.write(new Uint8Array(buf)));
+          }
+        };
+
+        ws.onerror = () => {
+          if (cancelled) return;
+          setConnState('closed');
+          toast('ERR // PTY CONNECTION FAILED');
+        };
+
+        ws.onclose = () => {
+          if (cancelled) return;
+          setConnState('closed');
+          term.writeln('\r\n\x1b[90m[SSH PTY session closed — click RECONNECT to start a new session]\x1b[0m');
+        };
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setConnState('closed');
+          toast('ERR // PTY AUTH FAILED');
+        }
+      });
+
     return () => {
+      cancelled = true;
       ro.disconnect();
       dataSub.dispose();
-      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
-        ws.close();
+      if (activeWs && (activeWs.readyState === WebSocket.OPEN || activeWs.readyState === WebSocket.CONNECTING)) {
+        activeWs.close();
       }
       term.dispose();
       termRef.current = null;
       fitRef.current = null;
       wsRef.current = null;
     };
-  }, [node?.id, sessionSeq]);
+  }, [sig, sessionSeq]);
 
   return (
     <section className="page-enter space-y-4">

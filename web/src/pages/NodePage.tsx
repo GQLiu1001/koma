@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { Sparkline } from '../components/Sparkline';
 import type { GuardTab } from '../modals/GuardModal';
-import type { NodeItem, NodeTelemetry, TabId } from '../types/koma';
+import { nodeSignature, type NodeItem, type NodeTelemetry, type TabId } from '../types/koma';
 
 interface NodePageProps {
   booting?: boolean;
@@ -17,46 +17,63 @@ interface NodeCacheEntry {
   tel: NodeTelemetry;
   series: { cpu: number[]; mem: number[]; net: number[] };
   netRates: { rx: number; tx: number };
-  lastNet: { node: string; ts: number; rx: number; tx: number } | null;
+  lastNet: { sig: string; ts: number; rx: number; tx: number } | null;
 }
 
 const nodeCache = new Map<string, NodeCacheEntry>();
 
+function classifyPortScope(pt: string): 'PUBLIC' | 'LOCAL' | 'IFACE' {
+  if (
+    pt.startsWith('127.') ||
+    pt.startsWith('[::1]:') ||
+    pt.startsWith('localhost:')
+  ) {
+    return 'LOCAL';
+  }
+  if (pt.startsWith('0.0.0.0:') || pt.startsWith('[::]:') || pt.startsWith('*:')) {
+    return 'PUBLIC';
+  }
+  return 'IFACE';
+}
+
 export function NodePage({ booting = false, node, onOpenAddNode, onOpenGuard, onSwitchTab, toast }: NodePageProps) {
-  const initial = node ? nodeCache.get(node.id) : undefined;
+  const sig = nodeSignature(node);
+  const initial = sig ? nodeCache.get(sig) : undefined;
   const [tel, setTel] = useState<NodeTelemetry | null>(initial?.tel ?? null);
   const [live, setLive] = useState(true);
   const [series, setSeries] = useState<{ cpu: number[]; mem: number[]; net: number[] }>(
     initial?.series ?? { cpu: [], mem: [], net: [] },
   );
   const [netRates, setNetRates] = useState(initial?.netRates ?? { rx: 0, tx: 0 });
-  const lastNetRef = useRef<{ node: string; ts: number; rx: number; tx: number } | null>(
+  const [busyDaemon, setBusyDaemon] = useState<string | null>(null);
+  const lastNetRef = useRef<{ sig: string; ts: number; rx: number; tx: number } | null>(
     initial?.lastNet ?? null,
   );
   const inFlightRef = useRef(false);
-  const activeNodeRef = useRef<string | null>(node?.id ?? null);
-  activeNodeRef.current = node?.id ?? null;
+  const activeSigRef = useRef<string>(sig);
+  activeSigRef.current = sig;
 
   const poll = async (silent = false) => {
     if (!node || inFlightRef.current) return;
     const reqNodeId = node.id;
+    const reqSig = sig;
     inFlightRef.current = true;
     try {
       const now = Date.now();
       const t = await api.telemetry(reqNodeId);
-      if (activeNodeRef.current !== reqNodeId) return;
+      if (activeSigRef.current !== reqSig) return;
       setTel(t);
       if (t.live) {
         const memPct = t.mem_total_mb ? Math.round((t.mem_used_mb / t.mem_total_mb) * 100) : 0;
         let rx = 0;
         let tx = 0;
         const prev = lastNetRef.current;
-        if (prev && prev.node === reqNodeId && now > prev.ts) {
+        if (prev && prev.sig === reqSig && now > prev.ts) {
           const dt = (now - prev.ts) / 1000;
           rx = Math.max(0, Math.round((t.net_rx_bytes - prev.rx) / 1024 / dt));
           tx = Math.max(0, Math.round((t.net_tx_bytes - prev.tx) / 1024 / dt));
         }
-        const nextLastNet = { node: reqNodeId, ts: now, rx: t.net_rx_bytes, tx: t.net_tx_bytes };
+        const nextLastNet = { sig: reqSig, ts: now, rx: t.net_rx_bytes, tx: t.net_tx_bytes };
         lastNetRef.current = nextLastNet;
         const nextRates = { rx, tx };
         setNetRates(nextRates);
@@ -66,7 +83,7 @@ export function NodePage({ booting = false, node, onOpenAddNode, onOpenGuard, on
             mem: [...s.mem, memPct].slice(-24),
             net: [...s.net, rx + tx].slice(-24),
           };
-          nodeCache.set(reqNodeId, {
+          nodeCache.set(reqSig, {
             tel: t,
             series: nextSeries,
             netRates: nextRates,
@@ -91,7 +108,7 @@ export function NodePage({ booting = false, node, onOpenAddNode, onOpenGuard, on
       lastNetRef.current = null;
       return;
     }
-    const cached = nodeCache.get(node.id);
+    const cached = nodeCache.get(sig);
     if (cached) {
       setTel(cached.tel);
       setSeries(cached.series);
@@ -105,7 +122,7 @@ export function NodePage({ booting = false, node, onOpenAddNode, onOpenGuard, on
       lastNetRef.current = null;
       poll(false);
     }
-  }, [node?.id]);
+  }, [sig]);
 
   useEffect(() => {
     if (!node || !live) return;
@@ -113,12 +130,24 @@ export function NodePage({ booting = false, node, onOpenAddNode, onOpenGuard, on
       if (document.visibilityState === 'visible') poll(true);
     }, 3000);
     return () => clearInterval(id);
-  }, [node?.id, live]);
+  }, [sig, live]);
 
-  const reloadDaemon = async (unit: string) => {
-    if (!node) return;
-    const res = await api.exec(node.id, `systemctl reload-or-restart ${unit}`);
-    toast(res.exit_code === 0 ? `RELOADED // ${unit}` : `ERR // ${unit}`);
+  const reloadOrRestartDaemon = async (unit: string) => {
+    if (!node || busyDaemon) return;
+    const clean = unit.replace(/[^a-zA-Z0-9._@-]/g, '');
+    setBusyDaemon(unit);
+    try {
+      const cmd = `if [ "$(systemctl show -p CanReload --value '${clean}' 2>/dev/null)" = "yes" ]; then systemctl reload '${clean}' && echo "ACTION:RELOADED"; else systemctl restart '${clean}' && echo "ACTION:RESTARTED"; fi`;
+      const res = await api.exec(node.id, cmd);
+      if (res.exit_code === 0) {
+        const mode = res.stdout.includes('ACTION:RELOADED') ? 'RELOADED' : 'RESTARTED';
+        toast(`${mode} // ${unit}`);
+      } else {
+        toast(`ERR // ${res.stderr.trim() || unit}`);
+      }
+    } finally {
+      setBusyDaemon(null);
+    }
   };
 
   const fmtNet = (k: number) => (k >= 1024 ? `${(k / 1024).toFixed(1)}M/s` : `${k}K/s`);
@@ -160,14 +189,14 @@ export function NodePage({ booting = false, node, onOpenAddNode, onOpenGuard, on
             <span
               className="mono text-xs ink-muted truncate"
               title={
-                tel?.live
+                tel.live
                   ? `${tel.os_pretty} · ${tel.cores}C ${Math.round(tel.mem_total_mb / 1024)}G · ${node.id}`
-                  : `${node.id} · ${node.user}@${node.host}:${node.port}`
+                  : `${node.id} · ${node.user}@${node.host}:${node.port} (OFFLINE)`
               }
             >
-              {tel?.live
+              {tel.live
                 ? `${tel.os_pretty} · ${tel.cores}C ${Math.round(tel.mem_total_mb / 1024)}G · ${node.id}`
-                : `${node.id} · ${node.user}@${node.host}:${node.port}`}
+                : `${node.id} · ${node.user}@${node.host}:${node.port} (OFFLINE)`}
             </span>
           )}
         </div>
@@ -205,7 +234,6 @@ export function NodePage({ booting = false, node, onOpenAddNode, onOpenGuard, on
         </div>
       </div>
 
-      {/* 4 Industrial KPI Cards with Real Live SVG Sparklines / Skeleton */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
         <div className="panel-card p-4 space-y-2.5">
           <div className="flex justify-between items-baseline">
@@ -346,15 +374,14 @@ export function NodePage({ booting = false, node, onOpenAddNode, onOpenGuard, on
               </>
             ) : (
               <>
-                <span>{tel.live ? `${tel.cores} vCPU · ${node.user}` : '—'}</span>
-                <span>SSH LIVE</span>
+                <span>{tel.live ? `${tel.cores} vCPU · ${node.user}` : node.user}</span>
+                <span className={tel.live ? '' : 'accent font-bold'}>{tel.live ? 'SSH LIVE' : 'OFFLINE'}</span>
               </>
             )}
           </div>
         </div>
       </div>
 
-      {/* Middle 3-Column Dense Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
         <div className="lg:col-span-5 panel-card flex flex-col">
           <div className="px-4 py-2.5 border-b hairline surface-alt mono text-xs font-extrabold tracking-[0.14em] uppercase">
@@ -434,7 +461,7 @@ export function NodePage({ booting = false, node, onOpenAddNode, onOpenGuard, on
               <div className="py-6 text-center ink-muted">—</div>
             ) : (
               tel.ports.map((pt, idx) => {
-                const isPub = pt.startsWith('0.0.0.0:') || pt.startsWith('[::]:') || pt.startsWith('*:');
+                const scope = classifyPortScope(pt);
                 return (
                   <div key={`${pt}-${idx}`} className="py-2 flex justify-between items-center gap-2">
                     <span className="font-bold truncate" title={pt}>
@@ -442,10 +469,14 @@ export function NodePage({ booting = false, node, onOpenAddNode, onOpenGuard, on
                     </span>
                     <span
                       className={`w-16 text-center text-[10px] font-bold py-0.5 rounded-md shrink-0 ${
-                        isPub ? 'border strong-border' : 'ink-muted'
+                        scope === 'PUBLIC'
+                          ? 'border strong-border'
+                          : scope === 'IFACE'
+                            ? 'bg-accent-soft'
+                            : 'ink-muted'
                       }`}
                     >
-                      {isPub ? 'PUBLIC' : 'LOCAL'}
+                      {scope}
                     </span>
                   </div>
                 );
@@ -489,10 +520,12 @@ export function NodePage({ booting = false, node, onOpenAddNode, onOpenGuard, on
                   </div>
                   <button
                     type="button"
-                    onClick={() => reloadDaemon(d.name)}
-                    className="btn-ghost w-16 py-0.5 text-center text-[10px] uppercase shrink-0 cursor-pointer"
+                    disabled={busyDaemon === d.name}
+                    onClick={() => reloadOrRestartDaemon(d.name)}
+                    title="Reload if unit supports CanReload=yes, otherwise restart"
+                    className="btn-ghost w-18 py-0.5 text-center text-[10px] uppercase shrink-0 cursor-pointer disabled:opacity-50"
                   >
-                    RELOAD
+                    {busyDaemon === d.name ? '...' : 'RELOAD'}
                   </button>
                 </div>
               ))

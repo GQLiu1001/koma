@@ -16,6 +16,8 @@ export function CertsModal({ open, nodeId, engine, onClose, toast }: CertsModalP
   const [dnsStore, setDnsStore] = useState<Record<string, { key: string; sec: string }>>({});
   const [showSec, setShowSec] = useState(false);
   const [certOut, setCertOut] = useState('');
+  const [renewActive, setRenewActive] = useState<boolean | null>(null);
+  const [renewLabel, setRenewLabel] = useState('CHECKING...');
 
   const apiKey = dnsStore[provider]?.key ?? '';
   const apiSec = dnsStore[provider]?.sec ?? '';
@@ -48,20 +50,41 @@ export function CertsModal({ open, nodeId, engine, onClose, toast }: CertsModalP
 
   const scanCerts = async () => {
     if (!nodeId) return;
-    setCertOut('Scanning certificates on node...');
+    setCertOut('Scanning certificates & renewal timers on node...');
+    setRenewActive(null);
+    setRenewLabel('PROBING...');
+
     const cmd =
       engine === 'caddy'
-        ? 'find /var/lib/caddy/.local/share/caddy/certificates -name "*.crt" 2>/dev/null || echo "NO CADDY CERTS FOUND"'
-        : 'find /etc/letsencrypt/live /root/.acme.sh -name "fullchain.pem" -o -name "*.cer" 2>/dev/null || echo "NO ACME CERTS FOUND"';
-    const res = await api.exec(nodeId, cmd).catch(() => ({ stdout: '', stderr: 'SSH error' }));
-    setCertOut((res.stdout || res.stderr || 'NO CERTS FOUND').trim());
+        ? `if systemctl is-active --quiet caddy 2>/dev/null; then echo "RENEW:ACTIVE:CADDY NATIVE ACME"; else echo "RENEW:OFF:CADDY INACTIVE"; fi; for c in $(find /var/lib/caddy/.local/share/caddy/certificates -name "*.crt" 2>/dev/null); do exp=$(openssl x509 -enddate -noout -in "$c" 2>/dev/null | cut -d= -f2); echo "$c  [expires: $exp]"; done`
+        : `if systemctl is-active --quiet certbot.timer 2>/dev/null; then echo "RENEW:ACTIVE:CERTBOT.TIMER"; elif crontab -l 2>/dev/null | grep -q "acme.sh"; then echo "RENEW:ACTIVE:ACME.SH CRON"; else echo "RENEW:OFF:NO RENEW TIMER"; fi; for c in $(find /etc/letsencrypt/live /root/.acme.sh -name "fullchain.pem" -o -name "*.cer" 2>/dev/null); do exp=$(openssl x509 -enddate -noout -in "$c" 2>/dev/null | cut -d= -f2); echo "$c  [expires: $exp]"; done`;
+
+    try {
+      const res = await api.exec(nodeId, cmd);
+      const lines = (res.stdout || '').split('\n').filter(Boolean);
+      const first = lines[0] || '';
+      if (first.startsWith('RENEW:ACTIVE:')) {
+        setRenewActive(true);
+        setRenewLabel(first.slice('RENEW:ACTIVE:'.length));
+      } else if (first.startsWith('RENEW:OFF:')) {
+        setRenewActive(false);
+        setRenewLabel(first.slice('RENEW:OFF:'.length));
+      } else {
+        setRenewActive(false);
+        setRenewLabel('UNKNOWN');
+      }
+      const certs = lines.slice(1);
+      setCertOut(certs.length > 0 ? certs.join('\n') : 'NO CERTIFICATES FOUND ON NODE');
+    } catch (e) {
+      setRenewActive(false);
+      setRenewLabel('SSH ERROR');
+      setCertOut(String(e));
+    }
   };
 
   useEffect(() => {
     if (open && nodeId && tab === 'list') scanCerts();
   }, [open, nodeId, engine, tab]);
-
-  const renewEngine = engine === 'nginx' ? 'ACME.SH SYSTEMD TIMER' : 'CADDY NATIVE ACME';
 
   return (
     <Modal open={open} title="PROXY // CERTS" onClose={onClose}>
@@ -87,9 +110,15 @@ export function CertsModal({ open, nodeId, engine, onClose, toast }: CertsModalP
           <div className="sub-anim flex flex-col flex-1 min-h-0 gap-3">
             <div className="shrink-0 p-3 rounded-xl surface-alt border hairline flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                <span className="dot-live" />
+                <span className={renewActive ? 'dot-live' : 'dot-off'} />
                 <span className="font-extrabold">AUTO RENEW</span>
-                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-accent-soft">{renewEngine}</span>
+                <span
+                  className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
+                    renewActive ? 'bg-accent-soft' : 'border hairline ink-muted'
+                  }`}
+                >
+                  {nodeId ? renewLabel : 'NO NODE'}
+                </span>
               </div>
               <button
                 type="button"
@@ -133,7 +162,7 @@ export function CertsModal({ open, nodeId, engine, onClose, toast }: CertsModalP
                 <input
                   value={apiKey}
                   onChange={(e) => setField('key', e.target.value)}
-                  placeholder="Enter provider token for DNS-01 wildcard certs"
+                  placeholder="Stored locally for DNS-01 acme.sh / caddy workflows"
                   className="w-full px-3 py-2 surface border hairline focus:outline-none focus:border-[var(--accent)]"
                 />
               </div>

@@ -20,6 +20,11 @@ export interface NodeItem {
   created_at: string;
 }
 
+export function nodeSignature(n: NodeItem | null | undefined): string {
+  if (!n) return '';
+  return `${n.id}|${n.user}@${n.host}:${n.port}|${n.key_path}|${n.spec}`;
+}
+
 export interface SshConfigHost {
   alias: string;
   host: string;
@@ -30,6 +35,7 @@ export interface SshConfigHost {
 
 export interface HealthResp {
   ok: boolean;
+  service: string;
   version: string;
   nodes_count: number;
   pending_approvals: number;
@@ -85,6 +91,29 @@ export interface ContainerInfo {
   up: boolean;
 }
 
+export interface SftpEntry {
+  name: string;
+  is_dir: boolean;
+  is_symlink: boolean;
+  link_target: string;
+  perm: string;
+  size_bytes: number;
+  size_human: string;
+  modified: string;
+}
+
+export interface SftpListResp {
+  cwd: string;
+  entries: SftpEntry[];
+  truncated: boolean;
+}
+
+export interface SftpReadResp {
+  path: string;
+  content: string;
+  size_bytes: number;
+}
+
 export interface AuthLogRow {
   ip: string;
   user: string;
@@ -99,15 +128,16 @@ export interface ExecResp {
   duration_ms: number;
 }
 
-export interface AiConfig {
+export interface AiConfigPublic {
   policy: 'read_only' | 'approve_writes' | 'disabled' | string;
-  token: string;
+  token_masked: string;
 }
 
 export interface AiApproval {
   id: string;
   agent: string;
   node: string;
+  node_target: string;
   tool: string;
   tier: string;
   cmd: string;

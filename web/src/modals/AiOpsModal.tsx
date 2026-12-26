@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api } from '../api/client';
 import { Modal } from '../components/Modal';
-import type { AiApproval, AiAuditEntry, AiConfig } from '../types/koma';
+import type { AiApproval, AiAuditEntry, AiConfigPublic } from '../types/koma';
 
 interface AiOpsModalProps {
   open: boolean;
@@ -10,11 +10,15 @@ interface AiOpsModalProps {
   toast: (msg: string) => void;
 }
 
+const STDIO_BIN_PATH = '/Applications/KOMA.app/Contents/MacOS/koma-bin';
+
 export function AiOpsModal({ open, onClose, onChanged, toast }: AiOpsModalProps) {
   const [tab, setTab] = useState<'mcp' | 'approvals' | 'audit'>('mcp');
-  const [cfg, setCfg] = useState<AiConfig>({ policy: 'approve_writes', token: '' });
+  const [cfg, setCfg] = useState<AiConfigPublic>({ policy: 'approve_writes', token_masked: '••••••••••••' });
+  const [revealedToken, setRevealedToken] = useState<string | null>(null);
   const [approvals, setApprovals] = useState<AiApproval[]>([]);
   const [audit, setAudit] = useState<AiAuditEntry[]>([]);
+  const [expandedAudit, setExpandedAudit] = useState<string | null>(null);
   const [client, setClient] = useState<'claude' | 'cursor' | 'antigravity'>('claude');
   const [showToken, setShowToken] = useState(false);
 
@@ -32,20 +36,53 @@ export function AiOpsModal({ open, onClose, onChanged, toast }: AiOpsModalProps)
   };
 
   useEffect(() => {
-    if (open) load();
-  }, [open]);
+    if (!open) {
+      setShowToken(false);
+      setRevealedToken(null);
+      return;
+    }
+    load();
+  }, [open, tab]);
 
-  const copy = (txt: string, label: string) => {
-    navigator.clipboard?.writeText(txt).catch(() => {});
-    toast('COPIED // ' + label);
+  const getRealToken = async (): Promise<string> => {
+    if (revealedToken) return revealedToken;
+    const res = await api.revealAiToken();
+    setRevealedToken(res.token);
+    return res.token;
   };
 
-  const snippet = (() => {
+  const handleToggleShowToken = async () => {
+    if (showToken) {
+      setShowToken(false);
+      return;
+    }
+    try {
+      await getRealToken();
+      setShowToken(true);
+    } catch {
+      toast('ERR // FAILED TO REVEAL TOKEN');
+    }
+  };
+
+  const copyText = async (txt: string, label: string) => {
+    if (!navigator.clipboard?.writeText) {
+      toast('ERR // CLIPBOARD API UNAVAILABLE');
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(txt);
+      toast('COPIED // ' + label);
+    } catch {
+      toast('ERR // CLIPBOARD PERMISSION DENIED');
+    }
+  };
+
+  const buildSnippet = (tok: string) => {
     if (client === 'claude') {
       return JSON.stringify(
         {
           mcpServers: {
-            koma: { type: 'http', url: endpoint, headers: { Authorization: `Bearer ${cfg.token}` } },
+            koma: { type: 'http', url: endpoint, headers: { Authorization: `Bearer ${tok}` } },
           },
         },
         null,
@@ -54,17 +91,46 @@ export function AiOpsModal({ open, onClose, onChanged, toast }: AiOpsModalProps)
     }
     if (client === 'cursor') {
       return JSON.stringify(
-        { mcpServers: { koma: { command: 'koma', args: ['mcp'], env: { KOMA_TOKEN: cfg.token } } } },
+        {
+          mcpServers: {
+            koma: {
+              command: STDIO_BIN_PATH,
+              args: ['mcp'],
+              env: { KOMA_TOKEN: tok },
+            },
+          },
+        },
         null,
         2,
       );
     }
     return JSON.stringify(
-      { mcpServers: { koma: { serverUrl: endpoint, headers: { Authorization: `Bearer ${cfg.token}` } } } },
+      { mcpServers: { koma: { serverUrl: endpoint, headers: { Authorization: `Bearer ${tok}` } } } },
       null,
       2,
     );
-  })();
+  };
+
+  const displayToken = showToken && revealedToken ? revealedToken : cfg.token_masked;
+  const displaySnippet = buildSnippet(displayToken);
+
+  const handleCopyToken = async () => {
+    try {
+      const tok = await getRealToken();
+      await copyText(tok, 'MCP TOKEN');
+    } catch {
+      toast('ERR // FAILED TO READ TOKEN');
+    }
+  };
+
+  const handleCopyJson = async () => {
+    try {
+      const tok = await getRealToken();
+      await copyText(buildSnippet(tok), 'MCP CONFIG JSON');
+    } catch {
+      toast('ERR // FAILED TO READ TOKEN');
+    }
+  };
 
   const handlePolicy = async (policy: string) => {
     const next = await api.setAiPolicy(policy);
@@ -75,15 +141,26 @@ export function AiOpsModal({ open, onClose, onChanged, toast }: AiOpsModalProps)
 
   const handleRotate = async () => {
     const next = await api.rotateAiToken();
-    setCfg(next);
+    setCfg({ policy: next.policy, token_masked: next.token_masked });
+    setRevealedToken(showToken ? next.token : null);
     toast('MCP TOKEN ROTATED');
   };
 
   const handleResolve = async (id: string, approve: boolean) => {
-    await api.resolveApproval(id, approve);
-    await load();
-    onChanged();
-    toast(approve ? 'APPROVED & EXECUTED' : 'REJECTED');
+    try {
+      const entry = await api.resolveApproval(id, approve);
+      await load();
+      onChanged();
+      if (!approve) {
+        toast('REJECTED');
+      } else if (entry.status === 'EXECUTED') {
+        toast('APPROVED & EXECUTED');
+      } else {
+        toast(`ERR // ${entry.status}: ${(entry.output || '').slice(0, 60)}`);
+      }
+    } catch (e) {
+      toast(`ERR // ${String(e)}`);
+    }
   };
 
   const flexTabs = tab === 'approvals' || tab === 'audit';
@@ -129,7 +206,7 @@ export function AiOpsModal({ open, onClose, onChanged, toast }: AiOpsModalProps)
                   <div className="flex items-center gap-2">
                     <span className={cfg.policy === 'disabled' ? 'dot-off' : 'dot-live'} />
                     <span className="font-extrabold">MCP GATEWAY</span>
-                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-accent-soft">RUST LIVE</span>
+                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-accent-soft">LIVE</span>
                   </div>
                   <div className="inline-flex items-center gap-1 p-0.5 rounded-lg border hairline surface">
                     {(
@@ -158,19 +235,19 @@ export function AiOpsModal({ open, onClose, onChanged, toast }: AiOpsModalProps)
                     </span>
                     <button
                       type="button"
-                      onClick={() => copy(endpoint, 'MCP URL')}
+                      onClick={() => copyText(endpoint, 'MCP URL')}
                       className="accent font-bold text-[10px] shrink-0 cursor-pointer"
                     >
                       COPY
                     </button>
                   </div>
                   <div className="px-2.5 py-1.5 rounded-lg surface border hairline flex items-center justify-between gap-2 min-w-0">
-                    <span className="truncate" title="koma mcp">
-                      <b>STDIO</b> koma mcp
+                    <span className="truncate" title={`${STDIO_BIN_PATH} mcp`}>
+                      <b>STDIO</b> {STDIO_BIN_PATH} mcp
                     </span>
                     <button
                       type="button"
-                      onClick={() => copy('koma mcp', 'STDIO CMD')}
+                      onClick={() => copyText(`${STDIO_BIN_PATH} mcp`, 'STDIO CMD')}
                       className="accent font-bold text-[10px] shrink-0 cursor-pointer"
                     >
                       COPY
@@ -181,20 +258,19 @@ export function AiOpsModal({ open, onClose, onChanged, toast }: AiOpsModalProps)
                 <div className="flex items-center gap-1.5">
                   <input
                     readOnly
-                    type={showToken ? 'text' : 'password'}
-                    value={cfg.token}
+                    value={displayToken}
                     className="flex-1 px-2.5 py-1.5 text-[11px] surface border hairline"
                   />
                   <button
                     type="button"
-                    onClick={() => setShowToken((v) => !v)}
+                    onClick={handleToggleShowToken}
                     className="btn-ghost w-14 py-1.5 text-center text-[10px] cursor-pointer"
                   >
                     {showToken ? 'HIDE' : 'SHOW'}
                   </button>
                   <button
                     type="button"
-                    onClick={() => copy(cfg.token, 'MCP TOKEN')}
+                    onClick={handleCopyToken}
                     className="btn-ghost w-14 py-1.5 text-center text-[10px] cursor-pointer"
                   >
                     COPY
@@ -231,7 +307,7 @@ export function AiOpsModal({ open, onClose, onChanged, toast }: AiOpsModalProps)
                   </div>
                   <button
                     type="button"
-                    onClick={() => copy(snippet, 'MCP CONFIG JSON')}
+                    onClick={handleCopyJson}
                     className="btn-accent w-24 py-1 text-center text-[10px] cursor-pointer"
                   >
                     COPY JSON
@@ -241,7 +317,7 @@ export function AiOpsModal({ open, onClose, onChanged, toast }: AiOpsModalProps)
                   className="p-2.5 rounded-lg text-[10px] leading-4 overflow-x-auto"
                   style={{ background: 'var(--term-bg)', color: 'var(--term-ink)' }}
                 >
-                  {snippet}
+                  {displaySnippet}
                 </pre>
               </div>
             </>
@@ -257,7 +333,7 @@ export function AiOpsModal({ open, onClose, onChanged, toast }: AiOpsModalProps)
                 approvals.map((a) => (
                   <div key={a.id} className="p-3.5 rounded-xl border strong-border surface space-y-2">
                     <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 min-w-0">
+                      <div className="flex items-center gap-2 min-w-0 flex-wrap">
                         <span className="text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-accent shrink-0">
                           {a.tier}
                         </span>
@@ -267,19 +343,22 @@ export function AiOpsModal({ open, onClose, onChanged, toast }: AiOpsModalProps)
                         <span className="text-[10px] px-1.5 py-0.5 rounded surface-alt border hairline shrink-0">
                           {a.agent}
                         </span>
-                        <span className="text-[10px] font-bold accent shrink-0">{a.node}</span>
+                        <span className="text-[10px] font-bold accent shrink-0">
+                          {a.node}
+                          {a.node_target ? ` (${a.node_target})` : ''}
+                        </span>
                       </div>
                       <span className="text-[10px] ink-muted shrink-0">{a.time}</span>
                     </div>
-                    <div
-                      className="px-2.5 py-1.5 rounded-lg text-[11px] break-all"
+                    <pre
+                      className="px-2.5 py-2 rounded-lg text-[11px] leading-5 whitespace-pre-wrap break-words overflow-x-auto"
                       style={{ background: 'var(--term-bg)', color: 'var(--term-ink)' }}
                     >
                       $ {a.cmd}
-                    </div>
+                    </pre>
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-[10px] ink-muted truncate" title={a.reason}>
-                        SNAP {a.snap} · {a.reason}
+                        REASON: {a.reason}
                       </span>
                       <div className="inline-flex items-center gap-1.5 shrink-0">
                         <button
@@ -309,43 +388,68 @@ export function AiOpsModal({ open, onClose, onChanged, toast }: AiOpsModalProps)
               {audit.length === 0 ? (
                 <div className="py-10 text-center ink-muted text-[11px]">NO AUDIT ENTRIES YET</div>
               ) : (
-                audit.map((e) => (
-                  <div key={e.id} className="px-3.5 py-2.5 flex items-center justify-between gap-3">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span
-                          className={`${
-                            e.status === 'REJECTED' ? 'dot-off' : e.tier === 'L1' ? 'dot-live' : 'dot-ok'
-                          } shrink-0`}
-                        />
-                        <span className="font-extrabold truncate" title={e.tool}>
-                          {e.tool}
-                        </span>
-                        <span
-                          className={`text-[10px] font-bold px-1.5 py-0.5 rounded shrink-0 ${
-                            e.tier === 'L1' ? 'bg-accent-soft' : 'surface-alt border hairline'
-                          }`}
+                audit.map((e) => {
+                  const isErr = e.status !== 'OK' && e.status !== 'EXECUTED';
+                  const openOut = expandedAudit === e.id;
+                  return (
+                    <div key={e.id} className="px-3.5 py-2.5 space-y-1.5">
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span
+                              className={`${
+                                isErr ? 'dot-off' : e.tier === 'L1' ? 'dot-live' : 'dot-ok'
+                              } shrink-0`}
+                            />
+                            <span className="font-extrabold truncate" title={e.tool}>
+                              {e.tool}
+                            </span>
+                            <span
+                              className={`text-[10px] font-bold px-1.5 py-0.5 rounded shrink-0 ${
+                                e.tier === 'L1' ? 'bg-accent-soft' : 'surface-alt border hairline'
+                              }`}
+                            >
+                              {e.tier}
+                            </span>
+                            <span className="text-[10px] ink-muted shrink-0">
+                              {e.agent} · {e.node}
+                            </span>
+                          </div>
+                          <div className="text-[10px] ink-muted pl-4 mt-0.5 truncate" title={e.cmd}>
+                            {e.time} · {e.cmd}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          {e.output && (
+                            <button
+                              type="button"
+                              onClick={() => setExpandedAudit(openOut ? null : e.id)}
+                              className="btn-ghost px-1.5 py-0.5 text-[9px] cursor-pointer"
+                            >
+                              {openOut ? 'HIDE' : 'OUT'}
+                            </button>
+                          )}
+                          <span
+                            className={`text-[10px] font-extrabold ${
+                              isErr ? 'accent' : ''
+                            }`}
+                          >
+                            {e.status}
+                            {e.ms ? ` · ${e.ms}ms` : ''}
+                          </span>
+                        </div>
+                      </div>
+                      {openOut && e.output && (
+                        <pre
+                          className="p-2.5 rounded-lg text-[10px] leading-4 whitespace-pre-wrap break-words max-h-32 overflow-y-auto"
+                          style={{ background: 'var(--term-bg)', color: 'var(--term-ink)' }}
                         >
-                          {e.tier}
-                        </span>
-                        <span className="text-[10px] ink-muted shrink-0">
-                          {e.agent} · {e.node}
-                        </span>
-                      </div>
-                      <div className="text-[10px] ink-muted pl-4 mt-0.5 truncate" title={e.cmd}>
-                        {e.time} · {e.cmd}
-                      </div>
+                          {e.output}
+                        </pre>
+                      )}
                     </div>
-                    <span
-                      className={`text-[10px] font-extrabold shrink-0 ${
-                        e.status === 'REJECTED' ? 'ink-muted' : e.tier === 'L1' ? 'accent' : ''
-                      }`}
-                    >
-                      {e.status}
-                      {e.ms ? ` · ${e.ms}ms` : ''}
-                    </span>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
           )}

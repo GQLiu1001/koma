@@ -1,88 +1,235 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { Modal } from '../components/Modal';
+import { nodeSignature, type NodeItem } from '../types/koma';
 
 interface Recipe {
   id: string;
   name: string;
   tag: string;
-  checkCmd: string;
-  cmd: string;
+  needsContainerRuntime?: boolean;
+  needsSecretLabel?: string;
+  containerName?: string;
+  checkCmd: (rt: string) => string;
+  buildCmd: (rt: string, secret: string, isReinstall: boolean) => string;
+}
+
+function generateStrongSecret(len = 18): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
+  const arr = new Uint8Array(len);
+  crypto.getRandomValues(arr);
+  return Array.from(arr, (b) => alphabet[b % alphabet.length]).join('');
 }
 
 const RECIPES: Recipe[] = [
-  { id: 'podman', name: 'Podman', tag: 'RUNTIME', checkCmd: 'command -v podman', cmd: 'DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y podman podman-compose uidmap slirp4netns' },
-  { id: 'docker', name: 'Docker Engine', tag: 'RUNTIME', checkCmd: 'command -v docker', cmd: 'curl -fsSL https://get.docker.com | sh && systemctl enable --now docker' },
-  { id: 'caddy', name: 'Caddy', tag: 'PROXY', checkCmd: 'command -v caddy', cmd: 'DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y caddy && systemctl enable --now caddy' },
-  { id: 'nginx', name: 'Nginx', tag: 'PROXY', checkCmd: 'command -v nginx', cmd: 'DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y nginx && systemctl enable --now nginx' },
-  { id: 'mysql8', name: 'MySQL 8.0', tag: 'DB', checkCmd: 'podman ps -a --format "{{.Names}}" 2>/dev/null | grep -qx mysql8', cmd: 'podman run -d --restart=always --name mysql8 -p 127.0.0.1:3306:3306 -e MYSQL_ROOT_PASSWORD=changeme mysql:8.0' },
-  { id: 'postgres17', name: 'PostgreSQL 17', tag: 'DB', checkCmd: 'podman ps -a --format "{{.Names}}" 2>/dev/null | grep -qx pg17', cmd: 'podman run -d --restart=always --name pg17 -p 127.0.0.1:5432:5432 -e POSTGRES_PASSWORD=changeme pgvector/pgvector:pg17' },
-  { id: 'redis7', name: 'Redis 7', tag: 'CACHE', checkCmd: 'podman ps -a --format "{{.Names}}" 2>/dev/null | grep -qx redis7', cmd: 'podman run -d --restart=always --name redis7 -p 127.0.0.1:6379:6379 redis:7.4-alpine --appendonly yes' },
-  { id: 'rabbitmq', name: 'RabbitMQ 4.0', tag: 'MQ', checkCmd: 'podman ps -a --format "{{.Names}}" 2>/dev/null | grep -qx rabbitmq', cmd: 'podman run -d --restart=always --name rabbitmq -p 127.0.0.1:5672:5672 -p 127.0.0.1:15672:15672 rabbitmq:4.0-management-alpine' },
-  { id: 'minio', name: 'MinIO', tag: 'STORAGE', checkCmd: 'podman ps -a --format "{{.Names}}" 2>/dev/null | grep -qx minio', cmd: 'podman run -d --restart=always --name minio -p 127.0.0.1:9000:9000 -p 127.0.0.1:9001:9001 quay.io/minio/minio:RELEASE server /data --console-address :9001' },
-  { id: 'fail2ban', name: 'Fail2Ban', tag: 'SEC', checkCmd: 'command -v fail2ban-client', cmd: 'DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y fail2ban && systemctl enable --now fail2ban' },
+  {
+    id: 'podman',
+    name: 'Podman',
+    tag: 'RUNTIME',
+    checkCmd: () => 'command -v podman',
+    buildCmd: () =>
+      'DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y podman podman-compose uidmap slirp4netns',
+  },
+  {
+    id: 'docker',
+    name: 'Docker Engine',
+    tag: 'RUNTIME',
+    checkCmd: () => 'command -v docker',
+    buildCmd: () => 'curl -fsSL https://get.docker.com | sh && systemctl enable --now docker',
+  },
+  {
+    id: 'caddy',
+    name: 'Caddy',
+    tag: 'PROXY',
+    checkCmd: () => 'command -v caddy',
+    buildCmd: () =>
+      'DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y caddy && systemctl enable --now caddy',
+  },
+  {
+    id: 'nginx',
+    name: 'Nginx',
+    tag: 'PROXY',
+    checkCmd: () => 'command -v nginx',
+    buildCmd: () =>
+      'DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y nginx && systemctl enable --now nginx',
+  },
+  {
+    id: 'mysql8',
+    name: 'MySQL 8.0',
+    tag: 'DB',
+    needsContainerRuntime: true,
+    needsSecretLabel: 'MYSQL_ROOT_PASSWORD',
+    containerName: 'mysql8',
+    checkCmd: (rt) => `${rt} ps -a --format "{{.Names}}" 2>/dev/null | grep -qx mysql8`,
+    buildCmd: (rt, pw, reinst) =>
+      `${reinst ? `${rt} rm -f mysql8 2>/dev/null || true && ` : ''}${rt} run -d --restart=always --name mysql8 -p 127.0.0.1:3306:3306 -e 'MYSQL_ROOT_PASSWORD=${pw.replace(/'/g, '')}' mysql:8.0`,
+  },
+  {
+    id: 'postgres17',
+    name: 'PostgreSQL 17',
+    tag: 'DB',
+    needsContainerRuntime: true,
+    needsSecretLabel: 'POSTGRES_PASSWORD',
+    containerName: 'pg17',
+    checkCmd: (rt) => `${rt} ps -a --format "{{.Names}}" 2>/dev/null | grep -qx pg17`,
+    buildCmd: (rt, pw, reinst) =>
+      `${reinst ? `${rt} rm -f pg17 2>/dev/null || true && ` : ''}${rt} run -d --restart=always --name pg17 -p 127.0.0.1:5432:5432 -e 'POSTGRES_PASSWORD=${pw.replace(/'/g, '')}' pgvector/pgvector:pg17`,
+  },
+  {
+    id: 'redis7',
+    name: 'Redis 7',
+    tag: 'CACHE',
+    needsContainerRuntime: true,
+    needsSecretLabel: 'REDIS_REQUIREPASS',
+    containerName: 'redis7',
+    checkCmd: (rt) => `${rt} ps -a --format "{{.Names}}" 2>/dev/null | grep -qx redis7`,
+    buildCmd: (rt, pw, reinst) =>
+      `${reinst ? `${rt} rm -f redis7 2>/dev/null || true && ` : ''}${rt} run -d --restart=always --name redis7 -p 127.0.0.1:6379:6379 redis:7.4-alpine --appendonly yes --requirepass '${pw.replace(/'/g, '')}'`,
+  },
+  {
+    id: 'rabbitmq',
+    name: 'RabbitMQ 4.0',
+    tag: 'MQ',
+    needsContainerRuntime: true,
+    needsSecretLabel: 'RABBITMQ_DEFAULT_PASS (user: admin)',
+    containerName: 'rabbitmq',
+    checkCmd: (rt) => `${rt} ps -a --format "{{.Names}}" 2>/dev/null | grep -qx rabbitmq`,
+    buildCmd: (rt, pw, reinst) =>
+      `${reinst ? `${rt} rm -f rabbitmq 2>/dev/null || true && ` : ''}${rt} run -d --restart=always --name rabbitmq -p 127.0.0.1:5672:5672 -p 127.0.0.1:15672:15672 -e RABBITMQ_DEFAULT_USER=admin -e 'RABBITMQ_DEFAULT_PASS=${pw.replace(/'/g, '')}' rabbitmq:4.0-management-alpine`,
+  },
+  {
+    id: 'minio',
+    name: 'MinIO',
+    tag: 'STORAGE',
+    needsContainerRuntime: true,
+    needsSecretLabel: 'MINIO_ROOT_PASSWORD (user: admin)',
+    containerName: 'minio',
+    checkCmd: (rt) => `${rt} ps -a --format "{{.Names}}" 2>/dev/null | grep -qx minio`,
+    buildCmd: (rt, pw, reinst) =>
+      `${reinst ? `${rt} rm -f minio 2>/dev/null || true && ` : ''}${rt} run -d --restart=always --name minio -p 127.0.0.1:9000:9000 -p 127.0.0.1:9001:9001 -e MINIO_ROOT_USER=admin -e 'MINIO_ROOT_PASSWORD=${pw.replace(/'/g, '')}' quay.io/minio/minio:RELEASE server /data --console-address :9001`,
+  },
+  {
+    id: 'fail2ban',
+    name: 'Fail2Ban',
+    tag: 'SEC',
+    checkCmd: () => 'command -v fail2ban-client',
+    buildCmd: () =>
+      'DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y fail2ban && systemctl enable --now fail2ban',
+  },
 ];
 
 interface StorePageProps {
-  nodeId: string;
+  node: NodeItem | null;
   toast: (msg: string) => void;
 }
 
-const storeCache = new Map<string, Record<string, boolean>>();
+type StoreCacheVal = { map: Record<string, boolean>; rt: 'podman' | 'docker' | null };
+const storeCache = new Map<string, StoreCacheVal>();
 
-export function StorePage({ nodeId, toast }: StorePageProps) {
+export function StorePage({ node, toast }: StorePageProps) {
+  const nodeId = node?.id || '';
+  const sig = nodeSignature(node);
+  const cached = sig ? storeCache.get(sig) : undefined;
+
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<'all' | 'available' | 'installed'>('all');
-  const [installedMap, setInstalledMap] = useState<Record<string, boolean>>(
-    () => (nodeId ? storeCache.get(nodeId) ?? {} : {}),
+  const [installedMap, setInstalledMap] = useState<Record<string, boolean>>(cached?.map ?? {});
+  const [activeRt, setActiveRt] = useState<'podman' | 'docker' | null>(cached?.rt ?? null);
+  const [pendingSecret, setPendingSecret] = useState<{ recipe: Recipe; secret: string; reinstall: boolean } | null>(
+    null,
   );
   const [execLog, setExecLog] = useState<{ title: string; output: string } | null>(null);
 
+  const activeSigRef = useRef(sig);
+  activeSigRef.current = sig;
+
   const probeInstalled = async () => {
-    if (!nodeId) {
+    if (!node) {
       setInstalledMap({});
+      setActiveRt(null);
       return;
     }
-    const script = RECIPES.map((r) => `(${r.checkCmd} >/dev/null 2>&1 && echo "OK:${r.id}") || true`).join('; ');
+    const reqSig = sig;
+    const rtDetect =
+      'RT=$(command -v podman >/dev/null 2>&1 && echo podman || (command -v docker >/dev/null 2>&1 && echo docker || echo none)); echo "RT:$RT"';
+    const checks = RECIPES.map((r) => {
+      const c = r.needsContainerRuntime ? r.checkCmd('$RT') : r.checkCmd('podman');
+      return `(${c} >/dev/null 2>&1 && echo "OK:${r.id}") || true`;
+    }).join('; ');
+
     try {
-      const res = await api.exec(nodeId, script);
+      const res = await api.exec(node.id, `${rtDetect}; ${checks}`);
+      if (activeSigRef.current !== reqSig) return;
       const next: Record<string, boolean> = {};
+      let detectedRt: 'podman' | 'docker' | null = null;
       for (const line of res.stdout.split('\n')) {
-        if (line.startsWith('OK:')) next[line.slice(3).trim()] = true;
+        const t = line.trim();
+        if (t === 'RT:podman') detectedRt = 'podman';
+        else if (t === 'RT:docker') detectedRt = 'docker';
+        else if (t.startsWith('OK:')) next[t.slice(3).trim()] = true;
       }
-      storeCache.set(nodeId, next);
+      storeCache.set(reqSig, { map: next, rt: detectedRt });
       setInstalledMap(next);
+      setActiveRt(detectedRt);
     } catch {
-      if (!storeCache.has(nodeId)) setInstalledMap({});
+      if (!storeCache.has(reqSig)) setInstalledMap({});
     }
   };
 
   useEffect(() => {
-    if (nodeId && storeCache.has(nodeId)) {
-      setInstalledMap(storeCache.get(nodeId)!);
+    if (sig && storeCache.has(sig)) {
+      const c = storeCache.get(sig)!;
+      setInstalledMap(c.map);
+      setActiveRt(c.rt);
     }
     probeInstalled();
-  }, [nodeId]);
+  }, [sig]);
 
-  const runRecipe = async (r: Recipe) => {
-    if (!nodeId) {
-      toast('ERR // ADD AN SSH NODE FIRST');
-      return;
-    }
-    setExecLog({ title: `EXEC // ${r.name}`, output: `$ ${r.cmd}\nRunning on ${nodeId}...` });
+  const executeRecipe = async (r: Recipe, secret: string, isReinstall: boolean) => {
+    if (!node) return;
+    const rt = activeRt || 'podman';
+    const cmd = r.buildCmd(rt, secret, isReinstall);
+    const displayCmd = secret ? cmd.split(secret).join('••••••••') : cmd;
+    setPendingSecret(null);
+    setExecLog({ title: `EXEC // ${r.name}`, output: `$ ${displayCmd}\nRunning on ${node.id}...` });
     try {
-      const res = await api.exec(nodeId, r.cmd);
+      const res = await api.exec(node.id, cmd);
+      const rawOut = `${res.stdout || ''}${res.stderr || ''}`;
+      const safeOut = secret ? rawOut.split(secret).join('••••••••') : rawOut;
       setExecLog({
         title: `EXEC // ${r.name}`,
-        output: `$ ${r.cmd}\n\n${res.stdout || ''}${res.stderr || ''}\n[exit ${res.exit_code}]`,
+        output: `$ ${displayCmd}\n\n${safeOut}\n[exit ${res.exit_code}]`,
       });
       if (res.exit_code === 0) {
         toast(`INSTALLED // ${r.name.toUpperCase()}`);
         probeInstalled();
+      } else {
+        toast(`ERR // ${r.name.toUpperCase()} INSTALL FAILED`);
       }
     } catch (e) {
       setExecLog({ title: `EXEC // ${r.name}`, output: String(e) });
     }
+  };
+
+  const handleClickRecipe = (r: Recipe) => {
+    if (!node) {
+      toast('ERR // ADD AN SSH NODE FIRST');
+      return;
+    }
+    if (r.needsContainerRuntime && !activeRt) {
+      toast('ERR // INSTALL PODMAN OR DOCKER ENGINE FIRST');
+      return;
+    }
+    const isReinstall = !!installedMap[r.id];
+    if (r.needsSecretLabel) {
+      setPendingSecret({
+        recipe: r,
+        secret: generateStrongSecret(18),
+        reinstall: isReinstall,
+      });
+      return;
+    }
+    executeRecipe(r, '', isReinstall);
   };
 
   const visible = RECIPES.filter((r) => {
@@ -132,6 +279,8 @@ export function StorePage({ nodeId, toast }: StorePageProps) {
         ) : (
           visible.map((r) => {
             const inst = !!installedMap[r.id];
+            const missingRt = Boolean(r.needsContainerRuntime && nodeId && !activeRt);
+            const previewCmd = r.buildCmd(activeRt || 'podman', '<GENERATED_SECRET>', false);
             return (
               <div key={r.id} className="panel-card p-4 flex flex-col justify-between gap-3">
                 <div className="flex items-center justify-between gap-2">
@@ -145,17 +294,20 @@ export function StorePage({ nodeId, toast }: StorePageProps) {
                     {r.tag}
                   </span>
                 </div>
-                <div className="mono text-[11px] ink-muted truncate" title={r.cmd}>
-                  $ {r.cmd}
+                <div className="mono text-[11px] ink-muted truncate" title={previewCmd}>
+                  $ {previewCmd}
                 </div>
                 <div className="flex items-center justify-between pt-1">
-                  <span className="mono text-[10px] font-bold ink-muted">{inst ? 'INSTALLED' : 'READY'}</span>
+                  <span className="mono text-[10px] font-bold ink-muted">
+                    {inst ? 'INSTALLED' : missingRt ? 'NEEDS PODMAN/DOCKER' : activeRt && r.needsContainerRuntime ? `VIA ${activeRt.toUpperCase()}` : 'READY'}
+                  </span>
                   <button
                     type="button"
-                    onClick={() => runRecipe(r)}
-                    className={`${inst ? 'btn-ghost' : 'btn-primary'} w-24 py-1 text-center text-[11px] mono uppercase cursor-pointer`}
+                    disabled={missingRt}
+                    onClick={() => handleClickRecipe(r)}
+                    className={`${inst ? 'btn-ghost' : 'btn-primary'} w-24 py-1 text-center text-[11px] mono uppercase cursor-pointer disabled:opacity-40`}
                   >
-                    {inst ? 'REINSTALL' : 'INSTALL'}
+                    {inst ? 'RECREATE' : 'INSTALL'}
                   </button>
                 </div>
               </div>
@@ -163,6 +315,66 @@ export function StorePage({ nodeId, toast }: StorePageProps) {
           })
         )}
       </div>
+
+      <Modal
+        open={!!pendingSecret}
+        title={pendingSecret ? `CREDENTIALS // ${pendingSecret.recipe.name}` : 'CREDENTIALS'}
+        compact
+        onClose={() => setPendingSecret(null)}
+      >
+        {pendingSecret && (
+          <div className="space-y-4 mono text-xs">
+            <div>
+              <label className="text-[10px] font-bold ink-muted block mb-1">
+                {pendingSecret.recipe.needsSecretLabel} (COPY BEFORE CONTINUING)
+              </label>
+              <div className="flex gap-2">
+                <input
+                  value={pendingSecret.secret}
+                  onChange={(e) => setPendingSecret({ ...pendingSecret, secret: e.target.value })}
+                  className="flex-1 px-3 py-2 font-bold surface border hairline focus:outline-none focus:border-[var(--accent)]"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard
+                      ?.writeText(pendingSecret.secret)
+                      .then(() => toast('COPIED // PASSWORD'))
+                      .catch(() => toast('ERR // CLIPBOARD DENIED'));
+                  }}
+                  className="btn-ghost px-3 py-2 text-[10px] cursor-pointer"
+                >
+                  COPY
+                </button>
+              </div>
+            </div>
+            {pendingSecret.reinstall && (
+              <div className="text-[11px] accent font-bold">
+                WARNING: RECREATE WILL REPLACE EXISTING CONTAINER ({pendingSecret.recipe.containerName})
+              </div>
+            )}
+            <div className="flex justify-end gap-2 pt-3 border-t hairline">
+              <button
+                type="button"
+                onClick={() => setPendingSecret(null)}
+                className="btn-ghost w-20 py-1.5 text-center cursor-pointer"
+              >
+                CANCEL
+              </button>
+              <button
+                type="button"
+                disabled={pendingSecret.secret.trim().length < 6}
+                onClick={() =>
+                  executeRecipe(pendingSecret.recipe, pendingSecret.secret.trim(), pendingSecret.reinstall)
+                }
+                className="btn-accent w-28 py-1.5 text-center cursor-pointer disabled:opacity-40"
+              >
+                LAUNCH
+              </button>
+            </div>
+          </div>
+        )}
+      </Modal>
 
       <Modal open={!!execLog} title={execLog?.title || 'EXEC'} onClose={() => setExecLog(null)}>
         <pre

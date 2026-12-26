@@ -1,4 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { useTopModalEscape } from './Modal';
 
 interface LogViewerModalProps {
   open: boolean;
@@ -9,42 +11,46 @@ interface LogViewerModalProps {
 
 export function LogViewerModal({ open, title, fetchLogs, onClose }: LogViewerModalProps) {
   const [raw, setRaw] = useState('');
+  const [loaded, setLoaded] = useState(false);
   const [tail, setTail] = useState(200);
   const [follow, setFollow] = useState(true);
   const [filter, setFilter] = useState('');
   const [fontSize, setFontSize] = useState(12);
   const [wrap, setWrap] = useState(true);
-  const [aiDiag, setAiDiag] = useState<string | null>(null);
+  const [scanSummary, setScanSummary] = useState<string | null>(null);
+  const inFlightRef = useRef(false);
+
+  useTopModalEscape(open, onClose);
 
   const load = async (n = tail) => {
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
     try {
       const txt = await fetchLogs(n);
       setRaw(txt || '(empty)');
+      setLoaded(true);
     } catch (e) {
-      setRaw(String(e));
+      setRaw(`ERROR: ${String(e)}`);
+      setLoaded(true);
+    } finally {
+      inFlightRef.current = false;
     }
   };
 
   useEffect(() => {
     if (!open) {
-      setAiDiag(null);
+      setScanSummary(null);
+      setLoaded(false);
+      inFlightRef.current = false;
       return;
     }
+    setLoaded(false);
     setRaw('Fetching live logs over SSH...');
     load(tail);
     if (!follow) return;
     const t = setInterval(() => load(tail), 3000);
     return () => clearInterval(t);
   }, [open, tail, follow, title]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
 
   if (!open) return null;
 
@@ -53,26 +59,21 @@ export function LogViewerModal({ open, title, fetchLogs, onClose }: LogViewerMod
     ? lines.filter((l) => l.toLowerCase().includes(filter.trim().toLowerCase()))
     : lines;
 
-  const runDiagnose = () => {
-    const sample = lines.slice(-30);
-    const warns = sample.filter((l) => /warn|err|fail|exception|oom|killed|denied|panic/i.test(l));
-    setAiDiag(
+  const runPatternScan = () => {
+    if (!loaded) return;
+    const warns = lines.filter((l) => /\b(warn|warning|err|error|fail|failed|exception|oom|killed|denied|panic|fatal)\b/i.test(l));
+    setScanSummary(
       [
         `TARGET   : ${title}`,
-        `SIGNALS  : ${warns.length} warning/error line(s) in last ${sample.length} lines`,
+        `MATCHES  : ${warns.length} error/warning line(s) across ${lines.length} line(s)`,
         warns.length
-          ? `EVIDENCE : ${warns[warns.length - 1].trim()}`
-          : 'EVIDENCE : No error/panic signatures detected in current tail window.',
-        `NEXT     : ${
-          warns.length
-            ? 'Inspect upstream dependency or queue a container restart via AI // MCP.'
-            : 'Service logs look clean.'
-        }`,
+          ? `LAST HIT : ${warns[warns.length - 1].trim()}`
+          : 'LAST HIT : No error/OOM/panic keywords found in current window.',
       ].join('\n'),
     );
   };
 
-  return (
+  return createPortal(
     <div
       className="fixed inset-0 bg-black/65 flex items-center justify-center p-4 z-50 modal-bg-anim"
       onMouseDown={(e) => {
@@ -96,7 +97,7 @@ export function LogViewerModal({ open, title, fetchLogs, onClose }: LogViewerMod
               className="text-[10px] px-1.5 py-0.5 rounded-md border border-white/20 shrink-0"
               style={{ color: 'var(--term-muted)' }}
             >
-              {filtered.length} LINES
+              {loaded ? `${filtered.length} LINES` : 'LOADING'}
             </span>
           </div>
           <button type="button" onClick={onClose} className="mono text-xs font-bold hover:underline cursor-pointer">
@@ -152,11 +153,12 @@ export function LogViewerModal({ open, title, fetchLogs, onClose }: LogViewerMod
           <div className="flex items-center gap-1">
             <button
               type="button"
-              onClick={runDiagnose}
-              className="px-2.5 py-0.5 rounded-md font-bold uppercase cursor-pointer mr-1"
+              disabled={!loaded}
+              onClick={runPatternScan}
+              className="px-2.5 py-0.5 rounded-md font-bold uppercase cursor-pointer mr-1 disabled:opacity-40"
               style={{ background: 'var(--accent)', color: '#FFF' }}
             >
-              AI DIAGNOSE
+              SCAN ERRORS
             </button>
             <button
               type="button"
@@ -194,26 +196,27 @@ export function LogViewerModal({ open, title, fetchLogs, onClose }: LogViewerMod
           {filtered.join('\n')}
         </pre>
 
-        {aiDiag && (
+        {scanSummary && (
           <div
             className="shrink-0 border-t border-white/15 p-3 mono text-xs space-y-1.5"
             style={{ background: 'var(--term-surface)' }}
           >
             <div className="flex items-center justify-between">
-              <span className="text-[10px] font-extrabold tracking-[0.14em] uppercase accent">AI DIAGNOSIS</span>
+              <span className="text-[10px] font-extrabold tracking-[0.14em] uppercase accent">PATTERN SCAN</span>
               <button
                 type="button"
-                onClick={() => setAiDiag(null)}
+                onClick={() => setScanSummary(null)}
                 className="text-[10px] font-bold hover:underline cursor-pointer"
                 style={{ color: 'var(--term-muted)' }}
               >
                 HIDE ×
               </button>
             </div>
-            <pre className="text-[11px] leading-5 whitespace-pre-wrap max-h-32 overflow-y-auto">{aiDiag}</pre>
+            <pre className="text-[11px] leading-5 whitespace-pre-wrap max-h-32 overflow-y-auto">{scanSummary}</pre>
           </div>
         )}
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

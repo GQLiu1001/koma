@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Search } from 'lucide-react';
+import { useTopModalEscape } from './Modal';
 import type { GuardTab } from '../modals/GuardModal';
 import type { NodeItem, TabId } from '../types/koma';
 
@@ -55,6 +57,9 @@ export function CommandPalette({
   const [query, setQuery] = useState('');
   const [idx, setIdx] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+
+  useTopModalEscape(open, onClose);
 
   const actions = useMemo<PaletteAction[]>(() => {
     const list: PaletteAction[] = [];
@@ -114,6 +119,12 @@ export function CommandPalette({
     setIdx(0);
   }, [query]);
 
+  useEffect(() => {
+    if (!open || !listRef.current) return;
+    const itemEl = listRef.current.querySelector<HTMLElement>(`[data-pidx="${idx}"]`);
+    itemEl?.scrollIntoView({ block: 'nearest' });
+  }, [idx, open]);
+
   if (!open) return null;
 
   const execAt = (i: number) => {
@@ -123,9 +134,9 @@ export function CommandPalette({
     item.run();
   };
 
-  return (
+  return createPortal(
     <div
-      className="fixed inset-0 bg-black/55 flex items-start justify-center pt-[14vh] p-4 z-50 modal-bg-anim"
+      className="fixed inset-0 bg-black/55 flex items-start justify-center pt-[14vh] p-4 z-[55] modal-bg-anim"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -138,10 +149,7 @@ export function CommandPalette({
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Escape') {
-                e.preventDefault();
-                onClose();
-              } else if (e.key === 'ArrowDown') {
+              if (e.key === 'ArrowDown') {
                 e.preventDefault();
                 setIdx((v) => (filtered.length ? (v + 1) % filtered.length : 0));
               } else if (e.key === 'ArrowUp') {
@@ -158,7 +166,7 @@ export function CommandPalette({
           <span className="text-[10px] ink-muted px-1.5 py-0.5 rounded border hairline">ESC</span>
         </div>
 
-        <div className="max-h-80 overflow-y-auto p-1.5 space-y-0.5">
+        <div ref={listRef} className="max-h-80 overflow-y-auto p-1.5 space-y-0.5">
           {filtered.length === 0 ? (
             <div className="py-8 text-center ink-muted text-[11px]">NO MATCHING COMMANDS</div>
           ) : (
@@ -167,6 +175,7 @@ export function CommandPalette({
               return (
                 <button
                   key={item.id}
+                  data-pidx={i}
                   type="button"
                   onMouseEnter={() => setIdx(i)}
                   onClick={() => execAt(i)}
@@ -191,6 +200,7 @@ export function CommandPalette({
           )}
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

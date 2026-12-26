@@ -36,7 +36,7 @@ impl JsonRpcResp {
         }
     }
 
-    fn err(id: Option<Value>, code: i32, message: impl Into<String>) -> Self {
+    pub fn err(id: Option<Value>, code: i32, message: impl Into<String>) -> Self {
         Self {
             jsonrpc: "2.0",
             id,
@@ -141,17 +141,26 @@ pub fn tool_definitions() -> Value {
     ])
 }
 
-pub async fn handle_rpc(store: &Arc<Store>, req: JsonRpcReq, agent_name: &str) -> JsonRpcResp {
+pub async fn handle_rpc(store: &Arc<Store>, req: JsonRpcReq, agent_name: &str) -> Option<JsonRpcResp> {
+    // JSON-RPC 2.0 notifications (no id, or notifications/*) MUST NOT produce a response
+    if req.id.is_none() || req.method.starts_with("notifications/") {
+        return None;
+    }
+
     let cfg = match store.get_ai_config() {
         Ok(c) => c,
-        Err(e) => return JsonRpcResp::err(req.id, -32603, format!("store error: {e}")),
+        Err(e) => return Some(JsonRpcResp::err(req.id, -32603, format!("store error: {e}"))),
     };
 
     if cfg.policy == "disabled" && req.method == "tools/call" {
-        return JsonRpcResp::err(req.id, -32001, "KOMA AI Ops channel is currently DISABLED");
+        return Some(JsonRpcResp::err(
+            req.id,
+            -32001,
+            "KOMA AI Ops channel is currently DISABLED",
+        ));
     }
 
-    match req.method.as_str() {
+    let resp = match req.method.as_str() {
         "initialize" => JsonRpcResp::ok(
             req.id,
             json!({
@@ -160,7 +169,7 @@ pub async fn handle_rpc(store: &Arc<Store>, req: JsonRpcReq, agent_name: &str) -
                 "serverInfo": { "name": "koma-mcp", "version": env!("CARGO_PKG_VERSION") }
             }),
         ),
-        "notifications/initialized" | "ping" => JsonRpcResp::ok(req.id, json!({})),
+        "ping" => JsonRpcResp::ok(req.id, json!({})),
         "tools/list" => JsonRpcResp::ok(req.id, json!({ "tools": tool_definitions() })),
         "tools/call" => {
             let tool = req
@@ -176,7 +185,8 @@ pub async fn handle_rpc(store: &Arc<Store>, req: JsonRpcReq, agent_name: &str) -
             execute_tool_call(store, &cfg.policy, req.id, agent_name, tool, &args).await
         }
         other => JsonRpcResp::err(req.id, -32601, format!("method not found: {other}")),
-    }
+    };
+    Some(resp)
 }
 
 fn tool_text(text: String, is_error: bool) -> Value {
@@ -254,7 +264,11 @@ async fn execute_tool_call(
         }
         "koma_container_logs" => {
             let node_id = arg_str("node");
-            let rt = if arg_str("runtime").is_empty() { "podman" } else { arg_str("runtime") };
+            let rt = if arg_str("runtime").is_empty() {
+                "podman"
+            } else {
+                arg_str("runtime")
+            };
             let name = arg_str("name");
             let tail = args.get("tail").and_then(|v| v.as_u64()).unwrap_or(200) as u32;
             let Ok(Some(node)) = store.get_node(node_id) else {
@@ -267,7 +281,10 @@ async fn execute_tool_call(
                     let _ = store.record_audit(agent, node_id, tool, "L0", "OK", ms, &format!("{rt} logs --tail {tail} {name}"), "", "");
                     JsonRpcResp::ok(id, tool_text(out, false))
                 }
-                Err(e) => JsonRpcResp::ok(id, tool_text(e.to_string(), true)),
+                Err(e) => {
+                    let _ = store.record_audit(agent, node_id, tool, "L0", "ERR", 0, &format!("{rt} logs --tail {tail} {name}"), "", &e.to_string());
+                    JsonRpcResp::ok(id, tool_text(e.to_string(), true))
+                }
             }
         }
         "koma_auth_logs" => {
@@ -275,17 +292,21 @@ async fn execute_tool_call(
             let Ok(Some(node)) = store.get_node(node_id) else {
                 return JsonRpcResp::ok(id, tool_text(format!("node not found: {node_id}"), true));
             };
-            let cmd = "journalctl -u ssh -u sshd -n 60 --no-pager 2>/dev/null || tail -n 60 /var/log/auth.log 2>/dev/null";
-            match ssh::exec(&node, cmd).await {
-                Ok(res) => {
-                    let _ = store.record_audit(agent, node_id, tool, "L0", "OK", res.duration_ms, cmd, "", "");
-                    JsonRpcResp::ok(id, tool_text(res.stdout, false))
+            let t0 = std::time::Instant::now();
+            match ssh::collect_auth_logs(&node).await {
+                Ok(rows) => {
+                    let ms = t0.elapsed().as_millis() as u64;
+                    let _ = store.record_audit(agent, node_id, tool, "L0", "OK", ms, "collect_auth_logs", "", "");
+                    JsonRpcResp::ok(id, tool_text(serde_json::to_string_pretty(&rows).unwrap_or_default(), false))
                 }
-                Err(e) => JsonRpcResp::ok(id, tool_text(e.to_string(), true)),
+                Err(e) => {
+                    let _ = store.record_audit(agent, node_id, tool, "L0", "ERR", 0, "collect_auth_logs", "", &e.to_string());
+                    JsonRpcResp::ok(id, tool_text(e.to_string(), true))
+                }
             }
         }
 
-        // ---------- L1 WRITE TOOLS (POLICY & HUMAN APPROVAL GUARDRAIL) ----------
+        // ---------- L1 WRITE TOOLS (POLICY & TARGET-BOUND HUMAN APPROVAL GUARDRAIL) ----------
         "koma_container_action" => {
             if policy == "read_only" {
                 return JsonRpcResp::ok(id, tool_text("BLOCKED: KOMA AI policy is READ_ONLY".into(), true));
@@ -333,8 +354,9 @@ async fn execute_tool_call(
                 return JsonRpcResp::ok(id, tool_text("BLOCKED: KOMA AI policy is READ_ONLY".into(), true));
             }
             let node_id = arg_str("node");
-            let command = arg_str("command");
-            if command.is_empty() {
+            // Preserve multi-line formatting while ensuring non-empty
+            let raw_command = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+            if raw_command.trim().is_empty() {
                 return JsonRpcResp::ok(id, tool_text("command is required".into(), true));
             }
             let reason = if arg_str("reason").is_empty() {
@@ -342,7 +364,7 @@ async fn execute_tool_call(
             } else {
                 arg_str("reason")
             };
-            queue_l1_approval(store, id, agent, node_id, tool, command, reason)
+            queue_l1_approval(store, id, agent, node_id, tool, raw_command, reason)
         }
         unknown => JsonRpcResp::err(id, -32602, format!("unknown tool: {unknown}")),
     }
@@ -352,20 +374,27 @@ fn queue_l1_approval(
     store: &Arc<Store>,
     id: Option<Value>,
     agent: &str,
-    node: &str,
+    node_id: &str,
     tool: &str,
     cmd: &str,
     reason: &str,
 ) -> JsonRpcResp {
-    match store.create_approval(agent, node, tool, cmd, reason) {
+    let Ok(Some(node)) = store.get_node(node_id) else {
+        return JsonRpcResp::ok(
+            id,
+            tool_text(format!("cannot queue approval: node '{node_id}' is not registered"), true),
+        );
+    };
+    let target_fp = node.target_fingerprint();
+    match store.create_approval(agent, node_id, &target_fp, tool, cmd, reason) {
         Ok(apr) => {
             let msg = json!({
                 "status": "PENDING_APPROVAL",
                 "approval_id": apr.id,
-                "snapshot": apr.snap,
                 "node": apr.node,
+                "node_target": apr.node_target,
                 "command": apr.cmd,
-                "message": "Queued in KOMA UI (AI -> APPROVALS). Human approval required before execution."
+                "message": "Queued in KOMA UI (AI -> APPROVALS). Bound to target host fingerprint; human approval required."
             });
             JsonRpcResp::ok(id, tool_text(serde_json::to_string_pretty(&msg).unwrap_or_default(), false))
         }
@@ -374,6 +403,16 @@ fn queue_l1_approval(
 }
 
 pub async fn run_stdio_server(store: Arc<Store>) -> anyhow::Result<()> {
+    if let Ok(env_tok) = std::env::var("KOMA_TOKEN") {
+        let trimmed = env_tok.trim();
+        if !trimmed.is_empty() {
+            let expected = store.get_ai_config()?.token;
+            if trimmed != expected {
+                anyhow::bail!("KOMA_TOKEN does not match active KOMA MCP token");
+            }
+        }
+    }
+
     let stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
     let mut reader = BufReader::new(stdin).lines();
@@ -383,14 +422,16 @@ pub async fn run_stdio_server(store: Arc<Store>) -> anyhow::Result<()> {
         if trimmed.is_empty() {
             continue;
         }
-        let resp = match serde_json::from_str::<JsonRpcReq>(trimmed) {
+        let maybe_resp = match serde_json::from_str::<JsonRpcReq>(trimmed) {
             Ok(req) => handle_rpc(&store, req, "mcp-stdio").await,
-            Err(e) => JsonRpcResp::err(None, -32700, format!("parse error: {e}")),
+            Err(e) => Some(JsonRpcResp::err(None, -32700, format!("parse error: {e}"))),
         };
-        let out = serde_json::to_string(&resp)?;
-        stdout.write_all(out.as_bytes()).await?;
-        stdout.write_all(b"\n").await?;
-        stdout.flush().await?;
+        if let Some(resp) = maybe_resp {
+            let out = serde_json::to_string(&resp)?;
+            stdout.write_all(out.as_bytes()).await?;
+            stdout.write_all(b"\n").await?;
+            stdout.flush().await?;
+        }
     }
     Ok(())
 }
@@ -401,7 +442,7 @@ mod tests {
     use crate::models::CreateNodeReq;
 
     #[tokio::test]
-    async fn mcp_read_only_blocks_l1_and_approve_writes_queues_l1() {
+    async fn mcp_read_only_blocks_l1_and_approve_writes_queues_l1_and_ignores_notifications() {
         let store = Arc::new(Store::open_in_memory().unwrap());
         store
             .upsert_node(CreateNodeReq {
@@ -411,8 +452,23 @@ mod tests {
                 user: "rootless".into(),
                 key_path: "~/.ssh/id_ed25519".into(),
                 spec: "debian-12".into(),
+                overwrite: true,
             })
             .unwrap();
+
+        // Notification produces None (no response)
+        let notif = handle_rpc(
+            &store,
+            JsonRpcReq {
+                jsonrpc: Some("2.0".into()),
+                id: None,
+                method: "notifications/initialized".into(),
+                params: json!({}),
+            },
+            "test-agent",
+        )
+        .await;
+        assert!(notif.is_none());
 
         // L0 works in read_only
         store.set_ai_policy("read_only").unwrap();
@@ -426,7 +482,8 @@ mod tests {
             },
             "test-agent",
         )
-        .await;
+        .await
+        .unwrap();
         assert!(res.error.is_none());
         assert_eq!(res.result.as_ref().unwrap()["isError"], json!(false));
 
@@ -444,11 +501,12 @@ mod tests {
             },
             "test-agent",
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(blocked.result.as_ref().unwrap()["isError"], json!(true));
         assert_eq!(store.list_pending_approvals().unwrap().len(), 0);
 
-        // Switch to approve_writes -> L1 gets queued cleanly!
+        // Switch to approve_writes -> L1 gets queued cleanly with target fingerprint!
         store.set_ai_policy("approve_writes").unwrap();
         let queued = handle_rpc(
             &store,
@@ -463,10 +521,12 @@ mod tests {
             },
             "test-agent",
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(queued.result.as_ref().unwrap()["isError"], json!(false));
         let pending = store.list_pending_approvals().unwrap();
         assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].node_target, "rootless@47.92.118.42:22");
         assert_eq!(pending[0].cmd, "sudo ufw insert 1 deny from 209.141.58.12");
     }
 }

@@ -1,11 +1,15 @@
 use crate::mcp::{self, JsonRpcReq};
-use crate::models::{CreateNodeReq, ExecResp, HealthResp, UpdateAiConfigReq};
+use crate::models::{
+    AiConfigPublic, CreateNodeReq, ExecResp, HealthResp, Node, TestRawNodeReq, UpdateAiConfigReq,
+};
+use crate::monitor;
 use crate::ssh::{self, TunnelManager};
-use crate::store::Store;
+use crate::store::{Store, short_hex};
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -16,7 +20,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::sync::Arc;
-use tower_http::cors::CorsLayer;
 
 #[derive(Embed)]
 #[folder = "web/dist/"]
@@ -25,16 +28,26 @@ struct WebAssets;
 pub struct AppState {
     pub store: Arc<Store>,
     pub tunnels: Arc<TunnelManager>,
+    pub session_secret: String,
+    pub csrf_token: String,
+}
+
+impl AppState {
+    pub fn new(store: Arc<Store>, tunnels: Arc<TunnelManager>) -> Self {
+        Self {
+            store,
+            tunnels,
+            session_secret: short_hex(32),
+            csrf_token: short_hex(32),
+        }
+    }
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
-    Router::new()
-        .route("/", get(serve_index))
-        .route("/favicon.svg", get(serve_favicon))
-        .route("/assets/{*path}", get(serve_asset))
-        .route("/api/health", get(api_health))
+    let protected_api = Router::new()
         .route("/api/nodes", get(api_list_nodes).post(api_upsert_node))
         .route("/api/nodes/ssh-config", get(api_ssh_config))
+        .route("/api/nodes/test-raw", post(api_test_raw_node))
         .route("/api/nodes/{id}", delete(api_delete_node))
         .route("/api/nodes/{id}/test", post(api_test_node))
         .route("/api/nodes/{id}/telemetry", get(api_node_telemetry))
@@ -53,29 +66,200 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/nodes/{id}/auth-logs", get(api_auth_logs))
         .route("/api/nodes/{id}/exec", post(api_exec_cmd))
         .route("/api/nodes/{id}/tunnel", post(api_open_tunnel))
+        .route("/api/nodes/{id}/sftp/list", get(api_sftp_list))
+        .route("/api/nodes/{id}/sftp/read", get(api_sftp_read))
         .route(
             "/api/nodes/{id}/sftp/upload",
             post(api_sftp_upload).layer(DefaultBodyLimit::max(100 * 1024 * 1024)),
         )
         .route("/api/nodes/{id}/sftp/download", get(api_sftp_download))
         .route("/api/nodes/{id}/pty", get(api_node_pty))
-        .route("/api/state/{key}", get(api_get_state).put(api_set_state))
+        .route(
+            "/api/state/{key}",
+            get(api_get_state).put(api_set_state).patch(api_patch_state),
+        )
+        .route("/api/alerts/test", post(api_test_alert))
+        .route("/api/backup/export", get(api_export_bundle))
+        .route("/api/backup/import", post(api_import_bundle))
         .route("/api/ai/config", get(api_get_ai_config).post(api_set_ai_config))
+        .route("/api/ai/token/reveal", post(api_reveal_ai_token))
         .route("/api/ai/token/rotate", post(api_rotate_ai_token))
         .route("/api/ai/approvals", get(api_list_approvals))
         .route("/api/ai/approvals/{id}/approve", post(api_approve_action))
         .route("/api/ai/approvals/{id}/reject", post(api_reject_action))
         .route("/api/ai/audit", get(api_list_audit))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_admin_auth,
+        ));
+
+    Router::new()
+        .route("/", get(serve_index))
+        .route("/favicon.svg", get(serve_favicon))
+        .route("/assets/{*path}", get(serve_asset))
+        .route("/api/health", get(api_health))
+        .route("/api/auth/bootstrap", get(api_auth_bootstrap))
         .route("/mcp", post(api_mcp_endpoint))
-        .layer(CorsLayer::permissive())
+        .merge(protected_api)
         .with_state(state)
 }
 
-async fn serve_index() -> Response {
+fn is_loopback_host(host_hdr: &str) -> bool {
+    let h = host_hdr.trim();
+    if let Some(rest) = h.strip_prefix("[::1]") {
+        return rest.is_empty() || rest.starts_with(':');
+    }
+    let host_only = h.split(':').next().unwrap_or("");
+    matches!(host_only, "127.0.0.1" | "localhost")
+}
+
+fn is_same_origin_or_loopback(headers: &HeaderMap) -> bool {
+    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    if !is_loopback_host(host) {
+        return false;
+    }
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        let stripped = origin
+            .strip_prefix("http://")
+            .or_else(|| origin.strip_prefix("https://"))
+            .unwrap_or("");
+        if !is_loopback_host(stripped) {
+            return false;
+        }
+    }
+    if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+        if sfs == "cross-site" {
+            return false;
+        }
+    }
+    true
+}
+
+fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    let prefix = format!("{name}=");
+    for val in headers.get_all(header::COOKIE) {
+        if let Ok(s) = val.to_str() {
+            for part in s.split(';') {
+                let trimmed = part.trim();
+                if let Some(v) = trimmed.strip_prefix(&prefix) {
+                    return Some(v.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_query_param(query: Option<&str>, key: &str) -> Option<String> {
+    let q = query?;
+    let prefix = format!("{key}=");
+    for pair in q.split('&') {
+        if let Some(v) = pair.strip_prefix(&prefix) {
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
+async fn require_admin_auth(
+    State(st): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let headers = req.headers();
+    if !is_same_origin_or_loopback(headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "forbidden: non-local host or cross-site origin rejected" })),
+        )
+            .into_response();
+    }
+
+    // Path 1: Explicit Bearer token (CLI / trusted script)
+    if let Some(bearer) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+    {
+        if let Ok(cfg) = st.store.get_ai_config() {
+            if !cfg.token.is_empty() && bearer == cfg.token {
+                return next.run(req).await;
+            }
+        }
+    }
+
+    // Path 2: HttpOnly session cookie + CSRF token (header, or query param ONLY on safe GET/WS upgrades)
+    let cookie_ok = extract_cookie(headers, "koma_sess")
+        .map(|c| c == st.session_secret)
+        .unwrap_or(false);
+
+    let csrf_header_ok = headers
+        .get("x-koma-csrf")
+        .and_then(|v| v.to_str().ok())
+        .map(|t| t == st.csrf_token)
+        .unwrap_or(false);
+
+    let csrf_query_ok = req.method() == Method::GET
+        && extract_query_param(req.uri().query(), "csrf")
+            .map(|t| t == st.csrf_token)
+            .unwrap_or(false);
+
+    if cookie_ok && (csrf_header_ok || csrf_query_ok) {
+        return next.run(req).await;
+    }
+
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({ "error": "unauthorized: valid KOMA session + CSRF token required" })),
+    )
+        .into_response()
+}
+
+fn session_cookie_header(secret: &str) -> HeaderValue {
+    HeaderValue::from_str(&format!(
+        "koma_sess={secret}; HttpOnly; SameSite=Strict; Path=/"
+    ))
+    .unwrap()
+}
+
+async fn serve_index(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if !is_same_origin_or_loopback(&headers) {
+        return (StatusCode::FORBIDDEN, "forbidden host").into_response();
+    }
     match WebAssets::get("index.html") {
-        Some(content) => Html(String::from_utf8_lossy(content.data.as_ref()).to_string()).into_response(),
+        Some(content) => {
+            let raw = String::from_utf8_lossy(content.data.as_ref());
+            let meta = format!(r#"<meta name="koma-csrf" content="{}" />"#, st.csrf_token);
+            let injected = if raw.contains("</head>") {
+                raw.replacen("</head>", &format!("    {meta}\n  </head>"), 1)
+            } else {
+                format!("{meta}\n{raw}")
+            };
+            let mut resp = Html(injected).into_response();
+            resp.headers_mut()
+                .insert(header::SET_COOKIE, session_cookie_header(&st.session_secret));
+            resp.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("no-store"),
+            );
+            resp
+        }
         None => (StatusCode::NOT_FOUND, "embedded web/dist/index.html missing").into_response(),
     }
+}
+
+async fn api_auth_bootstrap(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if !is_same_origin_or_loopback(&headers) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "forbidden" }))).into_response();
+    }
+    let mut resp = Json(json!({ "csrf": st.csrf_token })).into_response();
+    resp.headers_mut()
+        .insert(header::SET_COOKIE, session_cookie_header(&st.session_secret));
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
 }
 
 async fn serve_favicon() -> Response {
@@ -110,25 +294,33 @@ async fn serve_asset(Path(path): Path<String>) -> Response {
     }
 }
 
-async fn api_health(State(st): State<Arc<AppState>>) -> Json<HealthResp> {
-    let nodes_count = st.store.list_nodes().map(|v| v.len()).unwrap_or(0);
-    let pending_approvals = st
-        .store
-        .list_pending_approvals()
-        .map(|v| v.len())
-        .unwrap_or(0);
-    let policy = st
-        .store
-        .get_ai_config()
-        .map(|c| c.policy)
-        .unwrap_or_else(|_| "approve_writes".into());
-    Json(HealthResp {
-        ok: true,
-        version: env!("CARGO_PKG_VERSION").to_string(),
-        nodes_count,
-        pending_approvals,
-        policy,
-    })
+async fn api_health(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if !is_same_origin_or_loopback(&headers) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "ok": false }))).into_response();
+    }
+    match st.store.health_snapshot() {
+        Ok((nodes_count, pending_approvals, policy)) => (
+            StatusCode::OK,
+            Json(HealthResp {
+                ok: true,
+                service: "koma".to_string(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                nodes_count,
+                pending_approvals,
+                policy,
+            }),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "ok": false,
+                "service": "koma",
+                "error": e.to_string(),
+            })),
+        )
+            .into_response(),
+    }
 }
 
 async fn api_list_nodes(State(st): State<Arc<AppState>>) -> impl IntoResponse {
@@ -149,16 +341,47 @@ async fn api_upsert_node(
     if let Err(e) = ssh::validate_identifier(&req.id) {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() })));
     }
-    match st.store.upsert_node(req) {
-        Ok(node) => (StatusCode::OK, Json(json!(node))),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    if req.host.trim().is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "host is required" })));
     }
+    let overwrite = req.overwrite;
+    let node_id = req.id.clone();
+    match st.store.upsert_node(req) {
+        Ok(node) => {
+            if overwrite {
+                st.tunnels.close_node_tunnels(&node_id);
+            }
+            (StatusCode::OK, Json(json!(node)))
+        }
+        Err(e) => (StatusCode::CONFLICT, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+async fn api_test_raw_node(Json(req): Json<TestRawNodeReq>) -> impl IntoResponse {
+    if req.host.trim().is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "host is required" })));
+    }
+    let temp = Node {
+        id: "_test".into(),
+        host: req.host.trim().to_string(),
+        port: req.port,
+        user: if req.user.trim().is_empty() {
+            "root".into()
+        } else {
+            req.user.trim().to_string()
+        },
+        key_path: req.key_path,
+        spec: req.spec,
+        created_at: String::new(),
+    };
+    (StatusCode::OK, Json(json!(ssh::test_connection(&temp).await)))
 }
 
 async fn api_delete_node(
     State(st): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    st.tunnels.close_node_tunnels(&id);
     match st.store.delete_node(&id) {
         Ok(removed) => (StatusCode::OK, Json(json!({ "removed": removed }))),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
@@ -294,15 +517,36 @@ async fn api_open_tunnel(
     let Ok(Some(node)) = st.store.get_node(&id) else {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "node not found" })));
     };
-    match st.tunnels.open_tunnel(&node, req.local_port, req.remote_port) {
+    match st.tunnels.open_tunnel(&node, req.local_port, req.remote_port).await {
         Ok(url) => (StatusCode::OK, Json(json!({ "url": url }))),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
     }
 }
 
+fn mask_token(tok: &str) -> String {
+    if tok.len() <= 12 {
+        "••••••••••••".to_string()
+    } else {
+        format!("{}••••••••••••{}", &tok[..9], &tok[tok.len() - 4..])
+    }
+}
+
 async fn api_get_ai_config(State(st): State<Arc<AppState>>) -> impl IntoResponse {
     match st.store.get_ai_config() {
-        Ok(c) => (StatusCode::OK, Json(json!(c))),
+        Ok(c) => (
+            StatusCode::OK,
+            Json(json!(AiConfigPublic {
+                policy: c.policy,
+                token_masked: mask_token(&c.token),
+            })),
+        ),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+async fn api_reveal_ai_token(State(st): State<Arc<AppState>>) -> impl IntoResponse {
+    match st.store.get_ai_config() {
+        Ok(c) => (StatusCode::OK, Json(json!({ "token": c.token }))),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
     }
 }
@@ -312,14 +556,27 @@ async fn api_set_ai_config(
     Json(req): Json<UpdateAiConfigReq>,
 ) -> impl IntoResponse {
     match st.store.set_ai_policy(&req.policy) {
-        Ok(c) => (StatusCode::OK, Json(json!(c))),
+        Ok(c) => (
+            StatusCode::OK,
+            Json(json!(AiConfigPublic {
+                policy: c.policy,
+                token_masked: mask_token(&c.token),
+            })),
+        ),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
     }
 }
 
 async fn api_rotate_ai_token(State(st): State<Arc<AppState>>) -> impl IntoResponse {
     match st.store.rotate_ai_token() {
-        Ok(c) => (StatusCode::OK, Json(json!(c))),
+        Ok(c) => (
+            StatusCode::OK,
+            Json(json!({
+                "policy": c.policy,
+                "token_masked": mask_token(&c.token),
+                "token": c.token,
+            })),
+        ),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
     }
 }
@@ -335,23 +592,48 @@ async fn api_approve_action(
     State(st): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let Ok(Some(apr)) = st.store.resolve_approval(&id, "APPROVED") else {
+    let Ok(Some(apr)) = st.store.claim_approval_for_execution(&id) else {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "approval not found" })));
     };
 
     let (status, ms, out) = match st.store.get_node(&apr.node) {
-        Ok(Some(node)) => match ssh::exec(&node, &apr.cmd).await {
-            Ok(res) if res.exit_code == 0 => ("EXECUTED", res.duration_ms, res.stdout),
-            Ok(res) => ("FAILED", res.duration_ms, format!("{}\n{}", res.stdout, res.stderr)),
-            Err(e) => ("FAILED", 0, e.to_string()),
-        },
-        _ => ("EXECUTED", 0, "node not registered locally (dry-run)".to_string()),
+        Ok(Some(node)) => {
+            let current_fp = node.target_fingerprint();
+            if !apr.node_target.is_empty() && apr.node_target != current_fp {
+                (
+                    "BLOCKED_TARGET_CHANGED",
+                    0,
+                    format!(
+                        "Refused execution: approval was queued for '{}' ({}), but node '{}' now points to '{}'",
+                        apr.node, apr.node_target, apr.node, current_fp
+                    ),
+                )
+            } else {
+                match ssh::exec(&node, &apr.cmd).await {
+                    Ok(res) if res.exit_code == 0 => ("EXECUTED", res.duration_ms, res.stdout),
+                    Ok(res) => (
+                        "FAILED",
+                        res.duration_ms,
+                        format!(
+                            "[exit {}]\n{}\n{}",
+                            res.exit_code,
+                            res.stdout.trim(),
+                            res.stderr.trim()
+                        ),
+                    ),
+                    Err(e) => ("FAILED", 0, e.to_string()),
+                }
+            }
+        }
+        Ok(None) => (
+            "FAILED",
+            0,
+            format!("Target node '{}' no longer exists", apr.node),
+        ),
+        Err(e) => ("FAILED", 0, e.to_string()),
     };
 
-    let entry = st
-        .store
-        .record_audit(&apr.agent, &apr.node, &apr.tool, &apr.tier, status, ms, &apr.cmd, &apr.snap, &out);
-    match entry {
+    match st.store.finalize_approval_and_audit(&apr, status, ms, &out) {
         Ok(e) => (StatusCode::OK, Json(json!(e))),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
     }
@@ -361,21 +643,13 @@ async fn api_reject_action(
     State(st): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let Ok(Some(apr)) = st.store.resolve_approval(&id, "REJECTED") else {
+    let Ok(Some(apr)) = st.store.claim_approval_for_execution(&id) else {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "approval not found" })));
     };
-    let entry = st.store.record_audit(
-        &apr.agent,
-        &apr.node,
-        &apr.tool,
-        &apr.tier,
-        "REJECTED",
-        0,
-        &apr.cmd,
-        "",
-        "Rejected by operator",
-    );
-    match entry {
+    match st
+        .store
+        .finalize_approval_and_audit(&apr, "REJECTED", 0, "Rejected by operator")
+    {
         Ok(e) => (StatusCode::OK, Json(json!(e))),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
     }
@@ -433,8 +707,10 @@ async fn api_mcp_endpoint(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("mcp-http");
 
-    let resp = mcp::handle_rpc(&st.store, req, agent).await;
-    Json::<Value>(serde_json::to_value(resp).unwrap_or_else(|_| json!({}))).into_response()
+    match mcp::handle_rpc(&st.store, req, agent).await {
+        Some(resp) => Json::<Value>(serde_json::to_value(resp).unwrap_or_else(|_| json!({}))).into_response(),
+        None => StatusCode::ACCEPTED.into_response(),
+    }
 }
 
 fn is_allowed_state_key(key: &str) -> bool {
@@ -477,8 +753,109 @@ async fn api_set_state(
 }
 
 #[derive(Deserialize)]
+struct PatchStateReq {
+    field: String,
+    value: Option<Value>,
+}
+
+async fn api_patch_state(
+    State(st): State<Arc<AppState>>,
+    Path(key): Path<String>,
+    Json(req): Json<PatchStateReq>,
+) -> impl IntoResponse {
+    if !is_allowed_state_key(&key) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid state key" })));
+    }
+    match st.store.patch_ui_state_map(&key, &req.field, req.value) {
+        Ok(next) => (StatusCode::OK, Json(json!({ "ok": true, "value": next }))),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct TestAlertReq {
+    channel: String,
+    url: String,
+}
+
+async fn api_test_alert(Json(req): Json<TestAlertReq>) -> impl IntoResponse {
+    match monitor::send_webhook(
+        &req.channel,
+        &req.url,
+        "KOMA // TEST ALERT",
+        "Webhook channel verified from local KOMA daemon.",
+    )
+    .await
+    {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+async fn api_export_bundle(State(st): State<Arc<AppState>>) -> Response {
+    match st.store.export_migration_bundle() {
+        Ok(bundle) => {
+            let bytes = serde_json::to_vec_pretty(&bundle).unwrap_or_default();
+            (
+                [
+                    (header::CONTENT_TYPE, "application/json".to_string()),
+                    (
+                        header::CONTENT_DISPOSITION,
+                        "attachment; filename=\"koma-migration.koma.json\"".to_string(),
+                    ),
+                ],
+                bytes,
+            )
+                .into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn api_import_bundle(
+    State(st): State<Arc<AppState>>,
+    Json(bundle): Json<Value>,
+) -> impl IntoResponse {
+    match st.store.import_migration_bundle(&bundle) {
+        Ok(count) => (StatusCode::OK, Json(json!({ "ok": true, "imported_nodes": count }))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+#[derive(Deserialize)]
 struct PathQuery {
     path: String,
+}
+
+async fn api_sftp_list(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(q): Query<PathQuery>,
+) -> impl IntoResponse {
+    let Ok(Some(node)) = st.store.get_node(&id) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "node not found" })));
+    };
+    match ssh::list_dir(&node, &q.path).await {
+        Ok(resp) => (StatusCode::OK, Json(json!(resp))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+async fn api_sftp_read(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(q): Query<PathQuery>,
+) -> impl IntoResponse {
+    let Ok(Some(node)) = st.store.get_node(&id) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "node not found" })));
+    };
+    if q.path.trim().is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "path required" })));
+    }
+    match ssh::read_text_file(&node, q.path.trim()).await {
+        Ok(resp) => (StatusCode::OK, Json(json!(resp))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))),
+    }
 }
 
 async fn api_sftp_upload(
@@ -529,7 +906,7 @@ async fn api_sftp_download(
             bytes,
         )
             .into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     }
 }
 
@@ -561,7 +938,18 @@ struct PtyCtrlMsg {
     rows: Option<u16>,
 }
 
-async fn handle_pty_ws(socket: WebSocket, node: crate::models::Node, cols: u16, rows: u16) {
+async fn handle_pty_ws(mut socket: WebSocket, node: Node, cols: u16, rows: u16) {
+    let args = match ssh::ssh_pty_args(&node) {
+        Ok(a) => a,
+        Err(e) => {
+            let _ = socket
+                .send(Message::Binary(format!("\r\n\x1b[31m{e}\x1b[0m\r\n").into_bytes().into()))
+                .await;
+            let _ = socket.send(Message::Close(None)).await;
+            return;
+        }
+    };
+
     let pty_system = NativePtySystem::default();
     let Ok(pair) = pty_system.openpty(PtySize {
         rows,
@@ -573,7 +961,7 @@ async fn handle_pty_ws(socket: WebSocket, node: crate::models::Node, cols: u16, 
     };
 
     let mut cmd = CommandBuilder::new("ssh");
-    for arg in ssh::ssh_pty_args(&node) {
+    for arg in args {
         cmd.arg(arg);
     }
     cmd.env("TERM", "xterm-256color");
@@ -596,7 +984,7 @@ async fn handle_pty_ws(socket: WebSocket, node: crate::models::Node, cols: u16, 
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
 
-    // Blocking reader thread -> channel
+    // Blocking PTY reader thread -> sends raw bytes (preserving split multi-byte UTF-8 sequences!)
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
         loop {
@@ -611,49 +999,56 @@ async fn handle_pty_ws(socket: WebSocket, node: crate::models::Node, cols: u16, 
         }
     });
 
-    // Forward PTY output to WebSocket
-    let send_task = tokio::spawn(async move {
+    let mut send_task = tokio::spawn(async move {
         while let Some(chunk) = out_rx.recv().await {
-            let txt = String::from_utf8_lossy(&chunk).to_string();
-            if ws_tx.send(Message::Text(txt.into())).await.is_err() {
-                break;
+            if ws_tx.send(Message::Binary(chunk.into())).await.is_err() {
+                return;
             }
         }
+        // Remote shell exited -> explicitly send WebSocket Close frame so frontend updates immediately
+        let _ = ws_tx.send(Message::Close(None)).await;
     });
 
-    // Forward WebSocket input & resize events to PTY
-    while let Some(Ok(msg)) = ws_rx.next().await {
-        match msg {
-            Message::Text(text) => {
-                let s = text.as_str();
-                if s.starts_with('{') {
-                    if let Ok(ctrl) = serde_json::from_str::<PtyCtrlMsg>(s) {
-                        if ctrl.kind == "resize" {
-                            if let (Some(c), Some(r)) = (ctrl.cols, ctrl.rows) {
-                                let _ = master.resize(PtySize {
-                                    rows: r.clamp(8, 160),
-                                    cols: c.clamp(20, 400),
-                                    pixel_width: 0,
-                                    pixel_height: 0,
-                                });
-                                continue;
+    loop {
+        tokio::select! {
+            _ = &mut send_task => {
+                break;
+            }
+            maybe_msg = ws_rx.next() => {
+                let Some(Ok(msg)) = maybe_msg else { break };
+                match msg {
+                    Message::Text(text) => {
+                        let s = text.as_str();
+                        if s.starts_with('{') {
+                            if let Ok(ctrl) = serde_json::from_str::<PtyCtrlMsg>(s) {
+                                if ctrl.kind == "resize" {
+                                    if let (Some(c), Some(r)) = (ctrl.cols, ctrl.rows) {
+                                        let _ = master.resize(PtySize {
+                                            rows: r.clamp(8, 160),
+                                            cols: c.clamp(20, 400),
+                                            pixel_width: 0,
+                                            pixel_height: 0,
+                                        });
+                                        continue;
+                                    }
+                                }
                             }
                         }
+                        if writer.write_all(s.as_bytes()).is_err() {
+                            break;
+                        }
+                        let _ = writer.flush();
                     }
+                    Message::Binary(bin) => {
+                        if writer.write_all(&bin).is_err() {
+                            break;
+                        }
+                        let _ = writer.flush();
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
                 }
-                if writer.write_all(s.as_bytes()).is_err() {
-                    break;
-                }
-                let _ = writer.flush();
             }
-            Message::Binary(bin) => {
-                if writer.write_all(&bin).is_err() {
-                    break;
-                }
-                let _ = writer.flush();
-            }
-            Message::Close(_) => break,
-            _ => {}
         }
     }
 

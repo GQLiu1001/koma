@@ -11,9 +11,30 @@ pub struct Node {
     pub created_at: String,
 }
 
+impl Node {
+    pub fn target_fingerprint(&self) -> String {
+        format!("{}@{}:{}", self.user, self.host, self.port)
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct CreateNodeReq {
     pub id: String,
+    pub host: String,
+    #[serde(default = "default_ssh_port")]
+    pub port: u16,
+    #[serde(default = "default_ssh_user")]
+    pub user: String,
+    #[serde(default = "default_key_path")]
+    pub key_path: String,
+    #[serde(default)]
+    pub spec: String,
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TestRawNodeReq {
     pub host: String,
     #[serde(default = "default_ssh_port")]
     pub port: u16,
@@ -126,9 +147,41 @@ pub struct ContainerInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SftpEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+    pub link_target: String,
+    pub perm: String,
+    pub size_bytes: u64,
+    pub size_human: String,
+    pub modified: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SftpListResp {
+    pub cwd: String,
+    pub entries: Vec<SftpEntry>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SftpReadResp {
+    pub path: String,
+    pub content: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiConfig {
     pub policy: String, // "read_only" | "approve_writes" | "disabled"
     pub token: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiConfigPublic {
+    pub policy: String,
+    pub token_masked: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -141,6 +194,7 @@ pub struct AiApproval {
     pub id: String,
     pub agent: String,
     pub node: String,
+    pub node_target: String,
     pub tool: String,
     pub tier: String,
     pub cmd: String,
@@ -168,6 +222,7 @@ pub struct AiAuditEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HealthResp {
     pub ok: bool,
+    pub service: String,
     pub version: String,
     pub nodes_count: usize,
     pub pending_approvals: usize,

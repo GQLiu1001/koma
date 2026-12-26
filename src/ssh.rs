@@ -1,10 +1,20 @@
-use crate::models::{AuthLogRow, ContainerInfo, DaemonRow, Node, NodeTelemetry, NodeTestResult, ProcRow, SshConfigHost};
-use anyhow::{Context, Result, bail};
+use crate::models::{
+    AuthLogRow, ContainerInfo, DaemonRow, Node, NodeTelemetry, NodeTestResult, ProcRow, SftpEntry,
+    SftpListResp, SftpReadResp, SshConfigHost,
+};
+use anyhow::{Context, Result, anyhow, bail};
+use rand::Rng;
 use std::collections::HashMap;
+use std::net::TcpListener;
 use std::path::PathBuf;
-use std::sync::Mutex;
-use std::time::Instant;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::process::{Child, Command};
+
+const MAX_EXEC_OUTPUT_BYTES: usize = 8 * 1024 * 1024; // 8 MiB
+const MAX_EDIT_FILE_BYTES: u64 = 1024 * 1024; // 1 MiB inline text edit safety cap
+const MAX_DOWNLOAD_FILE_BYTES: u64 = 100 * 1024 * 1024; // 100 MiB download cap
+const MAX_DIR_ENTRIES: usize = 2000;
 
 #[derive(Debug, Clone)]
 pub struct SshExecResult {
@@ -14,8 +24,15 @@ pub struct SshExecResult {
     pub duration_ms: u64,
 }
 
+struct TunnelSlot {
+    node_target: String,
+    local_port: u16,
+    child: Child,
+}
+
 pub struct TunnelManager {
-    active: Mutex<HashMap<String, Child>>,
+    // key: "{node_id}:{remote_port}"
+    active: Mutex<HashMap<String, TunnelSlot>>,
 }
 
 impl TunnelManager {
@@ -25,25 +42,102 @@ impl TunnelManager {
         }
     }
 
-    pub fn open_tunnel(&self, node: &Node, local_port: u16, remote_port: u16) -> Result<String> {
-        let key = format!("{}:{}:{}", node.id, local_port, remote_port);
-        let mut map = self.active.lock().unwrap();
-        if let Some(child) = map.get_mut(&key) {
-            if child.try_wait()?.is_none() {
-                return Ok(format!("http://127.0.0.1:{local_port}"));
+    pub async fn open_tunnel(&self, node: &Node, preferred_local: u16, remote_port: u16) -> Result<String> {
+        let key = format!("{}:{}", node.id, remote_port);
+        let target_fp = node.target_fingerprint();
+
+        // Check existing live tunnel for this exact node + target fingerprint
+        let existing_port = {
+            let mut map = self.active.lock().unwrap();
+            if let Some(slot) = map.get_mut(&key) {
+                if slot.node_target == target_fp && slot.child.try_wait()?.is_none() {
+                    Some(slot.local_port)
+                } else {
+                    let _ = slot.child.start_kill();
+                    map.remove(&key);
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some(port) = existing_port {
+            if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+                return Ok(format!("http://127.0.0.1:{port}"));
+            }
+            let mut map = self.active.lock().unwrap();
+            if let Some(mut old) = map.remove(&key) {
+                let _ = old.child.start_kill();
             }
         }
 
-        let mut cmd = base_ssh_command(node);
-        cmd.arg("-N")
+        // Pick preferred_local ONLY if it is currently free on 127.0.0.1; otherwise allocate ephemeral port
+        let chosen_port = if preferred_local >= 1024
+            && TcpListener::bind(("127.0.0.1", preferred_local)).is_ok()
+        {
+            preferred_local
+        } else {
+            let listener =
+                TcpListener::bind(("127.0.0.1", 0)).context("failed to allocate free local tunnel port")?;
+            listener.local_addr()?.port()
+        };
+
+        let mut cmd = build_ssh_command(node)?;
+        cmd.kill_on_drop(false)
+            .arg("-N")
+            .arg("-o")
+            .arg("ControlMaster=no")
+            .arg("-o")
+            .arg("ControlPath=none")
             .arg("-o")
             .arg("ExitOnForwardFailure=yes")
             .arg("-L")
-            .arg(format!("127.0.0.1:{local_port}:127.0.0.1:{remote_port}"))
-            .arg(format!("{}@{}", node.user, node.host));
-        let child = cmd.spawn().context("failed to spawn ssh tunnel")?;
-        map.insert(key, child);
-        Ok(format!("http://127.0.0.1:{local_port}"))
+            .arg(format!("127.0.0.1:{chosen_port}:127.0.0.1:{remote_port}"))
+            .arg(ssh_destination(node))
+            .stderr(std::process::Stdio::piped());
+
+        let mut child = cmd.spawn().context("failed to spawn ssh tunnel")?;
+
+        // Wait up to 3.0s until chosen_port actually accepts TCP connections or ssh exits
+        let mut bound = false;
+        for _ in 0..30 {
+            if let Some(status) = child.try_wait()? {
+                bail!("SSH tunnel exited immediately ({status})");
+            }
+            if tokio::net::TcpStream::connect(("127.0.0.1", chosen_port)).await.is_ok() {
+                bound = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        if !bound {
+            let _ = child.kill().await;
+            bail!("timed out waiting for local SSH tunnel port {chosen_port} to bind");
+        }
+
+        let mut map = self.active.lock().unwrap();
+        map.insert(
+            key,
+            TunnelSlot {
+                node_target: target_fp,
+                local_port: chosen_port,
+                child,
+            },
+        );
+        Ok(format!("http://127.0.0.1:{chosen_port}"))
+    }
+
+    pub fn close_node_tunnels(&self, node_id: &str) {
+        let prefix = format!("{node_id}:");
+        let mut map = self.active.lock().unwrap();
+        let keys: Vec<String> = map.keys().filter(|k| k.starts_with(&prefix)).cloned().collect();
+        for k in keys {
+            if let Some(mut slot) = map.remove(&k) {
+                let _ = slot.child.start_kill();
+            }
+        }
     }
 }
 
@@ -80,10 +174,15 @@ fn control_dir() -> PathBuf {
         .join(".koma")
         .join("ctl");
     let _ = std::fs::create_dir_all(&dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
     dir
 }
 
-fn expand_tilde(path: &str) -> String {
+pub fn expand_tilde(path: &str) -> String {
     if let Some(rest) = path.strip_prefix("~/") {
         if let Some(home) = dirs::home_dir() {
             return home.join(rest).to_string_lossy().to_string();
@@ -92,32 +191,19 @@ fn expand_tilde(path: &str) -> String {
     path.to_string()
 }
 
-fn base_ssh_command(node: &Node) -> Command {
-    let ctl = control_dir().join("%C");
-    let mut cmd = Command::new("ssh");
-    cmd.arg("-o")
-        .arg("BatchMode=yes")
-        .arg("-o")
-        .arg("ConnectTimeout=5")
-        .arg("-o")
-        .arg("StrictHostKeyChecking=accept-new")
-        .arg("-o")
-        .arg("ControlMaster=auto")
-        .arg("-o")
-        .arg("ControlPersist=120s")
-        .arg("-o")
-        .arg(format!("ControlPath={}", ctl.display()))
-        .arg("-p")
-        .arg(node.port.to_string());
-
-    let key = expand_tilde(node.key_path.trim());
-    if !key.is_empty() && std::path::Path::new(&key).exists() {
-        cmd.arg("-i").arg(key);
-    }
-    cmd
+fn ssh_config_alias(node: &Node) -> Option<&str> {
+    node.spec.strip_prefix("ssh-config:").map(str::trim).filter(|s| !s.is_empty())
 }
 
-pub fn ssh_pty_args(node: &Node) -> Vec<String> {
+fn ssh_destination(node: &Node) -> String {
+    if let Some(alias) = ssh_config_alias(node) {
+        alias.to_string()
+    } else {
+        format!("{}@{}", node.user, node.host)
+    }
+}
+
+pub fn ssh_pty_args(node: &Node) -> Result<Vec<String>> {
     let ctl = control_dir().join("%C");
     let mut args = vec![
         "-tt".to_string(),
@@ -133,37 +219,319 @@ pub fn ssh_pty_args(node: &Node) -> Vec<String> {
         "ControlPersist=120s".to_string(),
         "-o".to_string(),
         format!("ControlPath={}", ctl.display()),
-        "-p".to_string(),
-        node.port.to_string(),
     ];
-    let key = expand_tilde(node.key_path.trim());
-    if !key.is_empty() && std::path::Path::new(&key).exists() {
+
+    if ssh_config_alias(node).is_none() {
+        args.push("-p".to_string());
+        args.push(node.port.to_string());
+    }
+
+    let raw_key = node.key_path.trim();
+    if !raw_key.is_empty() && raw_key != "agent" {
+        let key = expand_tilde(raw_key);
+        if !std::path::Path::new(&key).exists() {
+            bail!("SSH identity file not found: {raw_key}");
+        }
         args.push("-i".to_string());
         args.push(key);
+        args.push("-o".to_string());
+        args.push("IdentitiesOnly=yes".to_string());
     }
-    args.push(format!("{}@{}", node.user, node.host));
-    args
+
+    args.push(ssh_destination(node));
+    Ok(args)
 }
 
-fn shell_escape(s: &str) -> String {
+fn build_ssh_command(node: &Node) -> Result<Command> {
+    let ctl = control_dir().join("%C");
+    let mut cmd = Command::new("ssh");
+    cmd.kill_on_drop(true)
+        .arg("-o")
+        .arg("BatchMode=yes")
+        .arg("-o")
+        .arg("ConnectTimeout=6")
+        .arg("-o")
+        .arg("ServerAliveInterval=15")
+        .arg("-o")
+        .arg("ServerAliveCountMax=2")
+        .arg("-o")
+        .arg("StrictHostKeyChecking=accept-new")
+        .arg("-o")
+        .arg("ControlMaster=auto")
+        .arg("-o")
+        .arg("ControlPersist=120s")
+        .arg("-o")
+        .arg(format!("ControlPath={}", ctl.display()));
+
+    if ssh_config_alias(node).is_none() {
+        cmd.arg("-p").arg(node.port.to_string());
+    }
+
+    let raw_key = node.key_path.trim();
+    if !raw_key.is_empty() && raw_key != "agent" {
+        let key = expand_tilde(raw_key);
+        if !std::path::Path::new(&key).exists() {
+            bail!("SSH identity file not found: {raw_key}");
+        }
+        cmd.arg("-i").arg(key).arg("-o").arg("IdentitiesOnly=yes");
+    }
+    Ok(cmd)
+}
+
+pub fn shell_escape(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+pub async fn exec(node: &Node, remote_cmd: &str) -> Result<SshExecResult> {
+    let timeout = if remote_cmd.contains("apt-get install")
+        || remote_cmd.contains("get.docker.com")
+        || remote_cmd.contains(" pull ")
+        || remote_cmd.contains(" run ")
+    {
+        300
+    } else {
+        45
+    };
+    exec_with_timeout(node, remote_cmd, timeout).await
+}
+
+pub async fn exec_with_timeout(node: &Node, remote_cmd: &str, timeout_secs: u64) -> Result<SshExecResult> {
+    let start = Instant::now();
+    let mut cmd = build_ssh_command(node)?;
+    cmd.arg(ssh_destination(node)).arg(remote_cmd);
+
+    let output = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
+        .await
+        .map_err(|_| anyhow!("SSH command timed out after {timeout_secs}s"))?
+        .context("failed to invoke ssh binary")?;
+
+    let duration_ms = start.elapsed().as_millis() as u64;
+    let out_slice = &output.stdout[..output.stdout.len().min(MAX_EXEC_OUTPUT_BYTES)];
+    let err_slice = &output.stderr[..output.stderr.len().min(MAX_EXEC_OUTPUT_BYTES)];
+    Ok(SshExecResult {
+        stdout: String::from_utf8_lossy(out_slice).to_string(),
+        stderr: String::from_utf8_lossy(err_slice).to_string(),
+        exit_code: output.status.code().unwrap_or(-1),
+        duration_ms,
+    })
+}
+
+pub async fn list_dir(node: &Node, dir: &str) -> Result<SftpListResp> {
+    let clean = if dir.trim().is_empty() { "/" } else { dir.trim() };
+    let escaped = shell_escape(clean);
+    let py_script = format!(
+        r#"python3 - {escaped} << 'PY'
+import os, stat, sys, time
+root = sys.argv[1]
+if not os.path.isdir(root):
+    sys.stderr.write(f"Not a directory: {{root}}\n")
+    sys.exit(2)
+names = sorted(os.listdir(root))
+trunc = 1 if len(names) > {MAX_DIR_ENTRIES} else 0
+sys.stdout.write(f"CWD:{{os.path.abspath(root)}}\tTRUNC:{{trunc}}\n")
+for name in names[:{MAX_DIR_ENTRIES}]:
+    full = os.path.join(root, name)
+    try:
+        lst = os.lstat(full)
+        mode = stat.filemode(lst.st_mode)
+        is_link = stat.S_ISLNK(lst.st_mode)
+        target = os.readlink(full) if is_link else ""
+        is_dir = os.path.isdir(full)
+        sz = lst.st_size
+        mt = time.strftime("%Y-%m-%d %H:%M", time.localtime(lst.st_mtime))
+    except Exception:
+        mode, is_link, target, is_dir, sz, mt = "??????????", False, "", False, 0, "—"
+    rec = "\x1f".join([name, "1" if is_dir else "0", "1" if is_link else "0", target, mode, str(sz), mt])
+    sys.stdout.write(rec + "\x00")
+PY"#
+    );
+
+    let res = exec(node, &py_script).await?;
+    if res.exit_code != 0 {
+        // Fallback when python3 is absent: GNU find -printf with NUL records
+        return list_dir_fallback(node, clean).await;
+    }
+
+    parse_nul_dir_output(clean, &res.stdout)
+}
+
+async fn list_dir_fallback(node: &Node, clean: &str) -> Result<SftpListResp> {
+    let esc = shell_escape(clean);
+    let cmd = format!(
+        "cd {esc} && printf 'CWD:%s\\tTRUNC:0\\n' \"$(pwd)\" && find . -maxdepth 1 -mindepth 1 -printf '%f\\x1f%y\\x1f%M\\x1f%s\\x1f%TY-%Tm-%Td %TH:%TM\\x1f%l\\x00'"
+    );
+    let res = exec(node, &cmd).await?;
+    if res.exit_code != 0 {
+        bail!("{}", res.stderr.trim());
+    }
+    let mut header_split = res.stdout.splitn(2, '\n');
+    let head = header_split.next().unwrap_or("");
+    let body = header_split.next().unwrap_or("");
+    let cwd = head
+        .split('\t')
+        .next()
+        .and_then(|s| s.strip_prefix("CWD:"))
+        .unwrap_or(clean)
+        .to_string();
+
+    let mut entries = Vec::new();
+    let mut total = 0usize;
+    for rec in body.split('\0') {
+        if rec.is_empty() {
+            continue;
+        }
+        total += 1;
+        if entries.len() >= MAX_DIR_ENTRIES {
+            continue;
+        }
+        let cols: Vec<&str> = rec.split('\x1f').collect();
+        if cols.len() >= 6 {
+            let ftype = cols[1];
+            let size_bytes = cols[3].parse::<u64>().unwrap_or(0);
+            entries.push(SftpEntry {
+                name: cols[0].to_string(),
+                is_dir: ftype == "d",
+                is_symlink: ftype == "l",
+                link_target: cols[5].to_string(),
+                perm: cols[2].to_string(),
+                size_bytes,
+                size_human: human_bytes(size_bytes),
+                modified: cols[4].to_string(),
+            });
+        }
+    }
+    entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+    Ok(SftpListResp {
+        cwd,
+        entries,
+        truncated: total > MAX_DIR_ENTRIES,
+    })
+}
+
+fn parse_nul_dir_output(default_cwd: &str, raw: &str) -> Result<SftpListResp> {
+    let mut parts = raw.splitn(2, '\n');
+    let header = parts.next().unwrap_or("");
+    let body = parts.next().unwrap_or("");
+
+    let mut cwd = default_cwd.to_string();
+    let mut truncated = false;
+    for kv in header.split('\t') {
+        if let Some(c) = kv.strip_prefix("CWD:") {
+            cwd = c.to_string();
+        } else if let Some(t) = kv.strip_prefix("TRUNC:") {
+            truncated = t.trim() == "1";
+        }
+    }
+
+    let mut entries = Vec::new();
+    for rec in body.split('\0') {
+        if rec.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = rec.split('\x1f').collect();
+        if cols.len() >= 7 {
+            let size_bytes = cols[5].parse::<u64>().unwrap_or(0);
+            entries.push(SftpEntry {
+                name: cols[0].to_string(),
+                is_dir: cols[1] == "1",
+                is_symlink: cols[2] == "1",
+                link_target: cols[3].to_string(),
+                perm: cols[4].to_string(),
+                size_bytes,
+                size_human: human_bytes(size_bytes),
+                modified: cols[6].to_string(),
+            });
+        }
+    }
+    entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+    Ok(SftpListResp {
+        cwd,
+        entries,
+        truncated,
+    })
+}
+
+fn human_bytes(b: u64) -> String {
+    if b < 1024 {
+        format!("{b}B")
+    } else if b < 1024 * 1024 {
+        format!("{:.1}K", b as f64 / 1024.0)
+    } else if b < 1024 * 1024 * 1024 {
+        format!("{:.1}M", b as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.2}G", b as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+pub async fn read_text_file(node: &Node, remote_path: &str) -> Result<SftpReadResp> {
+    let esc = shell_escape(remote_path);
+    let check_cmd = format!(
+        "if [ ! -e {esc} ]; then echo 'ERR:NOT_FOUND'; exit 2; fi; if [ -d {esc} ]; then echo 'ERR:IS_DIR'; exit 3; fi; if [ ! -r {esc} ]; then echo 'ERR:NO_READ'; exit 4; fi; wc -c < {esc}"
+    );
+    let stat_res = exec(node, &check_cmd).await?;
+    if stat_res.exit_code != 0 {
+        let msg = stat_res.stdout.trim();
+        bail!(
+            "{}",
+            if msg.is_empty() {
+                stat_res.stderr.trim()
+            } else {
+                msg
+            }
+        );
+    }
+    let size_bytes: u64 = stat_res.stdout.trim().parse().unwrap_or(0);
+    if size_bytes > MAX_EDIT_FILE_BYTES {
+        bail!(
+            "File is {} ({} bytes), exceeding 1 MiB online editor limit — download to edit locally so it is never truncated",
+            human_bytes(size_bytes),
+            size_bytes
+        );
+    }
+
+    let bytes = download_file(node, remote_path).await?;
+    if bytes.contains(&0) {
+        bail!("Binary file detected — online text editing refused to prevent corruption");
+    }
+    let content = String::from_utf8(bytes)
+        .map_err(|_| anyhow!("File is not valid UTF-8 — download to edit locally"))?;
+    Ok(SftpReadResp {
+        path: remote_path.to_string(),
+        content,
+        size_bytes,
+    })
+}
+
 pub async fn upload_file(node: &Node, remote_path: &str, bytes: &[u8]) -> Result<()> {
-    use tokio::io::AsyncWriteExt;
     use std::process::Stdio;
-    let mut cmd = base_ssh_command(node);
-    cmd.arg(format!("{}@{}", node.user, node.host))
-        .arg(format!("cat > {}", shell_escape(remote_path)))
+    use tokio::io::AsyncWriteExt;
+
+    let nonce: u32 = rand::thread_rng().r#gen();
+    let tmp_path = format!("{}.koma.tmp.{}", remote_path, nonce);
+    let esc_dest = shell_escape(remote_path);
+    let esc_tmp = shell_escape(&tmp_path);
+    let expected_len = bytes.len();
+
+    // Atomic upload: write to sibling tmp file, verify exact byte length, preserve mode if target exists, atomic mv -f
+    let remote_script = format!(
+        "set -e; trap 'rm -f {esc_tmp}' EXIT; cat > {esc_tmp}; actual=$(wc -c < {esc_tmp}); if [ \"$actual\" -ne {expected_len} ]; then echo \"size mismatch: $actual vs {expected_len}\" >&2; exit 9; fi; if [ -e {esc_dest} ]; then chmod --reference={esc_dest} {esc_tmp} 2>/dev/null || true; fi; mv -f {esc_tmp} {esc_dest}; trap - EXIT"
+    );
+
+    let mut cmd = build_ssh_command(node)?;
+    cmd.arg(ssh_destination(node))
+        .arg(remote_script)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn().context("failed to spawn ssh upload")?;
+
+    let mut child = cmd.spawn().context("failed to spawn atomic ssh upload")?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin.write_all(bytes).await?;
         stdin.shutdown().await?;
     }
-    let out = child.wait_with_output().await?;
+    let out = tokio::time::timeout(Duration::from_secs(180), child.wait_with_output())
+        .await
+        .map_err(|_| anyhow!("upload timed out after 180s"))??;
     if !out.status.success() {
         bail!("upload failed: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
@@ -171,34 +539,30 @@ pub async fn upload_file(node: &Node, remote_path: &str, bytes: &[u8]) -> Result
 }
 
 pub async fn download_file(node: &Node, remote_path: &str) -> Result<Vec<u8>> {
-    let mut cmd = base_ssh_command(node);
-    cmd.arg(format!("{}@{}", node.user, node.host))
-        .arg(format!("cat {}", shell_escape(remote_path)));
-    let out = cmd.output().await.context("failed to invoke ssh download")?;
+    let esc = shell_escape(remote_path);
+    let sz_res = exec(node, &format!("wc -c < {esc}")).await?;
+    if sz_res.exit_code != 0 {
+        bail!("cannot read {}: {}", remote_path, sz_res.stderr.trim());
+    }
+    let sz: u64 = sz_res.stdout.trim().parse().unwrap_or(0);
+    if sz > MAX_DOWNLOAD_FILE_BYTES {
+        bail!("file size ({}) exceeds 100 MiB web download cap", human_bytes(sz));
+    }
+
+    let mut cmd = build_ssh_command(node)?;
+    cmd.arg(ssh_destination(node)).arg(format!("cat {esc}"));
+    let out = tokio::time::timeout(Duration::from_secs(120), cmd.output())
+        .await
+        .map_err(|_| anyhow!("download timed out after 120s"))?
+        .context("failed to invoke ssh download")?;
     if !out.status.success() {
         bail!("download failed: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
     Ok(out.stdout)
 }
 
-pub async fn exec(node: &Node, remote_cmd: &str) -> Result<SshExecResult> {
-    let start = Instant::now();
-    let mut cmd = base_ssh_command(node);
-    cmd.arg(format!("{}@{}", node.user, node.host))
-        .arg(remote_cmd);
-
-    let output = cmd.output().await.context("failed to invoke ssh binary")?;
-    let duration_ms = start.elapsed().as_millis() as u64;
-    Ok(SshExecResult {
-        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-        exit_code: output.status.code().unwrap_or(-1),
-        duration_ms,
-    })
-}
-
 pub async fn test_connection(node: &Node) -> NodeTestResult {
-    match exec(node, "hostname && uname -r").await {
+    match exec_with_timeout(node, "hostname && uname -r", 10).await {
         Ok(res) if res.exit_code == 0 => {
             let mut lines = res.stdout.lines();
             let hostname = lines.next().unwrap_or(&node.host).trim().to_string();
@@ -226,6 +590,51 @@ pub async fn test_connection(node: &Node) -> NodeTestResult {
             error: Some(e.to_string()),
         },
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CpuRaw {
+    usr: u64,
+    sys: u64,
+    idle: u64,
+    iow: u64,
+}
+
+impl CpuRaw {
+    fn total(&self) -> u64 {
+        self.usr + self.sys + self.idle + self.iow
+    }
+
+    fn parse_line(s: &str) -> Option<Self> {
+        let v: Vec<u64> = s.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+        if v.len() < 5 {
+            return None;
+        }
+        let usr = v[0] + v[1];
+        let sys = v[2] + v.get(5).copied().unwrap_or(0) + v.get(6).copied().unwrap_or(0) + v.get(7).copied().unwrap_or(0);
+        let idle = v[3];
+        let iow = v[4];
+        Some(Self { usr, sys, idle, iow })
+    }
+
+    fn delta_pcts(&self, prev: &Self) -> (f64, f64, f64, f64) {
+        let dt = self.total().saturating_sub(prev.total());
+        if dt == 0 {
+            return (0.0, 0.0, 0.0, 0.0);
+        }
+        let du = self.usr.saturating_sub(prev.usr) as f64;
+        let ds = self.sys.saturating_sub(prev.sys) as f64;
+        let di = self.idle.saturating_sub(prev.idle) as f64;
+        let dw = self.iow.saturating_sub(prev.iow) as f64;
+        let total = dt as f64;
+        let busy = ((total - di).max(0.0) * 100.0) / total;
+        (busy, (du * 100.0) / total, (ds * 100.0) / total, (dw * 100.0) / total)
+    }
+}
+
+fn cpu_sample_cache() -> &'static Mutex<HashMap<String, CpuRaw>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, CpuRaw>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn offline_telemetry(node_id: &str, err: String) -> NodeTelemetry {
@@ -260,34 +669,45 @@ fn offline_telemetry(node_id: &str, err: String) -> NodeTelemetry {
 }
 
 pub async fn collect_telemetry(node: &Node) -> NodeTelemetry {
-    let script = r#"echo "OS:$(. /etc/os-release 2>/dev/null && echo "$PRETTY_NAME" || uname -sr)"
+    let cache_key = format!("{}@{}", node.id, node.target_fingerprint());
+    let has_prev = cpu_sample_cache().lock().unwrap().contains_key(&cache_key);
+
+    let cpu_snippet = if has_prev {
+        r#"echo "CPU_RAW:$(awk 'NR==1{print $2,$3,$4,$5,$6,$7,$8,$9}' /proc/stat 2>/dev/null)""#
+    } else {
+        r#"echo "CPU_RAW1:$(awk 'NR==1{print $2,$3,$4,$5,$6,$7,$8,$9}' /proc/stat 2>/dev/null)"; sleep 0.15; echo "CPU_RAW:$(awk 'NR==1{print $2,$3,$4,$5,$6,$7,$8,$9}' /proc/stat 2>/dev/null)""#
+    };
+
+    let script = format!(
+        r#"echo "OS:$(. /etc/os-release 2>/dev/null && echo "$PRETTY_NAME" || uname -sr)"
 echo "CORES:$(nproc 2>/dev/null || echo 1)"
 echo "LOAD:$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null || echo '0 0 0')"
-echo "CPU:$(awk 'NR==1{u=$2+$3;s=$4+$7+$8;i=$5;w=$6;t=u+s+i+w; if(t>0) printf "%.1f %.1f %.1f %.1f", (t-i)*100/t, u*100/t, s*100/t, w*100/t; else print "0 0 0 0"}' /proc/stat 2>/dev/null)"
-echo "MEM:$(awk '/^(MemTotal|MemAvailable|Cached|Buffers):/{print $1 $2}' /proc/meminfo 2>/dev/null | tr '\n' ' ')"
-echo "NET:$(awk 'NR>2 && $1 !~ /^lo:/ {rx+=$2; tx+=$10} END {printf "%d %d", rx, tx}' /proc/net/dev 2>/dev/null)"
-echo "DISK:$(df -hP / 2>/dev/null | awk 'NR==2{print $1, $3, $2, $5}')"
-echo "INODE:$(df -iP / 2>/dev/null | awk 'NR==2{print $5}')"
+{cpu_snippet}
+echo "MEM:$(awk '/^(MemTotal|MemAvailable|Cached|Buffers):/{{print $1 $2}}' /proc/meminfo 2>/dev/null | tr '\n' ' ')"
+echo "NET:$(awk 'NR>2 && $1 !~ /^lo:/ {{rx+=$2; tx+=$10}} END {{printf "%d %d", rx, tx}}' /proc/net/dev 2>/dev/null)"
+echo "DISK:$(df -hP / 2>/dev/null | awk 'NR==2{{print $1, $3, $2, $5}}')"
+echo "INODE:$(df -iP / 2>/dev/null | awk 'NR==2{{print $5}}')"
 echo "COUNTS:$(ps -e --no-headers 2>/dev/null | wc -l) $(ss -tanH 2>/dev/null | wc -l)"
 echo "UP:$(uptime -p 2>/dev/null || echo 'up')"
 echo "---PROCS---"
 ps -eo pid,comm,pcpu,rss --sort=-%cpu 2>/dev/null | head -n 10 | tail -n +2
 echo "---PORTS---"
-ss -tulnH 2>/dev/null | awk '{print $5}' | sort -u | head -n 14
+ss -tulnH 2>/dev/null | awk '{{print $5}}' | sort -u | head -n 20
 echo "---DAEMONS---"
 for u in ssh sshd systemd-journald systemd-timesyncd chrony ufw fail2ban caddy nginx podman docker cron; do
   st=$(systemctl is-active "$u" 2>/dev/null || true)
   if [ "$st" = "active" ] || [ "$st" = "activating" ]; then echo "$u.service ACTIVE"; fi
-done"#;
+done"#
+    );
 
-    match exec(node, script).await {
-        Ok(res) if res.exit_code == 0 => parse_telemetry(&node.id, &res.stdout),
+    match exec_with_timeout(node, &script, 15).await {
+        Ok(res) if res.exit_code == 0 => parse_telemetry_with_cache(&node.id, &cache_key, &res.stdout),
         Ok(res) => offline_telemetry(&node.id, res.stderr.trim().to_string()),
         Err(e) => offline_telemetry(&node.id, e.to_string()),
     }
 }
 
-pub fn parse_telemetry(node_id: &str, raw: &str) -> NodeTelemetry {
+fn parse_telemetry_with_cache(node_id: &str, cache_key: &str, raw: &str) -> NodeTelemetry {
     let mut os_pretty = "Linux".to_string();
     let mut cores: u32 = 1;
     let mut load_avg = "0.00 / 0.00 / 0.00".to_string();
@@ -295,6 +715,8 @@ pub fn parse_telemetry(node_id: &str, raw: &str) -> NodeTelemetry {
     let mut cpu_usr: f64 = 0.0;
     let mut cpu_sys: f64 = 0.0;
     let mut cpu_iow: f64 = 0.0;
+    let mut raw1: Option<CpuRaw> = None;
+    let mut raw2: Option<CpuRaw> = None;
     let mut mem_total_kb: u64 = 0;
     let mut mem_avail_kb: u64 = 0;
     let mut mem_cache_kb: u64 = 0;
@@ -368,11 +790,12 @@ pub fn parse_telemetry(node_id: &str, raw: &str) -> NodeTelemetry {
             if parts.len() >= 3 {
                 load_avg = format!("{} / {} / {}", parts[0], parts[1], parts[2]);
             }
+        } else if let Some(rest) = line.strip_prefix("CPU_RAW1:") {
+            raw1 = CpuRaw::parse_line(rest);
+        } else if let Some(rest) = line.strip_prefix("CPU_RAW:") {
+            raw2 = CpuRaw::parse_line(rest);
         } else if let Some(rest) = line.strip_prefix("CPU:") {
-            let p: Vec<f64> = rest
-                .split_whitespace()
-                .filter_map(|s| s.parse().ok())
-                .collect();
+            let p: Vec<f64> = rest.split_whitespace().filter_map(|s| s.parse().ok()).collect();
             if p.len() >= 4 {
                 cpu_pct = p[0];
                 cpu_usr = p[1];
@@ -392,10 +815,7 @@ pub fn parse_telemetry(node_id: &str, raw: &str) -> NodeTelemetry {
                 }
             }
         } else if let Some(rest) = line.strip_prefix("NET:") {
-            let p: Vec<u64> = rest
-                .split_whitespace()
-                .filter_map(|s| s.parse().ok())
-                .collect();
+            let p: Vec<u64> = rest.split_whitespace().filter_map(|s| s.parse().ok()).collect();
             if p.len() >= 2 {
                 net_rx_bytes = p[0];
                 net_tx_bytes = p[1];
@@ -413,10 +833,7 @@ pub fn parse_telemetry(node_id: &str, raw: &str) -> NodeTelemetry {
         } else if let Some(rest) = line.strip_prefix("INODE:") {
             disk_inodes = rest.trim().to_string();
         } else if let Some(rest) = line.strip_prefix("COUNTS:") {
-            let p: Vec<u32> = rest
-                .split_whitespace()
-                .filter_map(|s| s.parse().ok())
-                .collect();
+            let p: Vec<u32> = rest.split_whitespace().filter_map(|s| s.parse().ok()).collect();
             if p.len() >= 2 {
                 proc_count = p[0];
                 tcp_count = p[1];
@@ -424,6 +841,19 @@ pub fn parse_telemetry(node_id: &str, raw: &str) -> NodeTelemetry {
         } else if let Some(rest) = line.strip_prefix("UP:") {
             uptime = rest.trim().to_string();
         }
+    }
+
+    if let Some(cur) = raw2 {
+        let mut guard = cpu_sample_cache().lock().unwrap();
+        let baseline = guard.get(cache_key).copied().or(raw1);
+        if let Some(prev) = baseline {
+            let (b, u, s, w) = cur.delta_pcts(&prev);
+            cpu_pct = b;
+            cpu_usr = u;
+            cpu_sys = s;
+            cpu_iow = w;
+        }
+        guard.insert(cache_key.to_string(), cur);
     }
 
     let mem_total_mb = mem_total_kb / 1024;
@@ -476,8 +906,11 @@ pub async fn container_action(node: &Node, runtime: &str, name: &str, action: &s
 }
 
 pub async fn collect_auth_logs(node: &Node) -> Result<Vec<AuthLogRow>> {
-    let cmd = "journalctl -u ssh -u sshd -n 100 --no-pager 2>/dev/null || tail -n 100 /var/log/auth.log 2>/dev/null";
+    let cmd = "if command -v journalctl >/dev/null 2>&1; then journalctl -u ssh -u sshd -n 100 --no-pager 2>/dev/null; elif [ -r /var/log/auth.log ]; then tail -n 100 /var/log/auth.log; else echo 'ERR_NO_AUTH_LOG' >&2; exit 2; fi";
     let res = exec(node, cmd).await?;
+    if res.exit_code != 0 && res.stdout.trim().is_empty() {
+        bail!("failed to read SSH auth logs: {}", res.stderr.trim());
+    }
     let mut rows = Vec::new();
     for line in res.stdout.lines().rev() {
         let is_fail = line.contains("Failed password") || line.contains("Invalid user");
@@ -512,7 +945,7 @@ pub async fn collect_auth_logs(node: &Node) -> Result<Vec<AuthLogRow>> {
             status: if is_fail { "FAILED".into() } else { "ACCEPTED".into() },
             raw: line.to_string(),
         });
-        if rows.len() >= 40 {
+        if rows.len() >= 50 {
             break;
         }
     }
@@ -548,9 +981,27 @@ pub async fn container_logs(node: &Node, runtime: &str, name: &str, tail: u32) -
     let rt = validate_runtime(runtime)?;
     validate_identifier(name)?;
     let capped = tail.clamp(10, 1000);
-    let cmd = format!("{rt} logs --tail {capped} {name} 2>&1");
+    let cmd = format!("{rt} logs --tail {capped} {name}");
     let res = exec(node, &cmd).await?;
-    Ok(res.stdout)
+    if res.exit_code != 0 {
+        bail!(
+            "{} logs failed: {}",
+            rt,
+            if res.stderr.trim().is_empty() {
+                res.stdout.trim()
+            } else {
+                res.stderr.trim()
+            }
+        );
+    }
+    let merged = if res.stderr.is_empty() {
+        res.stdout
+    } else if res.stdout.is_empty() {
+        res.stderr
+    } else {
+        format!("{}\n{}", res.stdout.trim_end(), res.stderr.trim_end())
+    };
+    Ok(merged)
 }
 
 fn is_git_forge_entry(h: &SshConfigHost) -> bool {
@@ -570,8 +1021,12 @@ fn is_git_forge_entry(h: &SshConfigHost) -> bool {
 }
 
 pub fn parse_ssh_config_str(content: &str) -> Vec<SshConfigHost> {
-    let mut hosts = Vec::new();
-    let mut cur: Option<SshConfigHost> = None;
+    let default_user = std::env::var("USER").unwrap_or_else(|_| "root".to_string());
+    let mut hosts: Vec<SshConfigHost> = Vec::new();
+    let mut current_indices: Vec<usize> = Vec::new();
+    let mut in_wildcard = false;
+    let mut wildcard_user: Option<String> = None;
+    let mut wildcard_key: Option<String> = None;
 
     for raw_line in content.lines() {
         let line = raw_line.split('#').next().unwrap_or("").trim();
@@ -587,54 +1042,111 @@ pub fn parse_ssh_config_str(content: &str) -> Vec<SshConfigHost> {
 
         match key.to_ascii_lowercase().as_str() {
             "host" => {
-                if let Some(prev) = cur.take() {
-                    if !prev.host.is_empty() && !is_git_forge_entry(&prev) {
-                        hosts.push(prev);
+                current_indices.clear();
+                in_wildcard = false;
+                for alias in val.split_whitespace() {
+                    if alias == "*" {
+                        in_wildcard = true;
+                        continue;
                     }
-                }
-                let alias = val.split_whitespace().next().unwrap_or("").to_string();
-                if !alias.contains('*') && !alias.contains('?') && !alias.is_empty() {
-                    cur = Some(SshConfigHost {
-                        alias: alias.clone(),
-                        host: alias,
+                    if alias.contains('*') || alias.contains('?') || alias.starts_with('!') || alias.is_empty() {
+                        continue;
+                    }
+                    let idx = hosts.len();
+                    hosts.push(SshConfigHost {
+                        alias: alias.to_string(),
+                        host: alias.to_string(),
                         port: 22,
-                        user: "root".to_string(),
-                        identity_file: "~/.ssh/id_ed25519".to_string(),
+                        user: wildcard_user.clone().unwrap_or_else(|| default_user.clone()),
+                        identity_file: wildcard_key
+                            .clone()
+                            .unwrap_or_else(|| "~/.ssh/id_ed25519".to_string()),
                     });
+                    current_indices.push(idx);
                 }
             }
             "hostname" => {
-                if let Some(c) = cur.as_mut() {
-                    c.host = val;
+                for &i in &current_indices {
+                    hosts[i].host = val.clone();
                 }
             }
             "port" => {
-                if let Some(c) = cur.as_mut() {
-                    if let Ok(p) = val.parse::<u16>() {
-                        c.port = p;
+                if let Ok(p) = val.parse::<u16>() {
+                    for &i in &current_indices {
+                        hosts[i].port = p;
                     }
                 }
             }
             "user" => {
-                if let Some(c) = cur.as_mut() {
-                    c.user = val;
+                if in_wildcard && current_indices.is_empty() {
+                    wildcard_user = Some(val.clone());
+                }
+                for &i in &current_indices {
+                    hosts[i].user = val.clone();
                 }
             }
             "identityfile" => {
-                if let Some(c) = cur.as_mut() {
-                    c.identity_file = val;
+                if in_wildcard && current_indices.is_empty() {
+                    wildcard_key = Some(val.clone());
+                }
+                for &i in &current_indices {
+                    hosts[i].identity_file = val.clone();
                 }
             }
             _ => {}
         }
     }
 
-    if let Some(last) = cur {
-        if !last.host.is_empty() && !is_git_forge_entry(&last) {
-            hosts.push(last);
-        }
-    }
     hosts
+        .into_iter()
+        .filter(|h| !h.host.is_empty() && !is_git_forge_entry(h))
+        .collect()
+}
+
+fn read_ssh_config_with_includes(path: &std::path::Path, depth: usize) -> String {
+    if depth > 4 {
+        return String::new();
+    }
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return String::new();
+    };
+    let base_dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let mut combined = String::new();
+    for line in raw.lines() {
+        let clean = line.split('#').next().unwrap_or("").trim();
+        let mut parts = clean.split_whitespace();
+        if let Some(k) = parts.next() {
+            if k.eq_ignore_ascii_case("include") {
+                for pat in parts {
+                    let expanded = expand_tilde(pat);
+                    let inc_path = if std::path::Path::new(&expanded).is_absolute() {
+                        PathBuf::from(expanded)
+                    } else {
+                        base_dir.join(expanded)
+                    };
+                    if inc_path.is_file() {
+                        combined.push_str(&read_ssh_config_with_includes(&inc_path, depth + 1));
+                        combined.push('\n');
+                    } else if let Some(parent) = inc_path.parent() {
+                        if let Ok(rd) = std::fs::read_dir(parent) {
+                            let mut files: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
+                            files.sort();
+                            for f in files {
+                                if f.is_file() {
+                                    combined.push_str(&read_ssh_config_with_includes(&f, depth + 1));
+                                    combined.push('\n');
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+        combined.push_str(line);
+        combined.push('\n');
+    }
+    combined
 }
 
 pub fn discover_ssh_config() -> Vec<SshConfigHost> {
@@ -642,10 +1154,47 @@ pub fn discover_ssh_config() -> Vec<SshConfigHost> {
         return Vec::new();
     };
     let path = home.join(".ssh").join("config");
-    match std::fs::read_to_string(path) {
-        Ok(content) => parse_ssh_config_str(&content),
-        Err(_) => Vec::new(),
+    let content = read_ssh_config_with_includes(&path, 0);
+    if content.is_empty() {
+        return Vec::new();
     }
+    let mut list = parse_ssh_config_str(&content);
+
+    // Enrich via `ssh -G <alias>` so OpenSSH's own canonical config evaluation applies
+    for entry in &mut list {
+        if let Ok(out) = std::process::Command::new("ssh").arg("-G").arg(&entry.alias).output() {
+            if out.status.success() {
+                let txt = String::from_utf8_lossy(&out.stdout);
+                let mut first_ident: Option<String> = None;
+                for l in txt.lines() {
+                    let mut p = l.split_whitespace();
+                    let Some(k) = p.next() else { continue };
+                    let Some(v) = p.next() else { continue };
+                    match k {
+                        "hostname" => entry.host = v.to_string(),
+                        "user" => entry.user = v.to_string(),
+                        "port" => {
+                            if let Ok(port) = v.parse::<u16>() {
+                                entry.port = port;
+                            }
+                        }
+                        "identityfile" if first_ident.is_none() => {
+                            let exp = expand_tilde(v);
+                            if std::path::Path::new(&exp).exists() {
+                                first_ident = Some(v.to_string());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(id_file) = first_ident {
+                    entry.identity_file = id_file;
+                }
+            }
+        }
+    }
+    list.retain(|h| !is_git_forge_entry(h));
+    list
 }
 
 #[cfg(test)]
@@ -658,8 +1207,9 @@ mod tests {
 # Comment
 Host *
     ServerAliveInterval 60
+    User ops
 
-Host hk-01
+Host hk-01 hk-01-alt
     HostName 47.92.118.42
     User rootless
     Port 2222
@@ -667,31 +1217,45 @@ Host hk-01
 
 Host sh-02
     HostName 101.132.44.19
-    User ops
 
 Host github.com
     HostName github.com
     User git
 "#;
         let parsed = parse_ssh_config_str(sample);
-        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed.len(), 3);
         assert_eq!(parsed[0].alias, "hk-01");
         assert_eq!(parsed[0].host, "47.92.118.42");
         assert_eq!(parsed[0].user, "rootless");
         assert_eq!(parsed[0].port, 2222);
-        assert_eq!(parsed[1].alias, "sh-02");
-        assert_eq!(parsed[1].port, 22);
+        assert_eq!(parsed[1].alias, "hk-01-alt");
+        assert_eq!(parsed[2].alias, "sh-02");
+        assert_eq!(parsed[2].user, "ops");
+        assert_eq!(parsed[2].port, 22);
     }
 
     #[test]
-    fn parses_linux_telemetry_output() {
-        let raw = "LOAD:0.42 0.31 0.25\nMEM:MemTotal:4096000 MemAvailable:2048000 \nDISK:34%\nUP:up 12 days\n";
-        let t = parse_telemetry("hk-01", raw);
+    fn parses_linux_telemetry_output_and_cpu_delta() {
+        let raw1 = "CPU_RAW1:100 0 50 850 0 0 0 0\nCPU_RAW:130 0 70 900 0 0 0 0\nLOAD:0.42 0.31 0.25\nMEM:MemTotal:4096000 MemAvailable:2048000 \nDISK:34%\nUP:up 12 days\n";
+        let t = parse_telemetry_with_cache("hk-01", "hk-01-test", raw1);
         assert!(t.live);
         assert_eq!(t.load_avg, "0.42 / 0.31 / 0.25");
         assert_eq!(t.mem_total_mb, 4000);
         assert_eq!(t.mem_used_mb, 2000);
         assert_eq!(t.disk_pct, 34);
+        // Delta: du=30, ds=20, di=50, total=100 -> 50.0% busy
+        assert!((t.cpu_pct - 50.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn parses_nul_sftp_records_with_double_spaces_and_symlinks() {
+        let out = "CWD:/srv\tTRUNC:0\nreport  final.txt\x1f0\x1f0\x1f\x1f-rw-r--r--\x1f2048\x1f2026-12-26 18:00\x00current\x1f1\x1f1\x1f/srv/releases/v2\x1flrwxrwxrwx\x1f16\x1f2026-12-26 18:01\x00";
+        let parsed = parse_nul_dir_output("/srv", out).unwrap();
+        assert_eq!(parsed.entries.len(), 2);
+        assert_eq!(parsed.entries[0].name, "current");
+        assert!(parsed.entries[0].is_symlink);
+        assert_eq!(parsed.entries[0].link_target, "/srv/releases/v2");
+        assert_eq!(parsed.entries[1].name, "report  final.txt");
     }
 
     #[test]

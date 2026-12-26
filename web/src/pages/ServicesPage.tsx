@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
+import { nodeSignature, type NodeItem } from '../types/koma';
 
 interface ServiceRow {
   unit: string;
@@ -10,34 +11,52 @@ interface ServiceRow {
 }
 
 interface ServicesPageProps {
-  nodeId: string;
+  node: NodeItem | null;
   onOpenLogs: (title: string, fetcher: (tail: number) => Promise<string>) => void;
   toast: (msg: string) => void;
 }
 
 const INFRA_RE = /^(mysql|mariadb|postgres|redis|rabbitmq|minio|nacos|mongod|caddy|nginx|docker|podman)/i;
-const servicesCache = new Map<string, ServiceRow[]>();
+const MAX_UNITS = 300;
+const servicesCache = new Map<string, { units: ServiceRow[]; truncated: boolean }>();
 
-export function ServicesPage({ nodeId, onOpenLogs, toast }: ServicesPageProps) {
-  const cached = nodeId ? servicesCache.get(nodeId) : undefined;
-  const [units, setUnits] = useState<ServiceRow[]>(cached ?? []);
+export function ServicesPage({ node, onOpenLogs, toast }: ServicesPageProps) {
+  const nodeId = node?.id || '';
+  const sig = nodeSignature(node);
+  const cached = sig ? servicesCache.get(sig) : undefined;
+
+  const [units, setUnits] = useState<ServiceRow[]>(cached?.units ?? []);
+  const [truncated, setTruncated] = useState(cached?.truncated ?? false);
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<'all' | 'active' | 'inactive'>('all');
   const [loading, setLoading] = useState(Boolean(nodeId && !cached));
   const [busyKey, setBusyKey] = useState<string | null>(null);
 
+  const activeSigRef = useRef(sig);
+  activeSigRef.current = sig;
+
   const loadUnits = async (silent = false) => {
-    if (!nodeId) return;
+    if (!node) return;
+    const reqSig = sig;
+    const reqNodeId = node.id;
     if (!silent) setLoading(true);
     try {
       const res = await api.exec(
-        nodeId,
-        'systemctl list-units --type=service --all --no-pager --no-legend | head -n 60',
+        reqNodeId,
+        `systemctl list-units --type=service --all --no-pager --no-legend | head -n ${MAX_UNITS + 1}`,
       );
-      const parsed: ServiceRow[] = res.stdout
+      if (activeSigRef.current !== reqSig) return;
+      if (res.exit_code !== 0 && !res.stdout.trim()) {
+        if (!silent) toast(`ERR // ${res.stderr.trim() || 'SYSTEMCTL FAILED'}`);
+        return;
+      }
+      const rawLines = res.stdout
         .split('\n')
         .map((l) => l.trim().replace(/^●\s*/, ''))
-        .filter(Boolean)
+        .filter(Boolean);
+      const isTrunc = rawLines.length > MAX_UNITS;
+      const parsed: ServiceRow[] = rawLines
+        .slice(0, MAX_UNITS)
         .map((line) => {
           const p = line.split(/\s+/);
           return {
@@ -49,40 +68,51 @@ export function ServicesPage({ nodeId, onOpenLogs, toast }: ServicesPageProps) {
           };
         })
         .filter((u) => u.unit.endsWith('.service'));
-      servicesCache.set(nodeId, parsed);
+      servicesCache.set(reqSig, { units: parsed, truncated: isTrunc });
       setUnits(parsed);
-    } catch {
-      if (!servicesCache.has(nodeId)) setUnits([]);
+      setTruncated(isTrunc);
+    } catch (e) {
+      if (activeSigRef.current !== reqSig) return;
+      if (!silent) toast(`ERR // ${String(e)}`);
+      if (!servicesCache.has(reqSig)) setUnits([]);
     } finally {
-      setLoading(false);
+      if (activeSigRef.current === reqSig) setLoading(false);
     }
   };
 
   useEffect(() => {
-    if (!nodeId) {
+    if (!node) {
       setUnits([]);
+      setTruncated(false);
       setLoading(false);
       return;
     }
-    const hit = servicesCache.get(nodeId);
+    const hit = servicesCache.get(sig);
     if (hit) {
-      setUnits(hit);
+      setUnits(hit.units);
+      setTruncated(hit.truncated);
       setLoading(false);
       loadUnits(true);
     } else {
       setUnits([]);
+      setTruncated(false);
       setLoading(true);
       loadUnits(false);
     }
-  }, [nodeId]);
+  }, [sig]);
 
   const act = async (unit: string, op: 'restart' | 'stop' | 'start') => {
-    const key = `${unit}:${op}`;
-    if (busyKey) return;
+    if (!node || busyKey) return;
+    const clean = unit.replace(/[^a-zA-Z0-9._@-]/g, '');
+    const key = `${sig}:${unit}:${op}`;
     setBusyKey(key);
     try {
-      const res = await api.exec(nodeId, `systemctl ${op} ${unit}`);
-      toast(res.exit_code === 0 ? `${op.toUpperCase()} // ${unit}` : `ERR // ${op.toUpperCase()} ${unit}`);
+      const res = await api.exec(node.id, `systemctl ${op} '${clean}'`);
+      toast(
+        res.exit_code === 0
+          ? `${op.toUpperCase()} // ${unit}`
+          : `ERR // ${res.stderr.trim() || `${op.toUpperCase()} ${unit}`}`,
+      );
       await loadUnits(true);
     } finally {
       setBusyKey(null);
@@ -101,6 +131,7 @@ export function ServicesPage({ nodeId, onOpenLogs, toast }: ServicesPageProps) {
 
   const renderCard = (u: ServiceRow, isInfra: boolean) => {
     const running = u.active === 'active';
+    const clean = u.unit.replace(/[^a-zA-Z0-9._@-]/g, '');
     return (
       <div
         key={u.unit}
@@ -128,8 +159,11 @@ export function ServicesPage({ nodeId, onOpenLogs, toast }: ServicesPageProps) {
           <button
             type="button"
             onClick={() =>
-              onOpenLogs(`JOURNALCTL // ${u.unit}`, async (tail) => {
-                const r = await api.exec(nodeId, `journalctl -u ${u.unit} -n ${tail} --no-pager 2>&1`);
+              onOpenLogs(`JOURNALCTL // ${nodeId}:${u.unit}`, async (tail) => {
+                const r = await api.exec(nodeId, `journalctl -u '${clean}' -n ${tail} --no-pager`);
+                if (r.exit_code !== 0 && !r.stdout.trim()) {
+                  throw new Error(r.stderr.trim() || 'journalctl failed');
+                }
                 return r.stdout || r.stderr;
               })
             }
@@ -139,19 +173,19 @@ export function ServicesPage({ nodeId, onOpenLogs, toast }: ServicesPageProps) {
           </button>
           <button
             type="button"
-            disabled={busyKey === `${u.unit}:restart`}
+            disabled={busyKey === `${sig}:${u.unit}:restart`}
             onClick={() => act(u.unit, 'restart')}
             className="btn-ghost w-20 py-1.5 text-center text-[11px] uppercase cursor-pointer disabled:opacity-50"
           >
-            {busyKey === `${u.unit}:restart` ? '...' : 'RESTART'}
+            {busyKey === `${sig}:${u.unit}:restart` ? '...' : 'RESTART'}
           </button>
           <button
             type="button"
-            disabled={busyKey === `${u.unit}:${running ? 'stop' : 'start'}`}
+            disabled={busyKey === `${sig}:${u.unit}:${running ? 'stop' : 'start'}`}
             onClick={() => act(u.unit, running ? 'stop' : 'start')}
             className={`${running ? 'btn-ghost' : 'btn-accent'} w-16 py-1.5 text-center text-[11px] uppercase cursor-pointer disabled:opacity-50`}
           >
-            {busyKey === `${u.unit}:${running ? 'stop' : 'start'}` ? '...' : running ? 'STOP' : 'START'}
+            {busyKey === `${sig}:${u.unit}:${running ? 'stop' : 'start'}` ? '...' : running ? 'STOP' : 'START'}
           </button>
         </div>
       </div>
@@ -196,6 +230,12 @@ export function ServicesPage({ nodeId, onOpenLogs, toast }: ServicesPageProps) {
           </button>
         </div>
       </div>
+
+      {truncated && (
+        <div className="panel-card px-4 py-2 mono text-[11px] accent font-bold">
+          SHOWING FIRST {MAX_UNITS} SYSTEMD UNITS — USE FILTER OR SHELL FOR ADDITIONAL UNITS
+        </div>
+      )}
 
       {!nodeId ? (
         <div className="panel-card p-8 text-center mono text-xs ink-muted">

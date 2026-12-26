@@ -2,153 +2,188 @@ import { useEffect, useRef, useState, type DragEvent } from 'react';
 import { Download, FilePlus, FileText, Folder, FolderPlus, RefreshCw, Upload } from 'lucide-react';
 import { api } from '../api/client';
 import { Modal } from '../components/Modal';
-
-interface FsEntry {
-  name: string;
-  isDir: boolean;
-  perm: string;
-  size: string;
-  date: string;
-}
+import { nodeSignature, type NodeItem, type SftpEntry } from '../types/koma';
 
 interface SftpPageProps {
-  nodeId: string;
+  node: NodeItem | null;
   toast: (msg: string) => void;
 }
 
-const sftpCache = new Map<string, FsEntry[]>();
+const sftpCache = new Map<string, { entries: SftpEntry[]; truncated: boolean }>();
 const sftpCwdCache = new Map<string, string>();
 
 function shellQuote(s: string) {
   return `'${s.replace(/'/g, `'\\''`)}'`;
 }
 
-export function SftpPage({ nodeId, toast }: SftpPageProps) {
-  const initialCwd = (nodeId && sftpCwdCache.get(nodeId)) || '/root';
-  const initialEntries = nodeId ? sftpCache.get(`${nodeId}:${initialCwd}`) : undefined;
+export function SftpPage({ node, toast }: SftpPageProps) {
+  const nodeId = node?.id || '';
+  const sig = nodeSignature(node);
+
+  const initialCwd = (sig && sftpCwdCache.get(sig)) || '/root';
+  const initialHit = sig ? sftpCache.get(`${sig}:${initialCwd}`) : undefined;
 
   const [cwd, setCwd] = useState(initialCwd);
   const [pathInput, setPathInput] = useState(initialCwd);
   const [editingPath, setEditingPath] = useState(false);
-  const [entries, setEntries] = useState<FsEntry[]>(initialEntries ?? []);
-  const [loading, setLoading] = useState(Boolean(nodeId && !initialEntries));
+  const [entries, setEntries] = useState<SftpEntry[]>(initialHit?.entries ?? []);
+  const [truncated, setTruncated] = useState(initialHit?.truncated ?? false);
+  const [loading, setLoading] = useState(Boolean(nodeId && !initialHit));
   const [uploading, setUploading] = useState(false);
+  const [savingFile, setSavingFile] = useState(false);
   const [dragOver, setDragOver] = useState(false);
-  const [armedDel, setArmedDel] = useState<string | null>(null);
+  const [armedDelKey, setArmedDelKey] = useState<string | null>(null);
 
-  const [editFile, setEditFile] = useState<{ path: string; content: string } | null>(null);
+  const [editFile, setEditFile] = useState<{
+    nodeId: string;
+    nodeSig: string;
+    nodeLabel: string;
+    path: string;
+    content: string;
+  } | null>(null);
   const [createModal, setCreateModal] = useState<'file' | 'dir' | null>(null);
   const [newName, setNewName] = useState('');
   const [renameTarget, setRenameTarget] = useState<string | null>(null);
   const [renameVal, setRenameVal] = useState('');
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const activeSigRef = useRef(sig);
+  activeSigRef.current = sig;
+  const reqIdRef = useRef(0);
 
   const joinPath = (base: string, name: string) =>
     base === '/' ? `/${name}` : `${base.replace(/\/$/, '')}/${name}`;
 
   const loadDir = async (dir = cwd, silent = false) => {
-    if (!nodeId) return;
+    if (!node) return;
+    const reqSig = sig;
+    const reqNodeId = node.id;
+    const reqId = ++reqIdRef.current;
+
     const clean = dir.replace(/\/+/g, '/').replace(/\/$/, '') || '/';
-    const key = `${nodeId}:${clean}`;
+    const cacheKey = `${reqSig}:${clean}`;
     setCwd(clean);
     setPathInput(clean);
-    sftpCwdCache.set(nodeId, clean);
-    const hit = sftpCache.get(key);
+    setArmedDelKey(null);
+    sftpCwdCache.set(reqSig, clean);
+
+    const hit = sftpCache.get(cacheKey);
     if (hit) {
-      setEntries(hit);
+      setEntries(hit.entries);
+      setTruncated(hit.truncated);
       if (!silent) setLoading(false);
     } else if (!silent) {
       setLoading(true);
     }
+
     try {
-      const res = await api.exec(
-        nodeId,
-        `ls -lhA --time-style=long-iso ${shellQuote(clean)} 2>&1 | tail -n +2 | head -n 200`,
-      );
-      if (res.exit_code !== 0 && !res.stdout.trim()) {
-        toast(`ERR // ${res.stderr.trim() || 'LIST FAILED'}`);
-        if (!hit) setEntries([]);
-        return;
+      const resp = await api.sftpList(reqNodeId, clean);
+      if (activeSigRef.current !== reqSig || reqIdRef.current !== reqId) return;
+      sftpCache.set(`${reqSig}:${resp.cwd}`, { entries: resp.entries, truncated: resp.truncated });
+      sftpCache.set(cacheKey, { entries: resp.entries, truncated: resp.truncated });
+      setCwd(resp.cwd);
+      setPathInput(resp.cwd);
+      sftpCwdCache.set(reqSig, resp.cwd);
+      setEntries(resp.entries);
+      setTruncated(resp.truncated);
+    } catch (e) {
+      if (activeSigRef.current !== reqSig || reqIdRef.current !== reqId) return;
+      if (!silent) toast(`ERR // ${String(e)}`);
+      if (!hit) {
+        setEntries([]);
+        setTruncated(false);
       }
-      const parsed: FsEntry[] = res.stdout
-        .split('\n')
-        .map((l) => l.trim())
-        .filter(Boolean)
-        .map((line) => {
-          const p = line.split(/\s+/);
-          if (p.length < 8) return null;
-          return {
-            perm: p[0],
-            isDir: p[0].startsWith('d'),
-            size: p[4],
-            date: `${p[5]} ${p[6]}`,
-            name: p.slice(7).join(' '),
-          };
-        })
-        .filter((x): x is FsEntry => x !== null && x.name !== '.' && x.name !== '..');
-      parsed.sort((a, b) => Number(b.isDir) - Number(a.isDir) || a.name.localeCompare(b.name));
-      sftpCache.set(key, parsed);
-      setEntries(parsed);
-    } catch {
-      if (!hit) setEntries([]);
     } finally {
-      setLoading(false);
+      if (activeSigRef.current === reqSig && reqIdRef.current === reqId) {
+        setLoading(false);
+      }
     }
   };
 
   useEffect(() => {
-    if (!nodeId) {
+    setArmedDelKey(null);
+    if (!node) {
       setEntries([]);
+      setTruncated(false);
       setLoading(false);
       return;
     }
-    const target = sftpCwdCache.get(nodeId) || '/root';
-    const hit = sftpCache.get(`${nodeId}:${target}`);
+    const target = sftpCwdCache.get(sig) || '/root';
+    const hit = sftpCache.get(`${sig}:${target}`);
     setCwd(target);
     setPathInput(target);
     if (hit) {
-      setEntries(hit);
+      setEntries(hit.entries);
+      setTruncated(hit.truncated);
       setLoading(false);
       loadDir(target, true);
     } else {
       setEntries([]);
+      setTruncated(false);
       setLoading(true);
       loadDir(target, false);
     }
-  }, [nodeId]);
+  }, [sig]);
 
   const openFile = async (name: string) => {
+    if (!node) return;
+    const reqSig = sig;
+    const reqNode = node;
     const full = joinPath(cwd, name);
-    const res = await api.exec(nodeId, `head -c 65536 ${shellQuote(full)} 2>&1`);
-    setEditFile({ path: full, content: res.stdout || '' });
-  };
-
-  const saveFile = async () => {
-    if (!editFile) return;
-    const blob = new File([editFile.content], 'edit', { type: 'text/plain' });
     try {
-      await api.uploadFile(nodeId, editFile.path, blob);
-      toast(`SAVED // ${editFile.path}`);
-      setEditFile(null);
-      loadDir(cwd, true);
+      const res = await api.sftpRead(reqNode.id, full);
+      if (activeSigRef.current !== reqSig) return;
+      setEditFile({
+        nodeId: reqNode.id,
+        nodeSig: reqSig,
+        nodeLabel: `${reqNode.id} (${reqNode.user}@${reqNode.host})`,
+        path: res.path,
+        content: res.content,
+      });
     } catch (e) {
       toast(`ERR // ${String(e)}`);
     }
   };
 
+  const saveFile = async () => {
+    if (!editFile || savingFile) return;
+    // Verify target node wasn't modified to point to a different IP while editor was open
+    if (node && node.id === editFile.nodeId && sig !== editFile.nodeSig) {
+      toast('ERR // NODE HOST CHANGED — CLOSE & REOPEN FILE TO PREVENT CROSS-HOST WRITE');
+      return;
+    }
+    setSavingFile(true);
+    const blob = new File([editFile.content], 'edit', { type: 'text/plain' });
+    try {
+      await api.uploadFile(editFile.nodeId, editFile.path, blob);
+      toast(`SAVED // ${editFile.nodeId}:${editFile.path}`);
+      const savedForCurrent = editFile.nodeSig === sig;
+      setEditFile(null);
+      if (savedForCurrent) loadDir(cwd, true);
+    } catch (e) {
+      toast(`ERR // ${String(e)}`);
+    } finally {
+      setSavingFile(false);
+    }
+  };
+
   const uploadFiles = async (files: FileList | File[]) => {
-    if (!nodeId || !files.length) return;
+    if (!node || !files.length) return;
+    const targetNodeId = node.id;
+    const targetSig = sig;
+    const targetCwd = cwd;
     setUploading(true);
     let ok = 0;
     try {
       for (const f of Array.from(files)) {
-        const dest = joinPath(cwd, f.name);
-        await api.uploadFile(nodeId, dest, f);
+        const dest = joinPath(targetCwd, f.name);
+        await api.uploadFile(targetNodeId, dest, f);
         ok += 1;
       }
-      toast(`UPLOADED ${ok} FILE(S) → ${cwd}`);
-      await loadDir(cwd, true);
+      toast(`UPLOADED ${ok} FILE(S) → ${targetNodeId}:${targetCwd}`);
+      if (activeSigRef.current === targetSig) {
+        await loadDir(targetCwd, true);
+      }
     } catch (e) {
       toast(`ERR // UPLOAD FAILED: ${String(e)}`);
     } finally {
@@ -166,10 +201,10 @@ export function SftpPage({ nodeId, toast }: SftpPageProps) {
 
   const handleCreate = async () => {
     const clean = newName.trim().replace(/\//g, '');
-    if (!clean || !createModal) return;
+    if (!clean || !createModal || !node) return;
     const full = joinPath(cwd, clean);
     const cmd = createModal === 'dir' ? `mkdir -p ${shellQuote(full)}` : `touch ${shellQuote(full)}`;
-    const res = await api.exec(nodeId, cmd);
+    const res = await api.exec(node.id, cmd);
     toast(res.exit_code === 0 ? `CREATED // ${clean}` : `ERR // ${res.stderr.trim() || 'FAILED'}`);
     setCreateModal(null);
     setNewName('');
@@ -177,28 +212,30 @@ export function SftpPage({ nodeId, toast }: SftpPageProps) {
   };
 
   const handleRename = async () => {
-    const clean = renameVal.trim().replace(/\//g, '');
-    if (!clean || !renameTarget || clean === renameTarget) {
+    const clean = renameVal.replace(/\//g, '');
+    if (!clean.trim() || !renameTarget || clean === renameTarget || !node) {
       setRenameTarget(null);
       return;
     }
     const src = joinPath(cwd, renameTarget);
     const dst = joinPath(cwd, clean);
-    const res = await api.exec(nodeId, `mv ${shellQuote(src)} ${shellQuote(dst)}`);
+    const res = await api.exec(node.id, `mv -- ${shellQuote(src)} ${shellQuote(dst)}`);
     toast(res.exit_code === 0 ? `RENAMED // ${clean}` : `ERR // ${res.stderr.trim() || 'FAILED'}`);
     setRenameTarget(null);
     loadDir(cwd, true);
   };
 
-  const handleDelete = async (entry: FsEntry) => {
-    if (armedDel !== entry.name) {
-      setArmedDel(entry.name);
-      window.setTimeout(() => setArmedDel((cur) => (cur === entry.name ? null : cur)), 3200);
+  const handleDelete = async (entry: SftpEntry) => {
+    if (!node) return;
+    const delKey = `${sig}:${cwd}:${entry.name}`;
+    if (armedDelKey !== delKey) {
+      setArmedDelKey(delKey);
+      window.setTimeout(() => setArmedDelKey((cur) => (cur === delKey ? null : cur)), 3200);
       return;
     }
-    setArmedDel(null);
+    setArmedDelKey(null);
     const full = joinPath(cwd, entry.name);
-    const res = await api.exec(nodeId, `rm -rf ${shellQuote(full)}`);
+    const res = await api.exec(node.id, `rm -rf -- ${shellQuote(full)}`);
     toast(res.exit_code === 0 ? `DELETED // ${entry.name}` : `ERR // ${res.stderr.trim() || 'FAILED'}`);
     loadDir(cwd, true);
   };
@@ -347,6 +384,12 @@ export function SftpPage({ nodeId, toast }: SftpPageProps) {
         </div>
       </div>
 
+      {truncated && (
+        <div className="panel-card px-4 py-2 mono text-[11px] accent font-bold">
+          SHOWING FIRST 2,000 ITEMS IN {cwd} — NAVIGATE INTO SUBFOLDERS FOR LARGE DIRECTORIES
+        </div>
+      )}
+
       {dragOver && (
         <div
           className="fixed inset-6 z-40 rounded-2xl border-2 border-dashed flex items-center justify-center pointer-events-none"
@@ -406,75 +449,91 @@ export function SftpPage({ nodeId, toast }: SftpPageProps) {
                 </td>
               </tr>
             ) : (
-              entries.map((e) => (
-                <tr key={e.name} className="hover:bg-[var(--surface-alt)]">
-                  <td className="py-2 px-3 font-bold overflow-hidden">
-                    <button
-                      type="button"
-                      onClick={() => (e.isDir ? loadDir(joinPath(cwd, e.name)) : openFile(e.name))}
-                      className="inline-flex items-center gap-2 max-w-full cursor-pointer hover:underline"
-                    >
-                      {e.isDir ? (
-                        <Folder size={14} className="accent shrink-0" />
-                      ) : (
-                        <FileText size={14} className="ink-muted shrink-0" />
-                      )}
-                      <span className="truncate" title={e.name}>
-                        {e.name}
-                      </span>
-                    </button>
-                  </td>
-                  <td className="py-2 px-3 ink-muted hidden sm:table-cell">{e.perm}</td>
-                  <td className="py-2 px-3 ink-soft">{e.size}</td>
-                  <td className="py-2 px-3 ink-muted hidden md:table-cell">{e.date}</td>
-                  <td className="py-2 px-3 text-right whitespace-nowrap">
-                    <div className="inline-flex items-center justify-end gap-1">
-                      {!e.isDir && (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => openFile(e.name)}
-                            className="btn-ghost w-12 py-0.5 text-center text-[10px] uppercase cursor-pointer"
-                          >
-                            EDIT
-                          </button>
-                          <a
-                            href={api.downloadUrl(nodeId, joinPath(cwd, e.name))}
-                            download={e.name}
-                            title="Download file"
-                            className="btn-ghost w-7 py-0.5 inline-flex items-center justify-center cursor-pointer"
-                          >
-                            <Download size={11} />
-                          </a>
-                        </>
-                      )}
+              entries.map((e) => {
+                const delKey = `${sig}:${cwd}:${e.name}`;
+                const armed = armedDelKey === delKey;
+                return (
+                  <tr key={e.name} className="hover:bg-[var(--surface-alt)]">
+                    <td className="py-2 px-3 font-bold overflow-hidden">
                       <button
                         type="button"
-                        onClick={() => {
-                          setRenameTarget(e.name);
-                          setRenameVal(e.name);
-                        }}
-                        className="btn-ghost w-11 py-0.5 text-center text-[10px] uppercase cursor-pointer"
+                        onClick={() => (e.is_dir ? loadDir(joinPath(cwd, e.name)) : openFile(e.name))}
+                        className="inline-flex items-center gap-2 max-w-full cursor-pointer hover:underline"
                       >
-                        MV
+                        {e.is_dir ? (
+                          <Folder size={14} className="accent shrink-0" />
+                        ) : (
+                          <FileText size={14} className="ink-muted shrink-0" />
+                        )}
+                        <span className="truncate whitespace-pre" title={e.name}>
+                          {e.name}
+                        </span>
+                        {e.is_symlink && (
+                          <span
+                            className="text-[10px] font-normal ink-muted truncate max-w-36"
+                            title={`-> ${e.link_target}`}
+                          >
+                            → {e.link_target}
+                          </span>
+                        )}
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => handleDelete(e)}
-                        className={`${armedDel === e.name ? 'btn-accent' : 'btn-ghost'} w-13 py-0.5 text-center text-[10px] uppercase cursor-pointer`}
-                      >
-                        {armedDel === e.name ? 'SURE?' : 'DEL'}
-                      </button>
-                    </div>
-                  </td>
-                </tr>
-              ))
+                    </td>
+                    <td className="py-2 px-3 ink-muted hidden sm:table-cell">{e.perm}</td>
+                    <td className="py-2 px-3 ink-soft">{e.size_human}</td>
+                    <td className="py-2 px-3 ink-muted hidden md:table-cell">{e.modified}</td>
+                    <td className="py-2 px-3 text-right whitespace-nowrap">
+                      <div className="inline-flex items-center justify-end gap-1">
+                        {!e.is_dir && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => openFile(e.name)}
+                              className="btn-ghost w-12 py-0.5 text-center text-[10px] uppercase cursor-pointer"
+                            >
+                              EDIT
+                            </button>
+                            <a
+                              href={api.downloadUrl(nodeId, joinPath(cwd, e.name))}
+                              download={e.name}
+                              title="Download file"
+                              className="btn-ghost w-7 py-0.5 inline-flex items-center justify-center cursor-pointer"
+                            >
+                              <Download size={11} />
+                            </a>
+                          </>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRenameTarget(e.name);
+                            setRenameVal(e.name);
+                          }}
+                          className="btn-ghost w-11 py-0.5 text-center text-[10px] uppercase cursor-pointer"
+                        >
+                          MV
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDelete(e)}
+                          className={`${armed ? 'btn-accent' : 'btn-ghost'} w-13 py-0.5 text-center text-[10px] uppercase cursor-pointer`}
+                        >
+                          {armed ? 'SURE?' : 'DEL'}
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })
             )}
           </tbody>
         </table>
       </div>
 
-      <Modal open={!!editFile} title={`EDIT // ${editFile?.path || ''}`} onClose={() => setEditFile(null)}>
+      <Modal
+        open={!!editFile}
+        title={editFile ? `EDIT // ${editFile.nodeLabel} · ${editFile.path}` : 'EDIT'}
+        onClose={() => setEditFile(null)}
+      >
         {editFile && (
           <div className="flex flex-col flex-1 min-h-0 gap-3 mono text-xs">
             <textarea
@@ -482,17 +541,27 @@ export function SftpPage({ nodeId, toast }: SftpPageProps) {
               onChange={(e) => setEditFile({ ...editFile, content: e.target.value })}
               className="flex-1 w-full p-3 surface-alt border hairline focus:outline-none focus:border-[var(--accent)] resize-none"
             />
-            <div className="shrink-0 flex justify-end gap-2 pt-2 border-t hairline">
-              <button
-                type="button"
-                onClick={() => setEditFile(null)}
-                className="btn-ghost w-20 py-1.5 text-center cursor-pointer"
-              >
-                CANCEL
-              </button>
-              <button type="button" onClick={saveFile} className="btn-accent w-24 py-1.5 text-center cursor-pointer">
-                SAVE
-              </button>
+            <div className="shrink-0 flex items-center justify-between gap-2 pt-2 border-t hairline">
+              <span className="text-[10px] ink-muted truncate" title={editFile.nodeLabel}>
+                TARGET: {editFile.nodeLabel}
+              </span>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setEditFile(null)}
+                  className="btn-ghost w-20 py-1.5 text-center cursor-pointer"
+                >
+                  CANCEL
+                </button>
+                <button
+                  type="button"
+                  disabled={savingFile}
+                  onClick={saveFile}
+                  className="btn-accent w-28 py-1.5 text-center cursor-pointer disabled:opacity-50"
+                >
+                  {savingFile ? 'SAVING...' : 'SAVE'}
+                </button>
+              </div>
             </div>
           </div>
         )}
@@ -531,7 +600,12 @@ export function SftpPage({ nodeId, toast }: SftpPageProps) {
         </div>
       </Modal>
 
-      <Modal open={!!renameTarget} title={`RENAME // ${renameTarget || ''}`} compact onClose={() => setRenameTarget(null)}>
+      <Modal
+        open={!!renameTarget}
+        title={`RENAME // ${renameTarget || ''}`}
+        compact
+        onClose={() => setRenameTarget(null)}
+      >
         <div className="space-y-4 mono text-xs">
           <div>
             <label className="text-[10px] font-bold ink-muted block mb-1">NEW NAME</label>

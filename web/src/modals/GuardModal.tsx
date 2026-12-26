@@ -1,31 +1,35 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { Modal } from '../components/Modal';
-import type { AuthLogRow } from '../types/koma';
+import { nodeSignature, type AuthLogRow, type NodeItem } from '../types/koma';
 
 export type GuardTab = 'alerts' | 'firewall' | 'auth' | 'cron' | 'backup';
 
 interface GuardModalProps {
   open: boolean;
   initialTab: GuardTab;
-  nodeId: string;
+  node: NodeItem | null;
   onClose: () => void;
+  onImported: () => void;
   toast: (msg: string) => void;
 }
 
 const CHANNELS = [
-  { id: 'bark', label: 'BARK', ph: 'https://api.day.app/YourKey/' },
+  { id: 'bark', label: 'BARK', ph: 'https://api.day.app/YourKey' },
   { id: 'wecom', label: 'WECOM', ph: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...' },
   { id: 'feishu', label: 'FEISHU', ph: 'https://open.feishu.cn/open-apis/bot/v2/hook/...' },
   { id: 'dingtalk', label: 'DINGTALK', ph: 'https://oapi.dingtalk.com/robot/send?access_token=...' },
-  { id: 'smtp', label: 'SMTP', ph: 'ops@example.com' },
 ];
 
-export function GuardModal({ open, initialTab, nodeId, onClose, toast }: GuardModalProps) {
+export function GuardModal({ open, initialTab, node, onClose, onImported, toast }: GuardModalProps) {
+  const nodeId = node?.id || '';
+  const sig = nodeSignature(node);
+
   const [tab, setTab] = useState<GuardTab>(initialTab);
   const [channel, setChannel] = useState('bark');
   const [urls, setUrls] = useState<Record<string, string>>({});
   const [rules, setRules] = useState({ down: true, disk: true, mem: true, sshBan: false });
+  const [testingPush, setTestingPush] = useState(false);
 
   // Live Firewall / SSH Auth / Cron / Backup state
   const [ufwRaw, setUfwRaw] = useState('');
@@ -40,7 +44,20 @@ export function GuardModal({ open, initialTab, nodeId, onClose, toast }: GuardMo
   const [remoteTarget, setRemoteTarget] = useState<'local' | 'r2' | 's3' | 'oss' | 'cos'>('local');
   const [remotePath, setRemotePath] = useState('/srv/backups');
   const [backupFiles, setBackupFiles] = useState<string[]>([]);
+  const [runningBackup, setRunningBackup] = useState(false);
   const [loading, setLoading] = useState(false);
+
+  const activeSigRef = useRef(sig);
+  activeSigRef.current = sig;
+  const importInputRef = useRef<HTMLInputElement>(null);
+
+  // Immediately wipe per-node cached logs/rules when switching SSH nodes so stale Node A IPs are NEVER shown on Node B!
+  useEffect(() => {
+    setUfwRaw('');
+    setAuthLogs([]);
+    setCronLines([]);
+    setBackupFiles([]);
+  }, [sig]);
 
   useEffect(() => {
     if (!open) return;
@@ -66,15 +83,64 @@ export function GuardModal({ open, initialTab, nodeId, onClose, toast }: GuardMo
       .catch(() => {});
   }, [open]);
 
-  const persistAlerts = (nextUrls = urls, nextRules = rules) => {
-    api.setState('guard_alerts', { urls: nextUrls, rules: nextRules }).catch(() => {});
+  const persistAlerts = async (nextUrls = urls, nextRules = rules, showToast = false, label = '') => {
+    try {
+      await api.setState('guard_alerts', { urls: nextUrls, rules: nextRules });
+      if (showToast) toast(`SAVED // ${label}`);
+    } catch {
+      toast('ERR // FAILED TO SAVE ALERT SETTINGS');
+    }
   };
 
-  const persistBackup = (target = remoteTarget, path = remotePath) => {
-    api.setState('guard_backup', { target, path }).catch(() => {});
+  const persistBackup = async (target = remoteTarget, path = remotePath) => {
+    try {
+      await api.setState('guard_backup', { target, path });
+      toast(`SAVED // ${target.toUpperCase()}`);
+    } catch {
+      toast('ERR // FAILED TO SAVE BACKUP SETTINGS');
+    }
+  };
+
+  const loadTabData = async (target: GuardTab) => {
+    if (!node) return;
+    const reqSig = sig;
+    const reqNodeId = node.id;
+    setLoading(true);
+    try {
+      if (target === 'firewall') {
+        const res = await api.exec(reqNodeId, 'ufw status numbered 2>&1 || iptables -S INPUT | head -n 30');
+        if (activeSigRef.current === reqSig) setUfwRaw((res.stdout || res.stderr || '').trim());
+      } else if (target === 'auth') {
+        const rows = await api.authLogs(reqNodeId);
+        if (activeSigRef.current === reqSig) setAuthLogs(rows);
+      } else if (target === 'cron') {
+        const res = await api.exec(reqNodeId, 'crontab -l 2>/dev/null || true');
+        if (activeSigRef.current === reqSig) {
+          setCronLines(
+            res.stdout
+              .split('\n')
+              .map((l) => l.trim())
+              .filter((l) => l && !l.startsWith('#')),
+          );
+        }
+      } else if (target === 'backup') {
+        const res = await api.exec(reqNodeId, 'ls -lh /srv/backups 2>/dev/null | tail -n +2 || true');
+        if (activeSigRef.current === reqSig) {
+          setBackupFiles(res.stdout.split('\n').map((l) => l.trim()).filter(Boolean));
+        }
+      }
+    } catch {
+      // keep clean empty state
+    } finally {
+      if (activeSigRef.current === reqSig) setLoading(false);
+    }
   };
 
   const switchTab = (next: GuardTab) => {
+    if (next === tab) {
+      if (nodeId && next !== 'alerts') loadTabData(next);
+      return;
+    }
     setTab(next);
     if (nodeId && next !== 'alerts') setLoading(true);
   };
@@ -84,45 +150,35 @@ export function GuardModal({ open, initialTab, nodeId, onClose, toast }: GuardMo
       setTab(initialTab);
       if (nodeId && initialTab !== 'alerts') setLoading(true);
     }
-  }, [open, initialTab, nodeId]);
-
-  const loadTabData = async (target: GuardTab) => {
-    if (!nodeId) return;
-    setLoading(true);
-    try {
-      if (target === 'firewall') {
-        const res = await api.exec(nodeId, 'ufw status numbered 2>&1 || iptables -S INPUT | head -n 30');
-        setUfwRaw((res.stdout || res.stderr || '').trim());
-      } else if (target === 'auth') {
-        setAuthLogs(await api.authLogs(nodeId));
-      } else if (target === 'cron') {
-        const res = await api.exec(nodeId, 'crontab -l 2>/dev/null || true');
-        setCronLines(
-          res.stdout
-            .split('\n')
-            .map((l) => l.trim())
-            .filter((l) => l && !l.startsWith('#')),
-        );
-      } else if (target === 'backup') {
-        const res = await api.exec(nodeId, 'ls -lh /srv/backups 2>/dev/null | tail -n +2 || true');
-        setBackupFiles(res.stdout.split('\n').map((l) => l.trim()).filter(Boolean));
-      }
-    } catch {
-      // keep clean empty state
-    } finally {
-      setLoading(false);
-    }
-  };
+  }, [open, initialTab, sig]);
 
   useEffect(() => {
     if (open && nodeId && tab !== 'alerts') loadTabData(tab);
-  }, [open, tab, nodeId]);
+  }, [open, tab, sig]);
+
+  const handleTestPush = async () => {
+    const url = (urls[channel] || '').trim();
+    if (!url) {
+      toast('ERR // ENTER WEBHOOK URL FIRST');
+      return;
+    }
+    setTestingPush(true);
+    try {
+      await persistAlerts(urls, rules, false);
+      await api.testAlert(channel, url);
+      toast(`PUSH SENT // ${channel.toUpperCase()}`);
+    } catch (e) {
+      toast(`ERR // ${String(e)}`);
+    } finally {
+      setTestingPush(false);
+    }
+  };
 
   const applyUfwRule = async () => {
     if (!nodeId || !fwPort.trim()) return;
     const clean = fwPort.trim().replace(/[^0-9a-zA-Z/]/g, '');
     const res = await api.exec(nodeId, `ufw ${fwAction} ${clean}`);
-    toast(res.exit_code === 0 ? `UFW ${fwAction.toUpperCase()} // ${clean}` : 'ERR // UFW FAILED');
+    toast(res.exit_code === 0 ? `UFW ${fwAction.toUpperCase()} // ${clean}` : `ERR // ${res.stderr.trim() || 'UFW FAILED'}`);
     setFwPort('');
     loadTabData('firewall');
   };
@@ -131,7 +187,7 @@ export function GuardModal({ open, initialTab, nodeId, onClose, toast }: GuardMo
     if (!nodeId || !ip.trim()) return;
     const clean = ip.trim().replace(/[^0-9a-fA-F:.]/g, '');
     const res = await api.exec(nodeId, `ufw insert 1 deny from ${clean}`);
-    toast(res.exit_code === 0 ? `BANNED // ${clean}` : 'ERR // BAN FAILED');
+    toast(res.exit_code === 0 ? `BANNED ON ${nodeId.toUpperCase()} // ${clean}` : `ERR // ${res.stderr.trim() || 'BAN FAILED'}`);
     setBanIp('');
     if (tab === 'firewall') loadTabData('firewall');
   };
@@ -152,7 +208,46 @@ export function GuardModal({ open, initialTab, nodeId, onClose, toast }: GuardMo
       return;
     }
     const res = await api.exec(nodeId, cmd);
-    toast(res.exit_code === 0 ? `PRUNED // ${label}` : `ERR // ${label}`);
+    toast(res.exit_code === 0 ? `PRUNED // ${label}` : `ERR // ${(res.stderr || label).trim().slice(0, 60)}`);
+  };
+
+  const runBackupNow = async () => {
+    if (!node || runningBackup) {
+      if (!node) toast('ERR // SELECT AN SSH NODE FIRST');
+      return;
+    }
+    setRunningBackup(true);
+    try {
+      const remoteSync =
+        remoteTarget !== 'local' && remotePath.trim() && !remotePath.trim().startsWith('/')
+          ? ` && if command -v rclone >/dev/null 2>&1; then rclone copy "$OUT" '${remotePath.trim().replace(/'/g, '')}'; else echo "ERR_NO_RCLONE" >&2; exit 8; fi`
+          : '';
+      const script = `mkdir -p /srv/backups && OUT="/srv/backups/koma-${node.id}-$(date +%Y%m%d-%H%M%S).tar.gz" && tar -czf "$OUT" --ignore-failed-read /etc/caddy /etc/nginx /srv/compose 2>/dev/null || tar -czf "$OUT" -T /dev/null${remoteSync} && echo "CREATED:$OUT"`;
+      const res = await api.exec(node.id, script);
+      if (res.exit_code === 0) {
+        toast(remoteSync ? `SNAPSHOT + RCLONE SYNC OK` : `SNAPSHOT CREATED IN /srv/backups`);
+        loadTabData('backup');
+      } else if (res.stderr.includes('ERR_NO_RCLONE')) {
+        toast('ERR // INSTALL RCLONE ON NODE FOR REMOTE OFFSITE SYNC');
+        loadTabData('backup');
+      } else {
+        toast(`ERR // ${(res.stderr || 'BACKUP FAILED').trim().slice(0, 70)}`);
+      }
+    } finally {
+      setRunningBackup(false);
+    }
+  };
+
+  const handleImportFile = async (file: File) => {
+    try {
+      const txt = await file.text();
+      const parsed = JSON.parse(txt);
+      const res = await api.importBundle(parsed);
+      toast(`IMPORTED .KOMA // ${res.imported_nodes} NODE(S)`);
+      onImported();
+    } catch (e) {
+      toast(`ERR // INVALID .KOMA BUNDLE: ${String(e)}`);
+    }
   };
 
   const filteredAuth = authLogs.filter((a) =>
@@ -163,7 +258,7 @@ export function GuardModal({ open, initialTab, nodeId, onClose, toast }: GuardMo
   const curChan = CHANNELS.find((c) => c.id === channel) || CHANNELS[0];
 
   return (
-    <Modal open={open} title="GUARD" onClose={onClose}>
+    <Modal open={open} title={nodeId ? `GUARD // ${nodeId.toUpperCase()}` : 'GUARD'} onClose={onClose}>
       <div className="flex flex-col flex-1 min-h-0 gap-3.5 mono text-xs">
         <div className="shrink-0 grid grid-cols-5 gap-1 p-1 rounded-lg border hairline surface-alt w-full">
           {(
@@ -196,17 +291,20 @@ export function GuardModal({ open, initialTab, nodeId, onClose, toast }: GuardMo
           {tab === 'alerts' && (
             <>
               <div className="space-y-3">
-                <div className="flex flex-wrap gap-1.5">
-                  {CHANNELS.map((c) => (
-                    <button
-                      key={c.id}
-                      type="button"
-                      onClick={() => setChannel(c.id)}
-                      className={`${channel === c.id ? 'btn-primary' : 'btn-ghost'} w-20 py-1.5 text-center text-[10px] cursor-pointer`}
-                    >
-                      {c.label}
-                    </button>
-                  ))}
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <div className="flex flex-wrap gap-1.5">
+                    {CHANNELS.map((c) => (
+                      <button
+                        key={c.id}
+                        type="button"
+                        onClick={() => setChannel(c.id)}
+                        className={`${channel === c.id ? 'btn-primary' : 'btn-ghost'} w-20 py-1.5 text-center text-[10px] cursor-pointer`}
+                      >
+                        {c.label}
+                      </button>
+                    ))}
+                  </div>
+                  <span className="text-[10px] ink-muted font-bold">DAEMON LOOP: 60S</span>
                 </div>
                 <div className="flex gap-2">
                   <input
@@ -217,11 +315,16 @@ export function GuardModal({ open, initialTab, nodeId, onClose, toast }: GuardMo
                   />
                   <button
                     type="button"
-                    onClick={() => {
-                      persistAlerts(urls, rules);
-                      toast(urls[channel] ? `SAVED // ${curChan.label}` : 'SAVED // CLEARED');
-                    }}
-                    className="btn-accent w-24 py-1.5 text-center text-[11px] shrink-0 cursor-pointer"
+                    disabled={testingPush}
+                    onClick={handleTestPush}
+                    className="btn-ghost px-2.5 py-1.5 text-center text-[10px] shrink-0 cursor-pointer disabled:opacity-50"
+                  >
+                    {testingPush ? '...' : 'TEST'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => persistAlerts(urls, rules, true, curChan.label)}
+                    className="btn-accent w-20 py-1.5 text-center text-[11px] shrink-0 cursor-pointer"
                   >
                     SAVE
                   </button>
@@ -230,10 +333,10 @@ export function GuardModal({ open, initialTab, nodeId, onClose, toast }: GuardMo
               <div className="border hairline rounded-xl px-3.5 divide-y divide-[var(--line)]">
                 {(
                   [
-                    ['down', 'HEALTHCHECK FAIL (3x)', '60S'],
-                    ['disk', 'DISK USAGE > 85%', '5M'],
-                    ['mem', 'MEM USAGE > 90% (3M)', '60S'],
-                    ['sshBan', 'FAIL2BAN SSH BAN', 'LIVE'],
+                    ['down', 'SSH HEALTHCHECK FAIL (3x)', '60S'],
+                    ['disk', 'DISK USAGE > 85%', '60S'],
+                    ['mem', 'MEM USAGE > 90% (3x)', '60S'],
+                    ['sshBan', 'SSH FAILED LOGINS >= 5', '60S'],
                   ] as const
                 ).map(([k, desc, freq]) => (
                   <div key={k} className="py-2.5 flex items-center justify-between gap-2">
@@ -246,7 +349,7 @@ export function GuardModal({ open, initialTab, nodeId, onClose, toast }: GuardMo
                       onClick={() => {
                         const next = { ...rules, [k]: !rules[k] };
                         setRules(next);
-                        persistAlerts(urls, next);
+                        persistAlerts(urls, next, false);
                       }}
                       className={`${rules[k] ? 'btn-accent' : 'btn-ghost'} w-14 py-1 text-center text-[10px] cursor-pointer`}
                     >
@@ -342,7 +445,7 @@ export function GuardModal({ open, initialTab, nodeId, onClose, toast }: GuardMo
                 </button>
               </div>
               <div className="flex-1 min-h-0 border hairline rounded-xl divide-y divide-[var(--line)] overflow-y-auto">
-                {loading && filteredAuth.length === 0 ? (
+                {loading ? (
                   [0, 1, 2, 3, 4].map((i) => (
                     <div key={i} className="px-3.5 py-3 flex items-center justify-between gap-3">
                       <div className="space-y-1.5 flex-1">
@@ -393,7 +496,7 @@ export function GuardModal({ open, initialTab, nodeId, onClose, toast }: GuardMo
           {tab === 'cron' && (
             <>
               <div className="flex-1 min-h-0 border hairline rounded-xl divide-y divide-[var(--line)] overflow-y-auto">
-                {loading && cronLines.length === 0 ? (
+                {loading ? (
                   [0, 1, 2, 3].map((i) => (
                     <div key={i} className="px-3.5 py-3">
                       <span className="skel block h-3.5" style={{ width: `${45 + ((i * 17) % 40)}%` }} />
@@ -441,7 +544,7 @@ export function GuardModal({ open, initialTab, nodeId, onClose, toast }: GuardMo
             <>
               <div className="p-3 rounded-xl surface-alt border hairline space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="font-extrabold">REMOTE OFFSITE</span>
+                  <span className="font-extrabold">SERVER SNAPSHOT &amp; RCLONE TARGET</span>
                   <div className="inline-flex gap-1">
                     {(['local', 'r2', 's3', 'oss', 'cos'] as const).map((k) => (
                       <button
@@ -459,19 +562,58 @@ export function GuardModal({ open, initialTab, nodeId, onClose, toast }: GuardMo
                   <input
                     value={remotePath}
                     onChange={(e) => setRemotePath(e.target.value)}
-                    placeholder="r2://bucket/node or /srv/backups"
+                    placeholder={remoteTarget === 'local' ? '/srv/backups' : 'rclone-remote:bucket/koma'}
                     className="flex-1 px-2.5 py-1.5 text-[11px] surface border hairline focus:outline-none focus:border-[var(--accent)]"
                   />
                   <button
                     type="button"
-                    onClick={() => {
-                      persistBackup(remoteTarget, remotePath);
-                      toast(`SAVED // ${remoteTarget.toUpperCase()}`);
-                    }}
-                    className="btn-accent w-20 py-1.5 text-center text-[10px] cursor-pointer"
+                    onClick={() => persistBackup(remoteTarget, remotePath)}
+                    className="btn-ghost w-16 py-1.5 text-center text-[10px] cursor-pointer"
                   >
                     SAVE
                   </button>
+                  <button
+                    type="button"
+                    disabled={runningBackup || !nodeId}
+                    onClick={runBackupNow}
+                    className="btn-accent px-3 py-1.5 text-center text-[10px] cursor-pointer disabled:opacity-45"
+                  >
+                    {runningBackup ? 'RUNNING...' : 'RUN SNAPSHOT'}
+                  </button>
+                </div>
+              </div>
+
+              <div className="p-3 rounded-xl surface-alt border hairline flex items-center justify-between gap-2">
+                <div>
+                  <span className="font-extrabold block">.KOMA MIGRATION BUNDLE</span>
+                  <span className="text-[10px] ink-muted">EXPORT / IMPORT NODES, PROJECTS &amp; ROUTES</span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    ref={importInputRef}
+                    type="file"
+                    accept=".json,.koma"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) handleImportFile(f);
+                      e.target.value = '';
+                    }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => importInputRef.current?.click()}
+                    className="btn-ghost px-2.5 py-1 text-[10px] cursor-pointer"
+                  >
+                    IMPORT
+                  </button>
+                  <a
+                    href={api.exportBundleUrl()}
+                    download="koma-migration.koma.json"
+                    className="btn-primary px-2.5 py-1 text-[10px] cursor-pointer"
+                  >
+                    EXPORT
+                  </a>
                 </div>
               </div>
 
@@ -514,7 +656,7 @@ export function GuardModal({ open, initialTab, nodeId, onClose, toast }: GuardMo
                 </div>
                 <div className="divide-y divide-[var(--line)] border-t hairline">
                   {backupFiles.length === 0 ? (
-                    <div className="py-4 text-center ink-muted text-[10px]">NO BACKUP FILES IN /srv/backups</div>
+                    <div className="py-4 text-center ink-muted text-[10px]">NO SNAPSHOTS IN /srv/backups</div>
                   ) : (
                     backupFiles.map((f, i) => (
                       <div key={i} className="py-1.5 text-[11px] truncate" title={f}>

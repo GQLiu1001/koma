@@ -1,27 +1,76 @@
 import { useEffect, useState } from 'react';
 import { api } from '../api/client';
+import { nodeSignature, type NodeItem, type TabId } from '../types/koma';
 
 const PRESETS = [
-  { id: 'java', name: 'JAVA', image: 'eclipse-temurin:21-jre-alpine', port: '8080', mem: '512m', cmd: 'java -Xmx512m -jar /app/app.jar' },
-  { id: 'frontend', name: 'FRONTEND', image: 'nginx:1.27-alpine', port: '80', mem: '128m', cmd: '' },
-  { id: 'go', name: 'GO', image: 'alpine:3.20', port: '9090', mem: '128m', cmd: '/app/server' },
-  { id: 'python', name: 'PYTHON', image: 'python:3.12-slim', port: '8000', mem: '512m', cmd: 'uvicorn main:app --host 0.0.0.0 --port 8000' },
-  { id: 'node', name: 'NODE.JS', image: 'node:22-alpine', port: '3000', mem: '512m', cmd: 'node server.js' },
-  { id: 'image', name: 'IMAGE', image: 'ghcr.io/user/app:latest', port: '8080', mem: '512m', cmd: '' },
+  {
+    id: 'java',
+    name: 'JAVA',
+    image: 'eclipse-temurin:21-jre-alpine',
+    port: '8080',
+    mem: '512m',
+    mount: '/srv/app:/app',
+    cmd: 'java -Xmx512m -jar /app/app.jar',
+  },
+  {
+    id: 'frontend',
+    name: 'FRONTEND',
+    image: 'nginx:1.27-alpine',
+    port: '8080',
+    mem: '128m',
+    mount: '/srv/web:/usr/share/nginx/html:ro',
+    cmd: '',
+  },
+  {
+    id: 'go',
+    name: 'GO',
+    image: 'alpine:3.20',
+    port: '9090',
+    mem: '128m',
+    mount: '/srv/app:/app',
+    cmd: '/app/server',
+  },
+  {
+    id: 'python',
+    name: 'PYTHON',
+    image: 'python:3.12-slim',
+    port: '8000',
+    mem: '512m',
+    mount: '/srv/app:/app',
+    cmd: 'python -m http.server 8000 --directory /app',
+  },
+  {
+    id: 'node',
+    name: 'NODE.JS',
+    image: 'node:22-alpine',
+    port: '3000',
+    mem: '512m',
+    mount: '/srv/app:/app',
+    cmd: 'node /app/server.js',
+  },
+  {
+    id: 'image',
+    name: 'IMAGE',
+    image: 'nginx:1.27-alpine',
+    port: '8088',
+    mem: '256m',
+    mount: '',
+    cmd: '',
+  },
 ];
 
-import type { TabId } from '../types/koma';
-
 interface DeployPageProps {
-  nodeId: string;
+  node: NodeItem | null;
   onSwitchTab: (tab: TabId) => void;
   toast: (msg: string) => void;
 }
 
 const deployRuntimeCache = new Map<string, { podman: boolean; docker: boolean }>();
 
-export function DeployPage({ nodeId, onSwitchTab, toast }: DeployPageProps) {
-  const cachedRt = nodeId ? deployRuntimeCache.get(nodeId) ?? null : null;
+export function DeployPage({ node, onSwitchTab, toast }: DeployPageProps) {
+  const nodeId = node?.id || '';
+  const sig = nodeSignature(node);
+  const cachedRt = sig ? deployRuntimeCache.get(sig) ?? null : null;
   const [stack, setStack] = useState('java');
   const [name, setName] = useState('app');
   const [runtime, setRuntime] = useState<'podman' | 'docker'>(
@@ -31,16 +80,18 @@ export function DeployPage({ nodeId, onSwitchTab, toast }: DeployPageProps) {
   const [image, setImage] = useState(PRESETS[0].image);
   const [port, setPort] = useState(PRESETS[0].port);
   const [mem, setMem] = useState(PRESETS[0].mem);
+  const [mount, setMount] = useState(PRESETS[0].mount);
   const [cmd, setCmd] = useState(PRESETS[0].cmd);
-  const [status, setStatus] = useState('IDLE');
+  const [status, setStatus] = useState<'IDLE' | 'RUNNING' | 'LIVE' | 'CRASHED' | 'ERR'>('IDLE');
   const [log, setLog] = useState('$ ready');
 
   useEffect(() => {
-    if (!nodeId) {
+    if (!node) {
       setDetectedRuntimes(null);
       return;
     }
-    const hit = deployRuntimeCache.get(nodeId);
+    const reqSig = sig;
+    const hit = deployRuntimeCache.get(reqSig);
     if (hit) {
       setDetectedRuntimes(hit);
       if (!hit.podman && hit.docker) setRuntime('docker');
@@ -48,20 +99,20 @@ export function DeployPage({ nodeId, onSwitchTab, toast }: DeployPageProps) {
     }
     api
       .exec(
-        nodeId,
+        node.id,
         'echo "P:$(command -v podman >/dev/null 2>&1 && echo 1 || echo 0) D:$(command -v docker >/dev/null 2>&1 && echo 1 || echo 0)"',
       )
       .then((res) => {
         const podman = res.stdout.includes('P:1');
         const docker = res.stdout.includes('D:1');
         const info = { podman, docker };
-        deployRuntimeCache.set(nodeId, info);
+        deployRuntimeCache.set(reqSig, info);
         setDetectedRuntimes(info);
         if (!podman && docker) setRuntime('docker');
         else if (podman) setRuntime('podman');
       })
       .catch(() => {});
-  }, [nodeId]);
+  }, [sig]);
 
   const pick = (id: string) => {
     const p = PRESETS.find((x) => x.id === id);
@@ -70,22 +121,41 @@ export function DeployPage({ nodeId, onSwitchTab, toast }: DeployPageProps) {
     setImage(p.image);
     setPort(p.port);
     setMem(p.mem);
+    setMount(p.mount);
     setCmd(p.cmd);
   };
 
-  const fullCmd = `${runtime} run -d --restart=always --name ${name.trim() || 'app'} -m ${mem || '512m'} -p 127.0.0.1:${port || '8080'}:${port || '8080'} ${image}${cmd.trim() ? ` ${cmd.trim()}` : ''}`;
+  const cleanName = (name.trim() || 'app').replace(/[^a-zA-Z0-9._-]/g, '');
+  const cleanPort = (port.trim() || '8080').replace(/[^0-9:]/g, '');
+  const portPair = cleanPort.includes(':') ? cleanPort : `${cleanPort}:${cleanPort}`;
+  const mountFlag = mount.trim() ? ` -v '${mount.trim().replace(/'/g, '')}'` : '';
+  const fullCmd = `${runtime} rm -f ${cleanName} >/dev/null 2>&1 || true && ${runtime} run -d --restart=always --name ${cleanName} -m ${mem || '512m'}${mountFlag} -p 127.0.0.1:${portPair} ${image}${cmd.trim() ? ` ${cmd.trim()}` : ''}`;
 
   const runDeploy = async () => {
-    if (!nodeId) {
+    if (!node) {
       toast('ERR // ADD AN SSH NODE FIRST');
       return;
     }
     setStatus('RUNNING');
-    setLog(`$ ${fullCmd}\n`);
+    setLog(`$ ${fullCmd}\nDeploying & verifying container health on ${node.id}...\n`);
     try {
-      const res = await api.exec(nodeId, fullCmd);
-      setStatus(res.exit_code === 0 ? 'OK' : 'ERR');
-      setLog((prev) => prev + (res.stdout || '') + (res.stderr || ''));
+      const hostDir = mount.trim().split(':')[0];
+      const prep = hostDir && hostDir.startsWith('/') ? `mkdir -p '${hostDir.replace(/'/g, '')}' && ` : '';
+      const verifyScript = `${prep}${fullCmd} && sleep 1.5 && STATE=$(${runtime} inspect -f '{{.State.Running}} {{.State.ExitCode}}' ${cleanName} 2>&1) && echo "INSPECT:$STATE" && ${runtime} logs --tail 25 ${cleanName} 2>&1`;
+      const res = await api.exec(node.id, verifyScript);
+      const combined = `${res.stdout || ''}${res.stderr || ''}`;
+      setLog((prev) => prev + combined);
+
+      if (res.exit_code !== 0) {
+        setStatus('ERR');
+        toast('ERR // DEPLOY COMMAND FAILED');
+      } else if (combined.includes('INSPECT:true ')) {
+        setStatus('LIVE');
+        toast(`LIVE // ${cleanName} RUNNING`);
+      } else {
+        setStatus('CRASHED');
+        toast(`ERR // ${cleanName} EXITED AFTER START — CHECK LOGS`);
+      }
     } catch (e) {
       setStatus('ERR');
       setLog((prev) => prev + String(e));
@@ -154,7 +224,7 @@ export function DeployPage({ nodeId, onSwitchTab, toast }: DeployPageProps) {
               />
             </div>
             <div className="col-span-3">
-              <label className="text-[10px] font-bold ink-muted block mb-1">MEM</label>
+              <label className="text-[10px] font-bold ink-muted block mb-1">MEMORY</label>
               <input
                 value={mem}
                 onChange={(e) => setMem(e.target.value)}
@@ -162,6 +232,7 @@ export function DeployPage({ nodeId, onSwitchTab, toast }: DeployPageProps) {
               />
             </div>
           </div>
+
           <div>
             <label className="text-[10px] font-bold ink-muted block mb-1">IMAGE</label>
             <input
@@ -170,47 +241,63 @@ export function DeployPage({ nodeId, onSwitchTab, toast }: DeployPageProps) {
               className="w-full px-3 py-2 font-bold surface border hairline focus:outline-none focus:border-[var(--accent)]"
             />
           </div>
+
           <div>
-            <label className="text-[10px] font-bold ink-muted block mb-1">COMMAND</label>
+            <label className="text-[10px] font-bold ink-muted block mb-1">
+              HOST BIND MOUNT (UPLOAD ARTIFACT VIA SFTP FIRST, OR LEAVE BLANK)
+            </label>
             <input
-              value={cmd}
-              onChange={(e) => setCmd(e.target.value)}
-              placeholder="(image default)"
+              value={mount}
+              onChange={(e) => setMount(e.target.value)}
+              placeholder="/srv/app:/app"
               className="w-full px-3 py-2 surface border hairline focus:outline-none focus:border-[var(--accent)]"
             />
           </div>
+
+          <div>
+            <label className="text-[10px] font-bold ink-muted block mb-1">COMMAND (OPTIONAL)</label>
+            <input
+              value={cmd}
+              onChange={(e) => setCmd(e.target.value)}
+              className="w-full px-3 py-2 surface border hairline focus:outline-none focus:border-[var(--accent)]"
+            />
+          </div>
+
           <button
             type="button"
+            disabled={status === 'RUNNING'}
             onClick={runDeploy}
-            className="btn-accent w-full py-2.5 text-xs mono tracking-[0.14em] uppercase cursor-pointer"
+            className="btn-accent w-full py-2.5 text-center text-xs uppercase tracking-wider cursor-pointer disabled:opacity-50"
           >
-            DEPLOY TO NODE
+            {status === 'RUNNING' ? 'DEPLOYING & VERIFYING...' : `DEPLOY TO ${nodeId ? nodeId.toUpperCase() : 'NODE'}`}
           </button>
         </div>
 
-        <div className="lg:col-span-6 flex flex-col gap-4">
-          <div className="panel-card overflow-hidden">
-            <div className="px-4 py-2 border-b hairline flex items-center justify-between surface-alt mono text-[11px]">
-              <span className="font-extrabold">EXEC SPEC</span>
-              <span className="text-[10px] ink-muted">PREVIEW</span>
-            </div>
-            <pre className="p-3.5 mono text-[11px] leading-5 surface-alt ink-soft h-48 overflow-y-auto whitespace-pre-wrap break-all">
-              $ {fullCmd}
-            </pre>
-          </div>
+        <div className="lg:col-span-6 space-y-3 mono text-xs">
           <div
-            className="flex-1 flex flex-col border strong-border rounded-xl overflow-hidden"
+            className="border strong-border rounded-xl overflow-hidden"
             style={{ background: 'var(--term-bg)', color: 'var(--term-ink)' }}
           >
-            <div className="px-4 py-2 border-b border-white/10 flex items-center justify-between mono text-[11px]">
+            <div className="px-4 py-2 border-b border-white/10 flex justify-between text-[10px]">
               <span className="font-bold" style={{ color: 'var(--term-muted)' }}>
-                SSH STREAM
+                COMMAND PREVIEW
+              </span>
+              <span className="font-bold accent">{runtime.toUpperCase()}</span>
+            </div>
+            <pre className="p-3.5 text-[11px] leading-5 whitespace-pre-wrap break-all">{fullCmd}</pre>
+          </div>
+
+          <div
+            className="border strong-border rounded-xl overflow-hidden"
+            style={{ background: 'var(--term-bg)', color: 'var(--term-ink)' }}
+          >
+            <div className="px-4 py-2 border-b border-white/10 flex justify-between text-[10px]">
+              <span className="font-bold" style={{ color: 'var(--term-muted)' }}>
+                DEPLOY & HEALTH LOG
               </span>
               <span className="font-bold accent">{status}</span>
             </div>
-            <pre className="p-4 mono text-xs leading-6 overflow-auto flex-1 min-h-[160px] whitespace-pre-wrap">
-              {log}
-            </pre>
+            <pre className="p-3.5 text-[11px] leading-5 h-52 overflow-y-auto whitespace-pre-wrap break-all">{log}</pre>
           </div>
         </div>
       </div>

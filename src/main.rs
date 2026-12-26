@@ -1,6 +1,7 @@
 mod api;
 mod mcp;
 mod models;
+mod monitor;
 mod ssh;
 mod store;
 
@@ -56,10 +57,9 @@ async fn main() -> Result<()> {
                 .init();
 
             let ai = store.get_ai_config()?;
-            let state = Arc::new(AppState {
-                store,
-                tunnels: Arc::new(TunnelManager::new()),
-            });
+            monitor::spawn_alert_monitor(store.clone());
+
+            let state = Arc::new(AppState::new(store, Arc::new(TunnelManager::new())));
             let app = build_router(state);
             let addr: SocketAddr = format!("{host}:{port}").parse()?;
 
@@ -76,12 +76,18 @@ async fn main() -> Result<()> {
             let saved = store.list_nodes()?;
             println!("REGISTERED NODES ({}):", saved.len());
             for n in &saved {
-                println!("  - {:<14} {}@{}:{}  ({})", n.id, n.user, n.host, n.port, n.key_path);
+                println!(
+                    "  - {:<14} {}@{}:{}  ({})",
+                    n.id, n.user, n.host, n.port, n.key_path
+                );
             }
             let discovered = ssh::discover_ssh_config();
             println!("\nDISCOVERED ~/.ssh/config ({}):", discovered.len());
             for h in &discovered {
-                println!("  - {:<14} {}@{}:{}  ({})", h.alias, h.user, h.host, h.port, h.identity_file);
+                println!(
+                    "  - {:<14} {}@{}:{}  ({})",
+                    h.alias, h.user, h.host, h.port, h.identity_file
+                );
             }
         }
     }

@@ -81,6 +81,19 @@ export default function App() {
 
   useEffect(() => {
     refreshMeta();
+    // Poll /api/health every 5s so external MCP pending approval counts stay live
+    const id = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        api
+          .health()
+          .then((h) => {
+            setVersion(h.version);
+            setPendingApprovals(h.pending_approvals);
+          })
+          .catch(() => {});
+      }
+    }, 5000);
+    return () => window.clearInterval(id);
   }, [refreshMeta]);
 
   const handleSelectTab = useCallback((tab: TabId) => {
@@ -91,18 +104,18 @@ export default function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey)) return;
+      const target = e.target as HTMLElement | null;
+      const inEditable = Boolean(
+        target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.closest('.xterm')),
+      );
       if (e.key.toLowerCase() === 'k') {
+        // Don't hijack Ctrl+K line-cut inside xterm terminal
+        if (target?.closest('.xterm') && e.ctrlKey && !e.metaKey) return;
         e.preventDefault();
         setPaletteOpen((v) => !v);
         return;
       }
-      const target = e.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.closest('.xterm'))
-      ) {
-        return;
-      }
+      if (inEditable) return;
       const tab = SHORTCUT_TABS[e.key];
       if (tab) {
         e.preventDefault();
@@ -183,7 +196,7 @@ export default function App() {
             )}
             {activeTab === 'services' && (
               <ServicesPage
-                nodeId={currentNodeId}
+                node={currentNode}
                 onOpenLogs={(title, fetcher) => setLogModal({ open: true, title, fetcher })}
                 toast={toast}
               />
@@ -192,7 +205,7 @@ export default function App() {
               <RuntimePage
                 key="podman"
                 runtime="podman"
-                nodeId={currentNodeId}
+                node={currentNode}
                 onOpenLogs={(title, fetcher) => setLogModal({ open: true, title, fetcher })}
                 toast={toast}
               />
@@ -201,19 +214,21 @@ export default function App() {
               <RuntimePage
                 key="docker"
                 runtime="docker"
-                nodeId={currentNodeId}
+                node={currentNode}
                 onOpenLogs={(title, fetcher) => setLogModal({ open: true, title, fetcher })}
                 toast={toast}
               />
             )}
-            {activeTab === 'release' && <ReleasePage nodeId={currentNodeId} toast={toast} />}
-            {activeTab === 'deploy' && (
-              <DeployPage nodeId={currentNodeId} onSwitchTab={handleSelectTab} toast={toast} />
+            {activeTab === 'release' && (
+              <ReleasePage nodes={nodes} currentNodeId={currentNodeId} toast={toast} />
             )}
-            {activeTab === 'sftp' && <SftpPage nodeId={currentNodeId} toast={toast} />}
+            {activeTab === 'deploy' && (
+              <DeployPage node={currentNode} onSwitchTab={handleSelectTab} toast={toast} />
+            )}
+            {activeTab === 'sftp' && <SftpPage node={currentNode} toast={toast} />}
             {activeTab === 'proxy' && (
               <ProxyPage
-                nodeId={currentNodeId}
+                node={currentNode}
                 engine={proxyEngine}
                 onChangeEngine={(e) => {
                   setProxyEngine(e);
@@ -223,7 +238,7 @@ export default function App() {
                 toast={toast}
               />
             )}
-            {activeTab === 'store' && <StorePage nodeId={currentNodeId} toast={toast} />}
+            {activeTab === 'store' && <StorePage node={currentNode} toast={toast} />}
             {activeTab === 'shell' && <ShellPage node={currentNode} toast={toast} />}
           </main>
         </div>
@@ -267,8 +282,9 @@ export default function App() {
       <GuardModal
         open={guardState.open}
         initialTab={guardState.tab}
-        nodeId={currentNodeId}
+        node={currentNode}
         onClose={() => setGuardState((s) => ({ ...s, open: false }))}
+        onImported={refreshMeta}
         toast={toast}
       />
 

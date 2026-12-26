@@ -67,6 +67,8 @@ export function AddNodeModal({ open, editNode, existingNodes, onClose, onAdded, 
           port: h.port,
           user: h.user,
           key_path: h.identity_file,
+          spec: `ssh-config:${h.alias}`,
+          overwrite: false,
         });
       }
       if (last) onAdded(last);
@@ -93,7 +95,17 @@ export function AddNodeModal({ open, editNode, existingNodes, onClose, onAdded, 
         host: cleanHost,
         port: parseInt(port, 10) || 22,
         user: user.trim() || 'root',
-        key_path: keyPath.trim() || '~/.ssh/id_ed25519',
+        key_path: keyPath.trim(),
+        // If editing an ssh-config node and user manually changed host/port/user, clear ssh-config alias binding
+        spec:
+          editNode &&
+          editNode.spec.startsWith('ssh-config:') &&
+          editNode.host === cleanHost &&
+          editNode.port === (parseInt(port, 10) || 22) &&
+          editNode.user === (user.trim() || 'root')
+            ? editNode.spec
+            : '',
+        overwrite: Boolean(editNode),
       });
       onAdded(node);
       toast(editNode ? `UPDATED // ${node.id.toUpperCase()}` : `ADDED // ${node.id.toUpperCase()}`);
@@ -105,25 +117,22 @@ export function AddNodeModal({ open, editNode, existingNodes, onClose, onAdded, 
     }
   };
 
+  // Purely stateless SSH handshake test — NEVER writes to SQLite!
   const handleTest = async () => {
     const cleanHost = host.trim();
-    const cleanId = id.trim() || cleanHost.replace(/[^a-zA-Z0-9._-]/g, '-');
-    if (!cleanId || !cleanHost) {
-      toast('ERR // ID & HOST REQUIRED');
+    if (!cleanHost) {
+      toast('ERR // HOST REQUIRED');
       return;
     }
     setTesting(true);
-    setTestOut('Testing SSH handshake...');
+    setTestOut('Testing SSH handshake (stateless — no changes saved yet)...');
     try {
-      const saved = await api.upsertNode({
-        id: cleanId,
+      const res = await api.testRawNode({
         host: cleanHost,
         port: parseInt(port, 10) || 22,
         user: user.trim() || 'root',
-        key_path: keyPath.trim() || '~/.ssh/id_ed25519',
+        key_path: keyPath.trim(),
       });
-      onAdded(saved);
-      const res = await api.testNode(saved.id);
       if (res.ok) {
         setTestOut(`OK · ${res.latency_ms}ms · ${res.hostname} (${res.kernel})`);
       } else {
@@ -262,10 +271,11 @@ export function AddNodeModal({ open, editNode, existingNodes, onClose, onAdded, 
                   />
                 </div>
                 <div>
-                  <label className="text-[10px] font-bold ink-muted block mb-1">KEY PATH</label>
+                  <label className="text-[10px] font-bold ink-muted block mb-1">KEY PATH (OR agent)</label>
                   <input
                     value={keyPath}
                     onChange={(e) => setKeyPath(e.target.value)}
+                    placeholder="~/.ssh/id_ed25519 or agent"
                     className="w-full px-3 py-2 surface border hairline focus:outline-none focus:border-[var(--accent)]"
                   />
                 </div>
