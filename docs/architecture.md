@@ -1,41 +1,46 @@
-# KOMA Architecture & AI Ops Channel Design
+# KOMA Architecture & AI Ops Gateway Design
 
-## 1. Runtime Architecture (Local-First, Agentless)
+## 1. Local-First, Agentless Runtime Architecture
 
 ```text
-Browser (127.0.0.1:9000) ──HTTP/WS──▶ KOMA (Single Rust Binary, ~15MB RAM)
-                                        ├── russh / russh-sftp ──▶ VPS Nodes (SSH :22)
-                                        │     ├── Telemetry (/proc, df, ss)
-                                        │     ├── Podman / Docker CLI & Compose
-                                        │     ├── Caddy / Nginx + ACME Certs
-                                        │     ├── UFW / Fail2Ban / Cron / Backup
-                                        │     └── On-demand SSH Local Port Forward (Web UI)
-                                        ├── SQLite (nodes, envs, encrypted vars, audit ledger)
-                                        └── MCP Server (/mcp & `koma mcp` stdio)
-                                              ▲
-                                              │ Typed Tools + Approval Guard
-                                  AI Agents (Claude Code / Cursor / Codex / Antigravity)
+KOMA.app (WKWebView) / Browser (127.0.0.1:9000)
+  │  Same-Origin Session Cookie + X-Koma-Csrf + Binary WS
+  ▼
+KOMA Core (Single Rust Binary)
+  ├── OpenSSH Executor & Tunnel Manager ──▶ Remote VPS Hosts (SSH :22)
+  │     ├── Differential Telemetry (/proc/stat, /proc/meminfo, /proc/net/dev, df, ss)
+  │     ├── Podman / Docker Containers, Credentials/Account Admin & /srv/compose Stacks
+  │     ├── Zero-Downtime Blue-Green Release + Instant Standby Wake-up Rollback
+  │     ├── Caddy (Auto-HTTPS) / Nginx Validation & Reload + Sing-box Reality Provisioner
+  │     ├── NUL-Safe Atomic SFTP Read/Upload & Interactive PTY Shell
+  │     └── On-Demand Conflict-Free Local Port Forwarding (127.0.0.1:<ephemeral> -> 127.0.0.1:<service>)
+  ├── Bounded SQLite Store (~/.koma/koma.db, 0600, 500-row ring buffer on audit/approvals)
+  ├── 60s Background Health & SSH Auth Monitor ──▶ Bark / Feishu / WeCom / DingTalk Webhooks
+  └── Native MCP Server (HTTP POST /mcp + `koma mcp` Stdio)
+        ▲
+        │ Zero SSH-Key Exposure + Target-Bound Human-in-the-Loop Guardrails
+        AI Coding Agents (Claude Code / Cursor / Codex / Antigravity)
 ```
 
-## 2. Dedicated AI Ops Channel (MCP + Human-in-the-Loop)
+## 2. Dedicated AI Ops Channel (MCP + Target-Bound Approval Guard)
 
-Instead of giving an LLM raw SSH keys or unrestricted shell execution, KOMA acts as a **structured, policy-enforced Ops Gateway**:
+Instead of handing an LLM raw `~/.ssh` private keys or unrestricted shell access, KOMA acts as a **local, policy-enforced SSH Ops Gateway**:
 
 ### Tiered Tool Policy
-- **L0 · Read-Only (Auto-Approved)**
-  - `koma_list_nodes`, `koma_node_metrics`, `koma_list_containers`, `koma_container_logs`
-  - `koma_proxy_routes`, `koma_cert_status`, `koma_firewall_status`, `koma_release_status`
-- **L1 · Mutating / Risky (Requires Approval)**
-  - `koma_container_action` (`restart` / `stop` / `start`)
-  - `koma_proxy_apply`, `koma_firewall_rule`, `koma_fail2ban_unban`
-  - `koma_release_deploy`, `koma_release_rollback`, `koma_exec_command`
+- **L0 · Read-Only (Auto-Approved when policy is `read_only` or `approve_writes`)**
+  - `koma_list_nodes`
+  - `koma_node_metrics`
+  - `koma_list_containers`
+  - `koma_container_logs`
+  - `koma_auth_logs`
+- **L1 · Mutating (Requires Human Approval in `approve_writes` mode)**
+  - `koma_container_action` (`start` / `stop` / `restart`)
+  - `koma_firewall_ban`
+  - `koma_exec_command`
 
-### Safety Flow for L1 Actions
-1. Agent invokes an L1 MCP tool (e.g. `koma_container_action(node="hk-01", name="taoxuan-api", action="restart")`).
-2. KOMA validates parameters, generates the exact SSH command + pre-flight diff, creates a `PENDING` approval record in SQLite, and pushes a notification (KOMA top bar badge + optional Bark/Feishu/WeCom).
-3. Human reviews and clicks **APPROVE** or **REJECT** in KOMA UI (or replies via webhook callback).
-4. Before mutating config files (`Caddyfile`, `compose.yml`, UFW rules), KOMA captures an automatic rollback snapshot.
-5. Execution result, stdout/stderr, duration, and snapshot ID are recorded in the **Audit Ledger** for 1-click rollback.
-
-### Optional Built-in BYOK Diagnosis
-- Inside the KOMA log viewer (`LOGS`), an optional `AI DIAGNOSE` action packs the last N error lines + node memory/CPU context + container inspect output and streams root-cause analysis from any OpenAI-compatible endpoint (DeepSeek / Claude / OpenAI / local Ollama).
+### Target-Identity Integrity Flow for L1 Actions
+1. An AI agent calls an L1 MCP tool against `node_id`.
+2. KOMA snapshots the exact SSH target fingerprint (`user@host:port`) at submission time and stores a `PENDING` approval record in SQLite, lighting up the top-bar `AI · N` indicator.
+3. The operator reviews the multi-line verbatim command and target fingerprint in **`AI → Approvals`** and clicks **Approve** or **Reject**.
+4. Before executing, KOMA verifies that `node_id` still resolves to the exact same `user@host:port` fingerprint (preventing TOCTOU host-retargeting execution).
+5. The execution exit status, duration, and output are committed atomically alongside the approval resolution into the **Audit Ledger** (capped via a 500-entry ring buffer).
