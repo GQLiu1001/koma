@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { api } from '../api/client';
 import { Modal } from '../components/Modal';
 
@@ -16,13 +16,96 @@ interface ProxyPageProps {
   toast: (msg: string) => void;
 }
 
+const INSTALL_CMDS: Record<'caddy' | 'nginx', string> = {
+  caddy: 'DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y caddy && systemctl enable --now caddy',
+  nginx: 'DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y nginx && systemctl enable --now nginx',
+};
+
+type ProxyCacheEntry = { status: 'ready' | 'missing'; raw: string; ver: string };
+const proxyCache = new Map<string, ProxyCacheEntry>();
+
 export function ProxyPage({ nodeId, engine, onChangeEngine, onOpenCerts, toast }: ProxyPageProps) {
+  const key = `${nodeId}:${engine}`;
+  const hit = nodeId ? proxyCache.get(key) : undefined;
+
+  const [status, setStatus] = useState<'idle' | 'loading' | 'ready' | 'missing'>(
+    !nodeId ? 'idle' : hit ? hit.status : 'loading',
+  );
+  const [ver, setVer] = useState(hit?.ver || '');
   const [routes, setRoutes] = useState<RouteRow[]>([]);
-  const [remoteRaw, setRemoteRaw] = useState('');
+  const [remoteRaw, setRemoteRaw] = useState(hit?.raw || '');
+  const [installing, setInstalling] = useState(false);
+  const [installLog, setInstallLog] = useState('');
+
   const [addOpen, setAddOpen] = useState(false);
   const [host, setHost] = useState('');
   const [upstream, setUpstream] = useState('127.0.0.1:8080');
   const [https, setHttps] = useState(true);
+
+  const probeEngine = async (forceSpinner = false) => {
+    if (!nodeId) {
+      setStatus('idle');
+      return;
+    }
+    const k = `${nodeId}:${engine}`;
+    const c = proxyCache.get(k);
+    if (c && !forceSpinner) {
+      setStatus(c.status);
+      setRemoteRaw(c.raw);
+      setVer(c.ver);
+    } else {
+      setStatus('loading');
+    }
+
+    const checkCmd =
+      engine === 'caddy'
+        ? 'if command -v caddy >/dev/null 2>&1; then echo "OK:$(caddy version | head -n1)"; cat /etc/caddy/Caddyfile 2>/dev/null || true; else echo "MISSING"; fi'
+        : 'if command -v nginx >/dev/null 2>&1; then echo "OK:$(nginx -v 2>&1)"; cat /etc/nginx/conf.d/*.conf /etc/nginx/sites-enabled/* 2>/dev/null || true; else echo "MISSING"; fi';
+
+    try {
+      const res = await api.exec(nodeId, checkCmd);
+      const lines = res.stdout.split('\n');
+      const first = (lines[0] || '').trim();
+      if (first.startsWith('OK:')) {
+        const version = first.slice(3).trim();
+        const raw = lines.slice(1).join('\n').trim();
+        proxyCache.set(k, { status: 'ready', raw, ver: version });
+        setVer(version);
+        setRemoteRaw(raw);
+        setStatus('ready');
+      } else {
+        proxyCache.set(k, { status: 'missing', raw: '', ver: '' });
+        setVer('');
+        setRemoteRaw('');
+        setStatus('missing');
+      }
+    } catch {
+      setStatus('missing');
+    }
+  };
+
+  useEffect(() => {
+    setInstallLog('');
+    probeEngine(false);
+  }, [nodeId, engine]);
+
+  const handleInstall = async () => {
+    if (!nodeId || installing) return;
+    setInstalling(true);
+    setInstallLog(`$ ${INSTALL_CMDS[engine]}\nInstalling ${engine} on ${nodeId}...`);
+    try {
+      const res = await api.exec(nodeId, INSTALL_CMDS[engine]);
+      if (res.exit_code === 0) {
+        toast(`INSTALLED // ${engine.toUpperCase()}`);
+        probeEngine(true);
+      } else {
+        setInstallLog(`${res.stdout}\n${res.stderr}`);
+        toast(`ERR // ${engine.toUpperCase()} INSTALL FAILED`);
+      }
+    } finally {
+      setInstalling(false);
+    }
+  };
 
   const generated = routes
     .map((r) =>
@@ -32,27 +115,10 @@ export function ProxyPage({ nodeId, engine, onChangeEngine, onOpenCerts, toast }
     )
     .join('\n\n');
 
-  const previewText =
-    routes.length > 0
-      ? generated
-      : remoteRaw || '# Click PULL to read live remote config from your SSH node, or click + ROUTE';
-
-  const pullRemote = async () => {
-    if (!nodeId) {
-      toast('ERR // SELECT AN SSH NODE FIRST');
-      return;
-    }
-    const cmd = engine === 'nginx' ? 'cat /etc/nginx/conf.d/*.conf 2>&1' : 'cat /etc/caddy/Caddyfile 2>&1';
-    const res = await api.exec(nodeId, cmd);
-    setRemoteRaw((res.stdout || res.stderr || '# empty').trim());
-    toast(`PULLED // ${engine.toUpperCase()}`);
-  };
+  const previewText = routes.length > 0 ? generated : remoteRaw || '# Empty configuration';
 
   const reloadRemote = async () => {
-    if (!nodeId) {
-      toast('ERR // SELECT AN SSH NODE FIRST');
-      return;
-    }
+    if (!nodeId) return;
     const cmd =
       engine === 'nginx' ? 'nginx -t && systemctl reload nginx' : 'caddy reload --config /etc/caddy/Caddyfile';
     const res = await api.exec(nodeId, cmd);
@@ -67,32 +133,37 @@ export function ProxyPage({ nodeId, engine, onChangeEngine, onOpenCerts, toast }
     toast(`ADDED ROUTE // ${host.trim()}`);
   };
 
-  return (
-    <section className="page-enter space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-4 border-b-2 strong-border pb-3">
-        <div className="flex items-center gap-3">
-          <h1 className="text-xl font-extrabold tracking-tight">Proxy</h1>
-          <div className="inline-flex items-center gap-1 p-1 rounded-lg border hairline surface mono text-xs">
-            <button
-              type="button"
-              onClick={() => onChangeEngine('caddy')}
-              className={`w-20 py-1 text-center text-[11px] cursor-pointer ${engine === 'caddy' ? 'btn-primary' : 'seg-off'}`}
-            >
-              CADDY
-            </button>
-            <button
-              type="button"
-              onClick={() => onChangeEngine('nginx')}
-              className={`w-20 py-1 text-center text-[11px] cursor-pointer ${engine === 'nginx' ? 'btn-primary' : 'seg-off'}`}
-            >
-              NGINX
-            </button>
-          </div>
+  const headerBar = (
+    <div className="flex flex-wrap items-center justify-between gap-4 border-b-2 strong-border pb-3">
+      <div className="flex items-center gap-3">
+        <h1 className="text-xl font-extrabold tracking-tight">Proxy</h1>
+        <div className="inline-flex items-center gap-1 p-1 rounded-lg border hairline surface mono text-xs">
+          <button
+            type="button"
+            onClick={() => onChangeEngine('caddy')}
+            className={`w-20 py-1 text-center text-[11px] cursor-pointer ${engine === 'caddy' ? 'btn-primary' : 'seg-off'}`}
+          >
+            CADDY
+          </button>
+          <button
+            type="button"
+            onClick={() => onChangeEngine('nginx')}
+            className={`w-20 py-1 text-center text-[11px] cursor-pointer ${engine === 'nginx' ? 'btn-primary' : 'seg-off'}`}
+          >
+            NGINX
+          </button>
         </div>
+        {status === 'ready' && ver && (
+          <span className="hidden sm:inline mono text-[11px] font-bold ink-muted truncate max-w-44" title={ver}>
+            {ver}
+          </span>
+        )}
+      </div>
+      {status === 'ready' ? (
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={pullRemote}
+            onClick={() => probeEngine(false)}
             className="btn-ghost w-20 py-1.5 text-center text-xs mono uppercase cursor-pointer"
           >
             PULL
@@ -112,7 +183,86 @@ export function ProxyPage({ nodeId, engine, onChangeEngine, onOpenCerts, toast }
             + ROUTE
           </button>
         </div>
-      </div>
+      ) : (
+        <span className="mono text-[11px] font-bold ink-muted inline-flex items-center gap-1.5">
+          <span className={status === 'loading' ? 'dot-live' : 'dot-off'} />
+          {status === 'loading' ? 'CHECKING' : 'NOT INSTALLED'}
+        </span>
+      )}
+    </div>
+  );
+
+  if (!nodeId) {
+    return (
+      <section className="page-enter space-y-5">
+        {headerBar}
+        <div className="panel-card p-8 text-center mono text-xs ink-muted">SELECT OR ADD AN SSH NODE FIRST</div>
+      </section>
+    );
+  }
+
+  if (status === 'idle' || status === 'loading') {
+    return (
+      <section className="page-enter space-y-5">
+        {headerBar}
+        <div className="panel-card p-8 max-w-2xl mx-auto mt-4 text-center mono text-xs ink-muted">
+          PROBING {engine.toUpperCase()} ON {nodeId.toUpperCase()}...
+        </div>
+      </section>
+    );
+  }
+
+  if (status === 'missing') {
+    return (
+      <section className="page-enter space-y-5">
+        {headerBar}
+        <div className="panel-card p-8 max-w-2xl mx-auto mt-4 space-y-5 mono">
+          <div className="flex items-center justify-between gap-4">
+            <div>
+              <div className="text-lg font-extrabold tracking-tight uppercase">{engine}</div>
+              <div className="text-xs ink-muted mt-1">NOT DETECTED ON {nodeId.toUpperCase()}</div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => probeEngine(true)}
+                className="btn-ghost px-3 py-2 text-xs uppercase cursor-pointer"
+              >
+                RETRY
+              </button>
+              <button
+                type="button"
+                disabled={installing}
+                onClick={handleInstall}
+                className="btn-accent w-32 py-2 text-center text-xs uppercase cursor-pointer"
+              >
+                {installing ? 'INSTALLING...' : 'INSTALL'}
+              </button>
+            </div>
+          </div>
+          <div
+            className="rounded-lg p-3.5 text-xs break-all"
+            style={{ background: 'var(--term-bg)', color: 'var(--term-ink)' }}
+          >
+            <span style={{ color: 'var(--accent)', fontWeight: 700 }}>$ </span>
+            {INSTALL_CMDS[engine]}
+          </div>
+          {installLog && (
+            <pre
+              className="rounded-lg p-3.5 text-[11px] leading-5 max-h-56 overflow-y-auto whitespace-pre-wrap break-all"
+              style={{ background: 'var(--term-bg)', color: 'var(--term-ink)' }}
+            >
+              {installLog}
+            </pre>
+          )}
+        </div>
+      </section>
+    );
+  }
+
+  return (
+    <section className="page-enter space-y-5">
+      {headerBar}
 
       <div className="panel-card overflow-hidden">
         <table className="w-full table-fixed text-left border-collapse mono text-xs">
@@ -128,7 +278,7 @@ export function ProxyPage({ nodeId, engine, onChangeEngine, onOpenCerts, toast }
             {routes.length === 0 ? (
               <tr>
                 <td colSpan={4} className="py-6 text-center ink-muted">
-                  NO ROUTES CONFIGURED — CLICK PULL TO READ SERVER CONFIG OR + ROUTE
+                  NO DRAFT ROUTES — SHOWING LIVE SERVER CONFIG BELOW
                 </td>
               </tr>
             ) : (

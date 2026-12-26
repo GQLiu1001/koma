@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { api } from '../api/client';
 
 const PRESETS = [
@@ -19,12 +19,33 @@ export function DeployPage({ nodeId, toast }: DeployPageProps) {
   const [stack, setStack] = useState('java');
   const [name, setName] = useState('app');
   const [runtime, setRuntime] = useState<'podman' | 'docker'>('podman');
+  const [detectedRuntimes, setDetectedRuntimes] = useState<{ podman: boolean; docker: boolean } | null>(null);
   const [image, setImage] = useState(PRESETS[0].image);
   const [port, setPort] = useState(PRESETS[0].port);
   const [mem, setMem] = useState(PRESETS[0].mem);
   const [cmd, setCmd] = useState(PRESETS[0].cmd);
   const [status, setStatus] = useState('IDLE');
   const [log, setLog] = useState('$ ready');
+
+  useEffect(() => {
+    if (!nodeId) {
+      setDetectedRuntimes(null);
+      return;
+    }
+    api
+      .exec(
+        nodeId,
+        'echo "P:$(command -v podman >/dev/null 2>&1 && echo 1 || echo 0) D:$(command -v docker >/dev/null 2>&1 && echo 1 || echo 0)"',
+      )
+      .then((res) => {
+        const podman = res.stdout.includes('P:1');
+        const docker = res.stdout.includes('D:1');
+        setDetectedRuntimes({ podman, docker });
+        if (!podman && docker) setRuntime('docker');
+        else if (podman) setRuntime('podman');
+      })
+      .catch(() => {});
+  }, [nodeId]);
 
   const pick = (id: string) => {
     const p = PRESETS.find((x) => x.id === id);
@@ -59,17 +80,24 @@ export function DeployPage({ nodeId, toast }: DeployPageProps) {
     <section className="page-enter space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-4 border-b-2 strong-border pb-3">
         <h1 className="text-xl font-extrabold tracking-tight">Deploy</h1>
-        <div className="inline-flex items-center gap-1 p-1 rounded-lg border hairline surface mono text-xs">
-          {(['podman', 'docker'] as const).map((rt) => (
-            <button
-              key={rt}
-              type="button"
-              onClick={() => setRuntime(rt)}
-              className={`${runtime === rt ? 'btn-primary' : 'seg-off'} w-20 py-1 text-center text-[10px] uppercase cursor-pointer`}
-            >
-              {rt}
-            </button>
-          ))}
+        <div className="flex items-center gap-2 mono text-xs">
+          {detectedRuntimes && !detectedRuntimes.podman && !detectedRuntimes.docker && (
+            <span className="text-[10px] font-bold px-2 py-1 rounded bg-accent-soft">
+              NO RUNTIME INSTALLED
+            </span>
+          )}
+          <div className="inline-flex items-center gap-1 p-1 rounded-lg border hairline surface">
+            {(['podman', 'docker'] as const).map((rt) => (
+              <button
+                key={rt}
+                type="button"
+                onClick={() => setRuntime(rt)}
+                className={`${runtime === rt ? 'btn-primary' : 'seg-off'} w-20 py-1 text-center text-[10px] uppercase cursor-pointer`}
+              >
+                {rt}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 
