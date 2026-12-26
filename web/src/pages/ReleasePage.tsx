@@ -718,9 +718,10 @@ export function ReleasePage({ nodes, currentNodeId, toast }: ReleasePageProps) {
                           opacity={st === 'standby' ? 0.55 : 1}
                         />
                         <text
-                          x="408"
-                          y="44"
+                          x="418"
+                          y="42"
                           textAnchor="middle"
+                          dominantBaseline="central"
                           fill={isLive ? 'var(--ink)' : 'var(--ink-muted)'}
                           fontSize="11"
                           fontWeight="600"
@@ -766,9 +767,10 @@ export function ReleasePage({ nodes, currentNodeId, toast }: ReleasePageProps) {
                           opacity={st === 'standby' ? 0.55 : 1}
                         />
                         <text
-                          x="408"
-                          y="170"
+                          x="418"
+                          y="194"
                           textAnchor="middle"
+                          dominantBaseline="central"
                           fill={isLive ? 'var(--ink)' : 'var(--ink-muted)'}
                           fontSize="11"
                           fontWeight="600"
