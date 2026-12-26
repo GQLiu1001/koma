@@ -205,8 +205,18 @@ export function ProxyPage({ nodeId, engine, onChangeEngine, onOpenCerts, toast }
     return (
       <section className="page-enter space-y-5">
         {headerBar}
-        <div className="panel-card p-8 max-w-2xl mx-auto mt-4 text-center mono text-xs ink-muted">
-          PROBING {engine.toUpperCase()} ON {nodeId.toUpperCase()}...
+        <div className="panel-card p-8 max-w-2xl mx-auto mt-4 space-y-5">
+          <div className="flex items-center justify-between gap-4">
+            <div className="space-y-2">
+              <span className="skel block h-5 w-24" />
+              <span className="skel block h-3.5 w-48" />
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="skel h-9 w-20" />
+              <span className="skel h-9 w-32" />
+            </div>
+          </div>
+          <span className="skel block h-12 w-full rounded-lg" />
         </div>
       </section>
     );

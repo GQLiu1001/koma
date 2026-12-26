@@ -28,10 +28,14 @@ interface StorePageProps {
   toast: (msg: string) => void;
 }
 
+const storeCache = new Map<string, Record<string, boolean>>();
+
 export function StorePage({ nodeId, toast }: StorePageProps) {
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<'all' | 'available' | 'installed'>('all');
-  const [installedMap, setInstalledMap] = useState<Record<string, boolean>>({});
+  const [installedMap, setInstalledMap] = useState<Record<string, boolean>>(
+    () => (nodeId ? storeCache.get(nodeId) ?? {} : {}),
+  );
   const [execLog, setExecLog] = useState<{ title: string; output: string } | null>(null);
 
   const probeInstalled = async () => {
@@ -46,13 +50,17 @@ export function StorePage({ nodeId, toast }: StorePageProps) {
       for (const line of res.stdout.split('\n')) {
         if (line.startsWith('OK:')) next[line.slice(3).trim()] = true;
       }
+      storeCache.set(nodeId, next);
       setInstalledMap(next);
     } catch {
-      setInstalledMap({});
+      if (!storeCache.has(nodeId)) setInstalledMap({});
     }
   };
 
   useEffect(() => {
+    if (nodeId && storeCache.has(nodeId)) {
+      setInstalledMap(storeCache.get(nodeId)!);
+    }
     probeInstalled();
   }, [nodeId]);
 

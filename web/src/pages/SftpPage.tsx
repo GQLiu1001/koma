@@ -16,17 +16,31 @@ interface SftpPageProps {
   toast: (msg: string) => void;
 }
 
+const sftpCache = new Map<string, FsEntry[]>();
+const sftpCwdCache = new Map<string, string>();
+
 export function SftpPage({ nodeId, toast }: SftpPageProps) {
-  const [cwd, setCwd] = useState('/root');
-  const [entries, setEntries] = useState<FsEntry[]>([]);
-  const [loading, setLoading] = useState(false);
+  const initialCwd = (nodeId && sftpCwdCache.get(nodeId)) || '/root';
+  const initialEntries = nodeId ? sftpCache.get(`${nodeId}:${initialCwd}`) : undefined;
+
+  const [cwd, setCwd] = useState(initialCwd);
+  const [entries, setEntries] = useState<FsEntry[]>(initialEntries ?? []);
+  const [loading, setLoading] = useState(Boolean(nodeId && !initialEntries));
   const [editFile, setEditFile] = useState<{ path: string; content: string } | null>(null);
 
-  const loadDir = async (dir = cwd) => {
+  const loadDir = async (dir = cwd, silent = false) => {
     if (!nodeId) return;
     const clean = dir.replace(/[^a-zA-Z0-9._/+-]/g, '') || '/';
+    const key = `${nodeId}:${clean}`;
     setCwd(clean);
-    setLoading(true);
+    sftpCwdCache.set(nodeId, clean);
+    const hit = sftpCache.get(key);
+    if (hit) {
+      setEntries(hit);
+      if (!silent) setLoading(false);
+    } else if (!silent) {
+      setLoading(true);
+    }
     try {
       const res = await api.exec(nodeId, `ls -lhA --time-style=long-iso "${clean}" 2>&1 | tail -n +2 | head -n 100`);
       const parsed: FsEntry[] = res.stdout
@@ -46,17 +60,34 @@ export function SftpPage({ nodeId, toast }: SftpPageProps) {
         })
         .filter((x): x is FsEntry => x !== null && x.name !== '.' && x.name !== '..');
       parsed.sort((a, b) => Number(b.isDir) - Number(a.isDir) || a.name.localeCompare(b.name));
+      sftpCache.set(key, parsed);
       setEntries(parsed);
     } catch {
-      setEntries([]);
+      if (!hit) setEntries([]);
     } finally {
       setLoading(false);
     }
   };
 
   useEffect(() => {
-    if (nodeId) loadDir(cwd);
-    else setEntries([]);
+    if (!nodeId) {
+      setEntries([]);
+      setLoading(false);
+      return;
+    }
+    const target = sftpCwdCache.get(nodeId) || '/root';
+    const hit = sftpCache.get(`${nodeId}:${target}`);
+    if (hit) {
+      setCwd(target);
+      setEntries(hit);
+      setLoading(false);
+      loadDir(target, true);
+    } else {
+      setCwd(target);
+      setEntries([]);
+      setLoading(true);
+      loadDir(target, false);
+    }
   }, [nodeId]);
 
   const joinPath = (base: string, name: string) => (base === '/' ? `/${name}` : `${base.replace(/\/$/, '')}/${name}`);
@@ -124,11 +155,28 @@ export function SftpPage({ nodeId, toast }: SftpPageProps) {
                 </td>
               </tr>
             ) : loading ? (
-              <tr>
-                <td colSpan={5} className="py-8 text-center ink-muted">
-                  LISTING {cwd}...
-                </td>
-              </tr>
+              [0, 1, 2, 3, 4, 5, 6, 7].map((i) => (
+                <tr key={i}>
+                  <td className="py-2.5 px-3">
+                    <div className="flex items-center gap-2">
+                      <span className="skel h-3.5 w-3.5 shrink-0" />
+                      <span className="skel h-3.5" style={{ width: `${35 + ((i * 19) % 45)}%` }} />
+                    </div>
+                  </td>
+                  <td className="py-2.5 px-3 hidden sm:table-cell">
+                    <span className="skel h-3.5 w-20" />
+                  </td>
+                  <td className="py-2.5 px-3">
+                    <span className="skel h-3.5 w-12" />
+                  </td>
+                  <td className="py-2.5 px-3 hidden md:table-cell">
+                    <span className="skel h-3.5 w-28" />
+                  </td>
+                  <td className="py-2.5 px-3 text-right">
+                    <span className="skel h-5 w-14 ml-auto" />
+                  </td>
+                </tr>
+              ))
             ) : entries.length === 0 ? (
               <tr>
                 <td colSpan={5} className="py-8 text-center ink-muted">

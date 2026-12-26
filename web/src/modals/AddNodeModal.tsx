@@ -14,6 +14,7 @@ interface AddNodeModalProps {
 export function AddNodeModal({ open, existingNodes, onClose, onAdded, toast }: AddNodeModalProps) {
   const [tab, setTab] = useState<'import' | 'manual'>('import');
   const [discovered, setDiscovered] = useState<(SshConfigHost & { checked: boolean })[]>([]);
+  const [discovering, setDiscovering] = useState(false);
   const [id, setId] = useState('');
   const [host, setHost] = useState('');
   const [user, setUser] = useState('root');
@@ -23,10 +24,12 @@ export function AddNodeModal({ open, existingNodes, onClose, onAdded, toast }: A
 
   useEffect(() => {
     if (!open) return;
+    setDiscovering(true);
     api
       .discoverSshConfig()
       .then((list) => setDiscovered(list.map((h) => ({ ...h, checked: true }))))
-      .catch(() => setDiscovered([]));
+      .catch(() => setDiscovered([]))
+      .finally(() => setDiscovering(false));
   }, [open]);
 
   const handleImport = async () => {
@@ -106,7 +109,17 @@ export function AddNodeModal({ open, existingNodes, onClose, onAdded, toast }: A
         {tab === 'import' ? (
           <div className="sub-anim flex-1 min-h-0 flex flex-col gap-3">
             <div className="flex-1 min-h-0 overflow-y-auto border hairline rounded-xl px-3.5 divide-y divide-[var(--line)]">
-              {discovered.length === 0 ? (
+              {discovering ? (
+                [0, 1, 2, 3].map((i) => (
+                  <div key={i} className="py-3 flex items-center gap-3">
+                    <span className="skel h-4 w-4 rounded shrink-0" />
+                    <div className="space-y-1.5 flex-1">
+                      <span className="skel block h-3.5 w-32" />
+                      <span className="skel block h-3 w-52" />
+                    </div>
+                  </div>
+                ))
+              ) : discovered.length === 0 ? (
                 <div className="py-10 text-center ink-muted text-[11px]">NO HOSTS FOUND IN ~/.ssh/config</div>
               ) : (
                 discovered.map((h, idx) => {

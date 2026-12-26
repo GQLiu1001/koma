@@ -20,11 +20,13 @@ import type { NodeItem, TabId } from './types/koma';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<TabId>('node');
+  const [booting, setBooting] = useState(true);
   const [nodes, setNodes] = useState<NodeItem[]>([]);
   const [currentNodeId, setCurrentNodeId] = useState('');
   const [version, setVersion] = useState('0.1.0');
   const [pendingApprovals, setPendingApprovals] = useState(0);
   const [proxyEngine, setProxyEngine] = useState<'caddy' | 'nginx'>('caddy');
+  const [obsidian, setObsidian] = useState(() => document.documentElement.classList.contains('obsidian'));
 
   const [addNodeOpen, setAddNodeOpen] = useState(false);
   const [aiOpen, setAiOpen] = useState(false);
@@ -43,7 +45,8 @@ export default function App() {
   const toast = useCallback((msg: string) => {
     setToastMsg(msg);
     if (toastTimer.current) window.clearTimeout(toastTimer.current);
-    toastTimer.current = window.setTimeout(() => setToastMsg(''), 2400);
+    const ms = msg.startsWith('ERR') ? 3800 : 2400;
+    toastTimer.current = window.setTimeout(() => setToastMsg(''), ms);
   }, []);
 
   const refreshMeta = useCallback(async () => {
@@ -55,6 +58,8 @@ export default function App() {
       setCurrentNodeId((prev) => (list.some((n) => n.id === prev) ? prev : list[0]?.id || ''));
     } catch {
       // backend unreachable
+    } finally {
+      setBooting(false);
     }
   }, []);
 
@@ -64,9 +69,16 @@ export default function App() {
 
   const handleToggleTheme = () => {
     document.documentElement.classList.add('theme-fade');
-    document.documentElement.classList.toggle('obsidian');
+    const next = !document.documentElement.classList.contains('obsidian');
+    document.documentElement.classList.toggle('obsidian', next);
+    setObsidian(next);
+    try {
+      localStorage.setItem('koma-theme', next ? 'obsidian' : 'polar');
+    } catch {
+      // ignore storage errors
+    }
     window.setTimeout(() => document.documentElement.classList.remove('theme-fade'), 220);
-    toast(document.documentElement.classList.contains('obsidian') ? 'THEME // OBSIDIAN' : 'THEME // POLAR');
+    toast(next ? 'THEME // OBSIDIAN' : 'THEME // POLAR');
   };
 
   const handleRemoveNode = async (id: string) => {
@@ -85,6 +97,8 @@ export default function App() {
   return (
     <>
       <Header
+        booting={booting}
+        obsidian={obsidian}
         nodes={nodes}
         currentNodeId={currentNodeId}
         version={version}
@@ -106,6 +120,7 @@ export default function App() {
           <main className="p-4 sm:p-6 lg:p-8 max-w-7xl w-full mx-auto space-y-6 min-w-0">
             {activeTab === 'node' && (
               <NodePage
+                booting={booting}
                 node={currentNode}
                 onOpenAddNode={() => setAddNodeOpen(true)}
                 onOpenGuard={(tab) => setGuardState({ open: true, tab })}

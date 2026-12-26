@@ -101,7 +101,7 @@ export function ReleasePage({ nodeId, toast }: ReleasePageProps) {
             ref={projBtnRef}
             type="button"
             onClick={() => setProjDrop((v) => !v)}
-            className="w-56 flex items-center justify-between gap-2 px-3 py-1.5 rounded-lg border-2 strong-border surface hover:bg-[var(--surface-alt)] cursor-pointer transition-colors"
+            className="w-56 flex items-center justify-between gap-2 px-3 py-1.5 rounded-lg border strong-border surface hover:bg-[var(--surface-alt)] cursor-pointer transition-colors"
           >
             <span className="flex items-center gap-2 min-w-0">
               <span className="mono text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-accent-soft shrink-0">
@@ -148,7 +148,7 @@ export function ReleasePage({ nodeId, toast }: ReleasePageProps) {
                 ref={envBtnRef}
                 type="button"
                 onClick={() => setEnvDrop((v) => !v)}
-                className="w-40 flex items-center justify-between gap-2 px-3 py-1.5 rounded-lg border-2 strong-border surface hover:bg-[var(--surface-alt)] cursor-pointer transition-colors"
+                className="w-40 flex items-center justify-between gap-2 px-3 py-1.5 rounded-lg border strong-border surface hover:bg-[var(--surface-alt)] cursor-pointer transition-colors"
               >
                 <span className="flex items-center gap-2 min-w-0">
                   <span className="mono text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-accent shrink-0">ENV</span>

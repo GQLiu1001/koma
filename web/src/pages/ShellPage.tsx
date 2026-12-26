@@ -55,7 +55,7 @@ export function ShellPage({ node, toast }: ShellPageProps) {
         </span>
       </div>
       <div
-        className="border-2 strong-border rounded-xl overflow-hidden flex flex-col h-[520px]"
+        className="border-2 strong-border rounded-xl overflow-hidden flex flex-col h-[calc(100vh-196px)] min-h-[420px]"
         style={{ background: 'var(--term-bg)', color: 'var(--term-ink)' }}
       >
         <pre ref={preRef} className="flex-1 p-4 mono text-xs leading-6 overflow-y-auto whitespace-pre-wrap">

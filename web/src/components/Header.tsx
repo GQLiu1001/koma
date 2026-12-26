@@ -1,9 +1,11 @@
 import { useRef, useState } from 'react';
-import { ChevronDown } from 'lucide-react';
+import { ChevronDown, Moon, Sun } from 'lucide-react';
 import type { NodeItem } from '../types/koma';
 import { PortalDropdown } from './PortalDropdown';
 
 interface HeaderProps {
+  booting: boolean;
+  obsidian: boolean;
   nodes: NodeItem[];
   currentNodeId: string;
   version: string;
@@ -17,6 +19,8 @@ interface HeaderProps {
 }
 
 export function Header({
+  booting,
+  obsidian,
   nodes,
   currentNodeId,
   version,
@@ -29,6 +33,7 @@ export function Header({
   onToggleTheme,
 }: HeaderProps) {
   const [menuOpen, setMenuOpen] = useState(false);
+  const [confirmDel, setConfirmDel] = useState<string | null>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const cur = nodes.find((n) => n.id === currentNodeId) || null;
   const label = cur ? `${cur.user}@${cur.host} :${cur.port}` : 'NO NODE';
@@ -56,21 +61,34 @@ export function Header({
           <button
             ref={triggerRef}
             type="button"
-            onClick={() => setMenuOpen((v) => !v)}
+            onClick={() => {
+              setConfirmDel(null);
+              setMenuOpen((v) => !v);
+            }}
             className="w-64 flex items-center justify-between gap-2 px-2.5 py-1 rounded-lg border strong-border surface hover:bg-[var(--surface-alt)] cursor-pointer transition-colors"
           >
-            <span className="flex items-center gap-2 min-w-0">
-              <span className={`${cur ? 'dot-live' : 'dot-off'} shrink-0`} />
-              <span className="font-bold truncate" title={label}>
-                {label}
+            {booting ? (
+              <span className="flex items-center gap-2 flex-1 min-w-0 py-0.5">
+                <span className="skel h-2 w-2 rounded-full shrink-0" />
+                <span className="skel h-3.5 w-36" />
               </span>
-            </span>
+            ) : (
+              <span className="flex items-center gap-2 min-w-0">
+                <span className={`${cur ? 'dot-live' : 'dot-off'} shrink-0`} />
+                <span className="font-bold truncate" title={label}>
+                  {label}
+                </span>
+              </span>
+            )}
             <ChevronDown size={13} className="shrink-0 ink-muted" />
           </button>
 
           <PortalDropdown
             open={menuOpen}
-            onClose={() => setMenuOpen(false)}
+            onClose={() => {
+              setConfirmDel(null);
+              setMenuOpen(false);
+            }}
             triggerRef={triggerRef}
             minWidth={256}
           >
@@ -80,6 +98,7 @@ export function Header({
               nodes.map((n) => {
                 const active = n.id === currentNodeId;
                 const txt = `${n.user}@${n.host} :${n.port}`;
+                const armed = confirmDel === n.id;
                 return (
                   <div
                     key={n.id}
@@ -90,6 +109,7 @@ export function Header({
                     <button
                       type="button"
                       onClick={() => {
+                        setConfirmDel(null);
                         setMenuOpen(false);
                         onSelectNode(n.id);
                       }}
@@ -107,12 +127,25 @@ export function Header({
                     </button>
                     {active ? (
                       <span className="accent font-extrabold shrink-0">✓</span>
-                    ) : (
+                    ) : armed ? (
                       <button
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
+                          setConfirmDel(null);
                           onRemoveNode(n.id);
+                        }}
+                        className="btn-accent px-1.5 py-0.5 text-[10px] cursor-pointer shrink-0"
+                      >
+                        DEL?
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        title="Remove node"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setConfirmDel(n.id);
                         }}
                         className="ink-muted hover:ink px-1.5 py-0.5 text-[11px] cursor-pointer shrink-0"
                       >
@@ -136,8 +169,8 @@ export function Header({
       </div>
 
       <div className="flex items-center gap-2">
-        <span className="hidden lg:inline-block mono text-[11px] font-semibold ink-soft mr-1">
-          RUST v{version} · {nodes.length} {nodes.length === 1 ? 'NODE' : 'NODES'}
+        <span className="hidden lg:inline-block mono text-[11px] font-semibold ink-muted mr-1">
+          v{version} · {nodes.length} {nodes.length === 1 ? 'NODE' : 'NODES'}
         </span>
         <button
           type="button"
@@ -158,9 +191,11 @@ export function Header({
         <button
           type="button"
           onClick={onToggleTheme}
-          className="btn-ghost px-2.5 py-1 text-[11px] mono tracking-wider uppercase cursor-pointer"
+          title={obsidian ? 'Switch to Polar light theme' : 'Switch to Obsidian dark theme'}
+          className="btn-ghost w-20 py-1 text-[11px] mono tracking-wider uppercase cursor-pointer inline-flex items-center justify-center gap-1.5"
         >
-          INVERT
+          {obsidian ? <Sun size={12} /> : <Moon size={12} />}
+          <span>{obsidian ? 'LIGHT' : 'DARK'}</span>
         </button>
       </div>
     </header>

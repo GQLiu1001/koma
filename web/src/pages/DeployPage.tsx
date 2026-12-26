@@ -15,11 +15,16 @@ interface DeployPageProps {
   toast: (msg: string) => void;
 }
 
+const deployRuntimeCache = new Map<string, { podman: boolean; docker: boolean }>();
+
 export function DeployPage({ nodeId, toast }: DeployPageProps) {
+  const cachedRt = nodeId ? deployRuntimeCache.get(nodeId) ?? null : null;
   const [stack, setStack] = useState('java');
   const [name, setName] = useState('app');
-  const [runtime, setRuntime] = useState<'podman' | 'docker'>('podman');
-  const [detectedRuntimes, setDetectedRuntimes] = useState<{ podman: boolean; docker: boolean } | null>(null);
+  const [runtime, setRuntime] = useState<'podman' | 'docker'>(
+    cachedRt ? (!cachedRt.podman && cachedRt.docker ? 'docker' : 'podman') : 'podman',
+  );
+  const [detectedRuntimes, setDetectedRuntimes] = useState<{ podman: boolean; docker: boolean } | null>(cachedRt);
   const [image, setImage] = useState(PRESETS[0].image);
   const [port, setPort] = useState(PRESETS[0].port);
   const [mem, setMem] = useState(PRESETS[0].mem);
@@ -32,6 +37,12 @@ export function DeployPage({ nodeId, toast }: DeployPageProps) {
       setDetectedRuntimes(null);
       return;
     }
+    const hit = deployRuntimeCache.get(nodeId);
+    if (hit) {
+      setDetectedRuntimes(hit);
+      if (!hit.podman && hit.docker) setRuntime('docker');
+      else if (hit.podman) setRuntime('podman');
+    }
     api
       .exec(
         nodeId,
@@ -40,7 +51,9 @@ export function DeployPage({ nodeId, toast }: DeployPageProps) {
       .then((res) => {
         const podman = res.stdout.includes('P:1');
         const docker = res.stdout.includes('D:1');
-        setDetectedRuntimes({ podman, docker });
+        const info = { podman, docker };
+        deployRuntimeCache.set(nodeId, info);
+        setDetectedRuntimes(info);
         if (!podman && docker) setRuntime('docker');
         else if (podman) setRuntime('podman');
       })

@@ -53,6 +53,8 @@ export function RuntimePage({ runtime, nodeId, onOpenLogs, toast }: RuntimePageP
   const [rawTabOut, setRawTabOut] = useState('');
   const [installing, setInstalling] = useState(false);
   const [installLog, setInstallLog] = useState('');
+  const [busyOp, setBusyOp] = useState<string | null>(null);
+  const [armedRm, setArmedRm] = useState<string | null>(null);
 
   // Quick + RUN modal
   const [runOpen, setRunOpen] = useState(false);
@@ -133,9 +135,22 @@ export function RuntimePage({ runtime, nodeId, onOpenLogs, toast }: RuntimePageP
   };
 
   const handleAction = async (name: string, act: 'start' | 'stop' | 'restart' | 'rm') => {
-    await api.containerAction(nodeId, runtime, name, act);
-    toast(`${runtime.toUpperCase()} ${act.toUpperCase()} // ${name}`);
-    loadContainers();
+    if (act === 'rm' && armedRm !== name) {
+      setArmedRm(name);
+      window.setTimeout(() => setArmedRm((cur) => (cur === name ? null : cur)), 3200);
+      return;
+    }
+    setArmedRm(null);
+    const opKey = `${name}:${act}`;
+    if (busyOp) return;
+    setBusyOp(opKey);
+    try {
+      await api.containerAction(nodeId, runtime, name, act);
+      toast(`${runtime.toUpperCase()} ${act.toUpperCase()} // ${name}`);
+      await loadContainers();
+    } finally {
+      setBusyOp(null);
+    }
   };
 
   const launchGui = async (name: string, port: number, up: boolean) => {
@@ -191,8 +206,18 @@ export function RuntimePage({ runtime, nodeId, onOpenLogs, toast }: RuntimePageP
             CHECKING
           </span>
         </div>
-        <div className="panel-card p-8 max-w-2xl mx-auto mt-4 text-center mono text-xs ink-muted">
-          PROBING {runtime.toUpperCase()} ON {nodeId.toUpperCase()}...
+        <div className="panel-card p-8 max-w-2xl mx-auto mt-4 space-y-5">
+          <div className="flex items-center justify-between gap-4">
+            <div className="space-y-2">
+              <span className="skel block h-5 w-28" />
+              <span className="skel block h-3.5 w-52" />
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="skel h-9 w-20" />
+              <span className="skel h-9 w-32" />
+            </div>
+          </div>
+          <span className="skel block h-12 w-full rounded-lg" />
         </div>
       </section>
     );
@@ -342,7 +367,7 @@ export function RuntimePage({ runtime, nodeId, onOpenLogs, toast }: RuntimePageP
                   <th className="py-2.5 px-2.5 font-bold">IMAGE</th>
                   <th className="py-2.5 px-2.5 font-bold hidden lg:table-cell w-[20%]">PORTS</th>
                   <th className="py-2.5 px-2.5 font-bold w-[72px]">STATE</th>
-                  <th className="py-2.5 px-3 font-bold text-right w-[252px]">ACTION</th>
+                  <th className="py-2.5 px-3 font-bold text-right w-[264px]">ACTION</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--line)]">
@@ -405,24 +430,27 @@ export function RuntimePage({ runtime, nodeId, onOpenLogs, toast }: RuntimePageP
                             </button>
                             <button
                               type="button"
+                              disabled={busyOp === `${c.name}:restart`}
                               onClick={() => handleAction(c.name, 'restart')}
-                              className="btn-ghost w-16 py-1 text-center text-[10px] uppercase cursor-pointer"
+                              className="btn-ghost w-16 py-1 text-center text-[10px] uppercase cursor-pointer disabled:opacity-50"
                             >
-                              RESTART
+                              {busyOp === `${c.name}:restart` ? '...' : 'RESTART'}
                             </button>
                             <button
                               type="button"
+                              disabled={busyOp === `${c.name}:${c.up ? 'stop' : 'start'}`}
                               onClick={() => handleAction(c.name, c.up ? 'stop' : 'start')}
-                              className={`${c.up ? 'btn-ghost' : 'btn-accent'} w-14 py-1 text-center text-[10px] uppercase cursor-pointer`}
+                              className={`${c.up ? 'btn-ghost' : 'btn-accent'} w-14 py-1 text-center text-[10px] uppercase cursor-pointer disabled:opacity-50`}
                             >
-                              {c.up ? 'STOP' : 'START'}
+                              {busyOp === `${c.name}:${c.up ? 'stop' : 'start'}` ? '...' : c.up ? 'STOP' : 'START'}
                             </button>
                             <button
                               type="button"
+                              disabled={busyOp === `${c.name}:rm`}
                               onClick={() => handleAction(c.name, 'rm')}
-                              className="btn-ghost w-10 py-1 text-center text-[10px] uppercase cursor-pointer"
+                              className={`${armedRm === c.name ? 'btn-accent' : 'btn-ghost'} w-13 py-1 text-center text-[10px] uppercase cursor-pointer disabled:opacity-50`}
                             >
-                              RM
+                              {busyOp === `${c.name}:rm` ? '...' : armedRm === c.name ? 'SURE?' : 'RM'}
                             </button>
                           </div>
                         </td>

@@ -5,6 +5,7 @@ import type { GuardTab } from '../modals/GuardModal';
 import type { NodeItem, NodeTelemetry, TabId } from '../types/koma';
 
 interface NodePageProps {
+  booting?: boolean;
   node: NodeItem | null;
   onOpenAddNode: () => void;
   onOpenGuard: (tab: GuardTab) => void;
@@ -21,7 +22,7 @@ interface NodeCacheEntry {
 
 const nodeCache = new Map<string, NodeCacheEntry>();
 
-export function NodePage({ node, onOpenAddNode, onOpenGuard, onSwitchTab, toast }: NodePageProps) {
+export function NodePage({ booting = false, node, onOpenAddNode, onOpenGuard, onSwitchTab, toast }: NodePageProps) {
   const initial = node ? nodeCache.get(node.id) : undefined;
   const [tel, setTel] = useState<NodeTelemetry | null>(initial?.tel ?? null);
   const [live, setLive] = useState(true);
@@ -122,7 +123,7 @@ export function NodePage({ node, onOpenAddNode, onOpenGuard, onSwitchTab, toast 
 
   const fmtNet = (k: number) => (k >= 1024 ? `${(k / 1024).toFixed(1)}M/s` : `${k}K/s`);
 
-  if (!node) {
+  if (!node && !booting) {
     return (
       <section className="page-enter space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-4 border-b-2 strong-border pb-3 min-h-[52px]">
@@ -144,7 +145,7 @@ export function NodePage({ node, onOpenAddNode, onOpenGuard, onSwitchTab, toast 
     );
   }
 
-  const isLoading = !tel;
+  const isLoading = booting || !node || !tel;
   const memPct = tel?.mem_total_mb ? Math.round((tel.mem_used_mb / tel.mem_total_mb) * 100) : 0;
   const skelRows = [0, 1, 2, 3, 4, 5];
 

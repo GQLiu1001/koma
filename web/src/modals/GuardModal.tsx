@@ -42,9 +42,17 @@ export function GuardModal({ open, initialTab, nodeId, onClose, toast }: GuardMo
   const [backupFiles, setBackupFiles] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
 
+  const switchTab = (next: GuardTab) => {
+    setTab(next);
+    if (nodeId && next !== 'alerts') setLoading(true);
+  };
+
   useEffect(() => {
-    if (open) setTab(initialTab);
-  }, [open, initialTab]);
+    if (open) {
+      setTab(initialTab);
+      if (nodeId && initialTab !== 'alerts') setLoading(true);
+    }
+  }, [open, initialTab, nodeId]);
 
   const loadTabData = async (target: GuardTab) => {
     if (!nodeId) return;
@@ -138,7 +146,7 @@ export function GuardModal({ open, initialTab, nodeId, onClose, toast }: GuardMo
             <button
               key={k}
               type="button"
-              onClick={() => setTab(k)}
+              onClick={() => switchTab(k)}
               className={`${tab === k ? 'btn-primary' : 'seg-off'} w-full py-1.5 text-center text-[11px] cursor-pointer`}
             >
               {lbl}
@@ -295,9 +303,19 @@ export function GuardModal({ open, initialTab, nodeId, onClose, toast }: GuardMo
                 </button>
               </div>
               <div className="flex-1 min-h-0 border hairline rounded-xl divide-y divide-[var(--line)] overflow-y-auto">
-                {filteredAuth.length === 0 ? (
+                {loading && filteredAuth.length === 0 ? (
+                  [0, 1, 2, 3, 4].map((i) => (
+                    <div key={i} className="px-3.5 py-3 flex items-center justify-between gap-3">
+                      <div className="space-y-1.5 flex-1">
+                        <span className="skel block h-3.5 w-44" />
+                        <span className="skel block h-3 w-64" />
+                      </div>
+                      <span className="skel h-6 w-16 shrink-0" />
+                    </div>
+                  ))
+                ) : filteredAuth.length === 0 ? (
                   <div className="py-10 text-center ink-muted text-[11px]">
-                    {!nodeId ? 'ADD AN SSH NODE TO INSPECT AUTH LOGS' : loading ? 'LOADING...' : 'NO AUTH RECORDS'}
+                    {!nodeId ? 'ADD AN SSH NODE TO INSPECT AUTH LOGS' : 'NO AUTH RECORDS'}
                   </div>
                 ) : (
                   filteredAuth.map((a, idx) => (
@@ -336,9 +354,15 @@ export function GuardModal({ open, initialTab, nodeId, onClose, toast }: GuardMo
           {tab === 'cron' && (
             <>
               <div className="flex-1 min-h-0 border hairline rounded-xl divide-y divide-[var(--line)] overflow-y-auto">
-                {cronLines.length === 0 ? (
+                {loading && cronLines.length === 0 ? (
+                  [0, 1, 2, 3].map((i) => (
+                    <div key={i} className="px-3.5 py-3">
+                      <span className="skel block h-3.5" style={{ width: `${45 + ((i * 17) % 40)}%` }} />
+                    </div>
+                  ))
+                ) : cronLines.length === 0 ? (
                   <div className="py-10 text-center ink-muted text-[11px]">
-                    {!nodeId ? 'SELECT AN SSH NODE FIRST' : loading ? 'LOADING...' : 'NO CRONTAB ENTRIES ON NODE'}
+                    {!nodeId ? 'SELECT AN SSH NODE FIRST' : 'NO CRONTAB ENTRIES ON NODE'}
                   </div>
                 ) : (
                   cronLines.map((line, i) => (
