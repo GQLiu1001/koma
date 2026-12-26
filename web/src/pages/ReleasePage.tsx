@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Check, ChevronDown, Copy, GitCommit, Lock, Plus, SlidersHorizontal, Terminal } from 'lucide-react';
+import { Check, ChevronDown, Copy, GitCommit, Lock, Plus, RotateCcw, SlidersHorizontal, Terminal } from 'lucide-react';
 import { api } from '../api/client';
 import { startStreamingTask, useTask } from '../api/tasks';
 import { Modal } from '../components/Modal';
@@ -13,6 +13,13 @@ interface EnvVar {
   secret: boolean;
 }
 
+interface ReleaseHistoryItem {
+  image: string;
+  slot: 'blue' | 'green';
+  at: string;
+  kind?: 'release' | 'rollback';
+}
+
 interface EnvCfg {
   name: string;
   domain: string;
@@ -22,6 +29,7 @@ interface EnvCfg {
   blueImage?: string;
   greenImage?: string;
   deployedImage: string;
+  history?: ReleaseHistoryItem[];
   vars: EnvVar[];
 }
 
@@ -305,14 +313,19 @@ export function ReleasePage({ nodes, currentNodeId, toast }: ReleasePageProps) {
     });
   };
 
-  // Strict 4-stage SSH Blue-Green pipeline: if proxy validation/reload fails, ABORT before draining old container!
-  const deployToSlot = async (targetSlot: 'blue' | 'green') => {
+  // Strict 4-stage SSH Blue-Green pipeline (supports both fresh 'release' and zero-pull instant 'rollback')
+  const deployToSlot = async (targetSlot: 'blue' | 'green', mode: 'release' | 'rollback' = 'release') => {
     if (!curProj || !curEnv || releasing) return;
     if (!targetNode) {
       toast('Connect an SSH host before deploying');
       return;
     }
-    const img = (releaseTag.trim() || curProj.image).replace(/'/g, '');
+    const prevSlotImg = targetSlot === 'blue' ? curEnv.blueImage : curEnv.greenImage;
+    const isRollback = mode === 'rollback';
+    const img = (isRollback ? prevSlotImg || curEnv.deployedImage || curProj.image : releaseTag.trim() || curProj.image).replace(
+      /'/g,
+      '',
+    );
     const targetPort = targetSlot === 'blue' ? curEnv.bluePort : curEnv.greenPort;
     const oldSlot = targetSlot === 'blue' ? 'green' : 'blue';
     const newContainer = `${curProj.id}-${curEnv.name}-${targetSlot}`;
@@ -334,21 +347,41 @@ export function ReleasePage({ nodes, currentNodeId, toast }: ReleasePageProps) {
     const caddyConf = `/etc/caddy/conf.d/koma-${curProj.id}-${curEnv.name}.caddy`;
     const envFlags = curEnv.vars.map((v) => `-e '${v.k}=${v.v.replace(/'/g, `'\\''`)}'`).join(' ');
 
+    const startStepScript = isRollback
+      ? [
+          `echo "__STAGE__:start:running:$(ts)|Rolling back to standby ${targetSlot} slot (:${targetPort})"`,
+          `($RT network inspect koma-net >/dev/null 2>&1 || $RT network create koma-net >/dev/null 2>&1 || true)`,
+          `if $RT container inspect '${newContainer}' >/dev/null 2>&1; then`,
+          `  if ! $RT start '${newContainer}'; then echo "__STAGE__:start:failed:$(ts)|Failed to wake standby container"; exit 12; fi`,
+          `  echo "__STAGE__:start:ok:$(ts)|Woke preserved ${targetSlot} container (${shortTag(img)})"`,
+          `else`,
+          `  if ! $RT run -d --restart=always --network koma-net --name '${newContainer}' ${envFlags} -p 127.0.0.1:${targetPort}:${curProj.containerPort} '${img}'; then echo "__STAGE__:start:failed:$(ts)|Rollback container launch failed"; exit 12; fi`,
+          `  echo "__STAGE__:start:ok:$(ts)|Recreated ${targetSlot} container (${shortTag(img)})"`,
+          `fi`,
+        ].join('\n')
+      : [
+          `echo "__STAGE__:start:running:$(ts)|Starting ${shortTag(img)} on ${targetSlot} (:${targetPort})"`,
+          `($RT network inspect koma-net >/dev/null 2>&1 || $RT network create koma-net >/dev/null 2>&1 || true)`,
+          `$RT rm -f '${newContainer}' >/dev/null 2>&1 || true`,
+          `if ! $RT run -d --pull=always --restart=always --network koma-net --name '${newContainer}' ${envFlags} -p 127.0.0.1:${targetPort}:${curProj.containerPort} '${img}'; then echo "__STAGE__:start:failed:$(ts)|Container launch failed"; exit 12; fi`,
+          `echo "__STAGE__:start:ok:$(ts)|${shortTag(img)} container started"`,
+        ].join('\n');
+
+    const failCleanupCmd = isRollback
+      ? `$RT stop '${newContainer}' >/dev/null 2>&1 || true`
+      : `$RT rm -f '${newContainer}' >/dev/null 2>&1 || true`;
+
     const script = [
       'set -e',
       '[ -f "$HOME/.config/containers/auth.json" ] && export REGISTRY_AUTH_FILE="$HOME/.config/containers/auth.json" || true',
       'ts() { date +%H:%M:%S; }',
       'RT=$(command -v podman >/dev/null 2>&1 && echo podman || (command -v docker >/dev/null 2>&1 && echo docker || echo ""))',
       'if [ -z "$RT" ]; then echo "__STAGE__:start:failed:$(ts)|No container runtime (Podman/Docker) installed"; exit 12; fi',
-      `echo "__STAGE__:start:running:$(ts)|Starting ${shortTag(img)} on ${targetSlot} (:${targetPort})"`,
-      `($RT network inspect koma-net >/dev/null 2>&1 || $RT network create koma-net >/dev/null 2>&1 || true)`,
-      `$RT rm -f '${newContainer}' >/dev/null 2>&1 || true`,
-      `if ! $RT run -d --pull=always --restart=always --network koma-net --name '${newContainer}' ${envFlags} -p 127.0.0.1:${targetPort}:${curProj.containerPort} '${img}'; then echo "__STAGE__:start:failed:$(ts)|Container launch failed"; exit 12; fi`,
-      `echo "__STAGE__:start:ok:$(ts)|${shortTag(img)} container started"`,
+      startStepScript,
       `echo "__STAGE__:health:running:$(ts)|GET http://127.0.0.1:${targetPort} health probe..."`,
       'OK=0',
       `for i in $(seq 1 45); do sleep 1; if ! $RT inspect -f '{{.State.Running}}' '${newContainer}' 2>/dev/null | grep -qx true; then break; fi; if curl -sSI --max-time 2 "http://127.0.0.1:${targetPort}" >/dev/null 2>&1; then OK=1; break; fi; done`,
-      `if [ "$OK" -ne 1 ]; then echo "__STAGE__:health:failed:$(ts)|Health check failed on :${targetPort}"; $RT logs --tail 100 '${newContainer}' >&2 || true; $RT rm -f '${newContainer}' >/dev/null 2>&1 || true; exit 13; fi`,
+      `if [ "$OK" -ne 1 ]; then echo "__STAGE__:health:failed:$(ts)|Health check failed on :${targetPort}"; $RT logs --tail 100 '${newContainer}' >&2 || true; ${failCleanupCmd}; exit 13; fi`,
       `echo "__STAGE__:health:ok:$(ts)|Health check passed (127.0.0.1:${targetPort})"`,
       `echo "__STAGE__:switch:running:$(ts)|Switching proxy traffic -> ${targetSlot} (:${targetPort})"`,
       // Strict proxy switch: NO `|| true` swallowing reload failures! Roll back config & abort if proxy reload fails!
@@ -384,34 +417,42 @@ export function ReleasePage({ nodes, currentNodeId, toast }: ReleasePageProps) {
     await startStreamingTask({
       key: releaseTaskKey,
       tab: 'release',
-      label: `Release ${projSnapshot.id}`,
+      label: `${isRollback ? 'Rollback' : 'Release'} ${projSnapshot.id}`,
       nodeId: nodeSnapshot.id,
       command: script,
       headerLine: `__META__:slot=${targetSlot}:tag=${img}\n`,
       onFinish: async (res) => {
         if (res.exit_code === 0) {
+          const stamp = new Date().toTimeString().slice(0, 5);
+          const nextHistoryItem: ReleaseHistoryItem = {
+            image: img,
+            slot: targetSlot,
+            at: stamp,
+            kind: isRollback ? 'rollback' : 'release',
+          };
           const nextProj: ProjectCfg = {
             ...projSnapshot,
             targetNodeId: nodeSnapshot.id,
-            image: img,
-            envs: projSnapshot.envs.map((e) =>
-              e.name === envSnapshot.name
-                ? {
-                    ...e,
-                    activeSlot: targetSlot,
-                    deployedImage: img,
-                    blueImage: targetSlot === 'blue' ? img : e.blueImage,
-                    greenImage: targetSlot === 'green' ? img : e.greenImage,
-                  }
-                : e,
-            ),
+            image: isRollback ? projSnapshot.image : img,
+            envs: projSnapshot.envs.map((e) => {
+              if (e.name !== envSnapshot.name) return e;
+              const prevHist = e.history || [];
+              return {
+                ...e,
+                activeSlot: targetSlot,
+                deployedImage: img,
+                blueImage: targetSlot === 'blue' ? img : e.blueImage || (e.activeSlot === 'blue' ? e.deployedImage : undefined),
+                greenImage: targetSlot === 'green' ? img : e.greenImage || (e.activeSlot === 'green' ? e.deployedImage : undefined),
+                history: [nextHistoryItem, ...prevHist].slice(0, 6),
+              };
+            }),
           };
           await saveProject(nextProj);
           clearProxyCache();
-          toast(`Live on ${targetSlot} (:${targetPort})`);
+          toast(`${isRollback ? 'Rolled back to' : 'Live on'} ${targetSlot} (:${targetPort})`);
         } else {
           setRawLogOpen(true);
-          toast('Release aborted — live traffic unchanged');
+          toast(`${isRollback ? 'Rollback' : 'Release'} aborted — live traffic unchanged`);
         }
       },
     });
@@ -424,6 +465,12 @@ export function ReleasePage({ nodes, currentNodeId, toast }: ReleasePageProps) {
       : curEnv?.activeSlot ?? null;
 
   const nextCandidateSlot: 'blue' | 'green' = effectiveLiveSlot === 'blue' ? 'green' : 'blue';
+  const standbyPrevImage = curEnv
+    ? nextCandidateSlot === 'blue'
+      ? curEnv.blueImage
+      : curEnv.greenImage
+    : undefined;
+  const canInstantRollback = Boolean(effectiveLiveSlot && standbyPrevImage && !releasing && targetNode);
 
   const getSlotVisualState = (slot: 'blue' | 'green'): 'live' | 'checking' | 'failed' | 'standby' => {
     const anyFailed = Object.values(pipeline.stages).some((s) => s === 'failed');
@@ -592,31 +639,70 @@ export function ReleasePage({ nodes, currentNodeId, toast }: ReleasePageProps) {
       ) : (
         <div className="space-y-4">
           {/* Release Action Bar */}
-          <div className="panel-card px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
-            <div className="flex items-center gap-2.5 flex-1 min-w-[240px]">
-              <GitCommit size={14} className="ink-muted shrink-0" />
-              <input
-                value={releaseTag || curProj.image}
-                onChange={(e) => setReleaseTag(e.target.value)}
-                placeholder="ghcr.io/org/service:v2.4.2"
-                className="flex-1 px-3 py-1.5 mono text-xs font-medium surface-alt border hairline focus:outline-none focus:border-[var(--accent)]"
-              />
+          <div className="panel-card px-4 py-3 space-y-2.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 flex-1 min-w-[240px]">
+                <GitCommit size={14} className="ink-muted shrink-0" />
+                <input
+                  value={releaseTag || curProj.image}
+                  onChange={(e) => setReleaseTag(e.target.value)}
+                  placeholder="ghcr.io/org/service:v2.4.2"
+                  className="flex-1 px-3 py-1.5 mono text-xs font-medium surface-alt border hairline focus:outline-none focus:border-[var(--accent)]"
+                />
+              </div>
+              <div className="flex items-center gap-2.5">
+                <span className="text-xs ink-muted hidden sm:inline">
+                  Host: <b className="ink">{targetNode ? targetNode.id : 'None'}</b>
+                </span>
+                <button
+                  type="button"
+                  disabled={!canInstantRollback}
+                  onClick={() => deployToSlot(nextCandidateSlot, 'rollback')}
+                  title={
+                    standbyPrevImage
+                      ? `Instant rollback to preserved ${nextCandidateSlot} container (${shortTag(standbyPrevImage)})`
+                      : 'Available after both Blue & Green slots have served a release'
+                  }
+                  className="btn-ghost px-3 py-1.5 text-xs inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
+                >
+                  <RotateCcw size={12} />
+                  <span>
+                    Rollback{standbyPrevImage ? ` (${nextCandidateSlot === 'blue' ? 'Blue' : 'Green'})` : ''}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  disabled={releasing || !targetNode}
+                  onClick={() => deployToSlot(nextCandidateSlot, 'release')}
+                  className="btn-accent px-4 py-1.5 text-xs cursor-pointer disabled:opacity-45"
+                >
+                  {releasing
+                    ? `Running · ${releaseTask?.elapsedSec ?? 0}s`
+                    : `Release to ${nextCandidateSlot === 'blue' ? 'Blue' : 'Green'}`}
+                </button>
+              </div>
             </div>
-            <div className="flex items-center gap-3">
-              <span className="text-xs ink-muted">
-                Host: <b className="ink">{targetNode ? targetNode.id : 'None'}</b>
-              </span>
-              <button
-                type="button"
-                disabled={releasing || !targetNode}
-                onClick={() => deployToSlot(nextCandidateSlot)}
-                className="btn-accent px-4 py-1.5 text-xs cursor-pointer disabled:opacity-45"
-              >
-                {releasing
-                  ? `Releasing · ${releaseTask?.elapsedSec ?? 0}s`
-                  : `Release to ${nextCandidateSlot === 'blue' ? 'Blue' : 'Green'}`}
-              </button>
-            </div>
+
+            {curEnv.history && curEnv.history.length > 0 && (
+              <div className="flex items-center gap-1.5 flex-wrap pt-1 border-t hairline text-[11px]">
+                <span className="ink-muted mr-1">Recent:</span>
+                {curEnv.history.map((h, idx) => (
+                  <button
+                    key={`${h.slot}-${h.at}-${idx}`}
+                    type="button"
+                    onClick={() => setReleaseTag(h.image)}
+                    title={`Click to fill image tag: ${h.image}`}
+                    className="px-2 py-0.5 rounded-md surface-alt border hairline hover:strong-border mono inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <span className={idx === 0 ? 'dot-healthy' : 'dot-off'} />
+                    <span className="font-medium">{shortTag(h.image)}</span>
+                    <span className="ink-muted">
+                      {h.slot === 'blue' ? 'Blue' : 'Green'} · {h.at}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
 
           {/* Live SVG Traffic Topology Canvas */}
@@ -878,32 +964,39 @@ export function ReleasePage({ nodes, currentNodeId, toast }: ReleasePageProps) {
                           {statusText}
                         </text>
 
-                        {st === 'standby' && !releasing && targetNode && (
-                          <g
-                            className="cursor-pointer"
-                            onClick={() => deployToSlot(slot)}
-                          >
-                            <rect
-                              x="184"
-                              y="52"
-                              width="66"
-                              height="22"
-                              rx="6"
-                              fill="var(--surface-alt)"
-                              stroke="var(--line)"
-                            />
-                            <text
-                              x="217"
-                              y="66"
-                              textAnchor="middle"
-                              fill="var(--ink-soft)"
-                              fontSize="10.5"
-                              fontWeight="600"
+                        {st === 'standby' && !releasing && targetNode && (() => {
+                          const hasSavedSlotBuild = Boolean(
+                            slot === 'blue' ? curEnv.blueImage : curEnv.greenImage,
+                          );
+                          return (
+                            <g
+                              className="cursor-pointer"
+                              onClick={() =>
+                                deployToSlot(slot, hasSavedSlotBuild ? 'rollback' : 'release')
+                              }
                             >
-                              Deploy
-                            </text>
-                          </g>
-                        )}
+                              <rect
+                                x="178"
+                                y="52"
+                                width="72"
+                                height="22"
+                                rx="6"
+                                fill="var(--surface-alt)"
+                                stroke="var(--line)"
+                              />
+                              <text
+                                x="214"
+                                y="66"
+                                textAnchor="middle"
+                                fill="var(--ink-soft)"
+                                fontSize="10.5"
+                                fontWeight="600"
+                              >
+                                {hasSavedSlotBuild ? 'Rollback' : 'Deploy'}
+                              </text>
+                            </g>
+                          );
+                        })()}
                       </g>
                     );
                   })}
