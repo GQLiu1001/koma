@@ -57,17 +57,39 @@ pub struct NodeTestResult {
 pub struct NodeTelemetry {
     pub node_id: String,
     pub live: bool,
+    pub os_pretty: String,
+    pub cores: u32,
     pub load_avg: String,
     pub cpu_pct: f64,
+    pub cpu_usr: f64,
+    pub cpu_sys: f64,
+    pub cpu_iow: f64,
     pub mem_used_mb: u64,
     pub mem_total_mb: u64,
+    pub mem_cache_mb: u64,
+    pub net_rx_bytes: u64,
+    pub net_tx_bytes: u64,
     pub disk_pct: u64,
+    pub disk_dev: String,
+    pub disk_used: String,
+    pub disk_total: String,
+    pub disk_inodes: String,
+    pub proc_count: u32,
+    pub tcp_count: u32,
     pub uptime: String,
     #[serde(default)]
     pub processes: Vec<ProcRow>,
     #[serde(default)]
     pub ports: Vec<String>,
+    #[serde(default)]
+    pub daemons: Vec<DaemonRow>,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonRow {
+    pub name: String,
+    pub status: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -297,13 +297,16 @@
 
         <!-- TAB: NODE -->
         <section id="tab-node" class="tab-panel space-y-5">
-          <div class="flex flex-wrap items-center justify-between gap-4 border-b-2 strong-border pb-3">
+          <div class="flex flex-wrap items-end justify-between gap-4 border-b-2 strong-border pb-3">
             <h1 id="nodeTitle" class="text-xl font-extrabold tracking-tight">NO NODE SELECTED</h1>
             <div class="flex items-center gap-3 mono text-xs font-bold">
               <span>LOAD <span id="loadAvg" class="accent">—</span></span>
-              <span class="ink-muted">|</span>
-              <span id="uptimeLbl" class="ink-soft">—</span>
-              <button type="button" onclick="refreshActiveNode()" class="btn-ghost px-2.5 py-1 text-[11px] uppercase cursor-pointer">REFRESH</button>
+              <span class="ink-muted hidden sm:inline">|</span>
+              <span class="hidden sm:inline">PROCS <span id="procCnt">—</span></span>
+              <span class="ink-muted hidden sm:inline">|</span>
+              <span class="hidden sm:inline">TCP <span id="tcpCnt">—</span></span>
+              <button id="livePollBtn" type="button" onclick="toggleLivePoll()" class="btn-accent w-24 py-1 text-center text-[10px] uppercase cursor-pointer">● LIVE 3S</button>
+              <button type="button" onclick="refreshActiveNode()" class="btn-ghost px-2.5 py-1 text-[10px] uppercase cursor-pointer">↻</button>
             </div>
           </div>
 
@@ -316,42 +319,73 @@
           </div>
 
           <div id="nodeTelemetryWrap" class="hidden space-y-5">
-            <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <!-- 4 Bold Industrial KPI Cards with Real Live SVG Sparklines -->
+            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
               <div class="panel-card p-4 space-y-2.5">
                 <div class="flex justify-between items-baseline">
-                  <span class="mono text-[11px] font-bold tracking-[0.14em] uppercase ink-muted">CPU LOAD</span>
+                  <span class="mono text-[11px] font-bold tracking-[0.14em] uppercase ink-muted">CPU UTIL</span>
                   <span id="cpuVal" class="mono text-2xl font-extrabold tracking-tight">—</span>
                 </div>
-                <div class="bar-track"><div id="cpuBar" class="bar-fill" style="width:0%"></div></div>
+                <svg id="cpuChart" class="w-full h-12" viewBox="0 0 180 48" preserveAspectRatio="none"></svg>
+                <div class="flex justify-between mono text-[11px] font-semibold ink-soft pt-1 border-t hairline">
+                  <span id="cpuUsrSys">USR — · SYS —</span><span id="cpuIow">IOW —</span>
+                </div>
               </div>
+
               <div class="panel-card p-4 space-y-2.5">
                 <div class="flex justify-between items-baseline">
                   <span class="mono text-[11px] font-bold tracking-[0.14em] uppercase ink-muted">MEMORY</span>
                   <span id="memVal" class="mono text-2xl font-extrabold tracking-tight">—</span>
                 </div>
-                <div class="bar-track"><div id="memBar" class="bar-fill" style="width:0%"></div></div>
-                <div id="memSub" class="mono text-[11px] ink-muted">—</div>
+                <svg id="memChart" class="w-full h-12" viewBox="0 0 180 48" preserveAspectRatio="none"></svg>
+                <div class="flex justify-between mono text-[11px] font-semibold ink-soft pt-1 border-t hairline">
+                  <span id="memSub">—</span><span id="memCache">CACHE —</span>
+                </div>
               </div>
+
               <div class="panel-card p-4 space-y-2.5">
                 <div class="flex justify-between items-baseline">
-                  <span class="mono text-[11px] font-bold tracking-[0.14em] uppercase ink-muted">STORAGE (/)</span>
+                  <span class="mono text-[11px] font-bold tracking-[0.14em] uppercase ink-muted">NET I/O</span>
+                  <span id="netVal" class="mono text-2xl font-extrabold tracking-tight accent">—</span>
+                </div>
+                <svg id="netChart" class="w-full h-12" viewBox="0 0 180 48" preserveAspectRatio="none"></svg>
+                <div class="flex justify-between mono text-[11px] font-semibold ink-soft pt-1 border-t hairline">
+                  <span id="netRx">↓ —</span><span id="netTx">↑ —</span>
+                </div>
+              </div>
+
+              <div class="panel-card p-4 space-y-2.5">
+                <div class="flex justify-between items-baseline">
+                  <span class="mono text-[11px] font-bold tracking-[0.14em] uppercase ink-muted">STORAGE</span>
                   <span id="diskVal" class="mono text-2xl font-extrabold tracking-tight">—</span>
                 </div>
-                <div class="bar-track"><div id="diskBar" class="bar-fill-accent" style="width:0%"></div></div>
+                <div class="py-2 space-y-2">
+                  <div class="bar-track"><div id="diskBar" class="bar-fill-accent" style="width:0%"></div></div>
+                  <div class="flex justify-between mono text-[11px] font-semibold">
+                    <span id="diskDev" class="truncate" title="/">/</span><span id="diskCap" class="shrink-0">—</span>
+                  </div>
+                  <div class="flex justify-between mono text-[11px] ink-muted">
+                    <span id="diskInodes">INODES —</span><span id="uptimeLbl" class="truncate" title="">—</span>
+                  </div>
+                </div>
+                <div class="flex justify-between mono text-[11px] font-semibold ink-soft pt-1 border-t hairline">
+                  <span id="coreSpec">—</span><span>SSH LIVE</span>
+                </div>
               </div>
             </div>
 
+            <!-- Middle 3-Column Dense Grid: Processes + Ports + Daemons -->
             <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
-              <div class="lg:col-span-7 panel-card flex flex-col">
+              <div class="lg:col-span-5 panel-card flex flex-col">
                 <div class="px-4 py-2.5 border-b hairline surface-alt mono text-xs font-extrabold tracking-[0.14em] uppercase">PROCESSES</div>
-                <div class="overflow-y-auto max-h-60">
+                <div class="overflow-y-auto max-h-56">
                   <table class="w-full table-fixed text-left border-collapse mono text-xs">
                     <thead>
                       <tr class="border-b hairline text-[10px] uppercase ink-muted">
-                        <th class="py-2 px-3 font-bold w-20">PID</th>
+                        <th class="py-2 px-3 font-bold w-16">PID</th>
                         <th class="py-2 px-3 font-bold">PROC</th>
-                        <th class="py-2 px-3 font-bold text-right w-20">CPU</th>
-                        <th class="py-2 px-3 font-bold text-right w-20">RSS</th>
+                        <th class="py-2 px-3 font-bold text-right w-16">CPU</th>
+                        <th class="py-2 px-3 font-bold text-right w-16">RSS</th>
                       </tr>
                     </thead>
                     <tbody id="procBody" class="divide-y divide-[var(--line)]"></tbody>
@@ -359,12 +393,17 @@
                 </div>
               </div>
 
-              <div class="lg:col-span-5 panel-card flex flex-col">
+              <div class="lg:col-span-3 panel-card flex flex-col">
                 <div class="px-4 py-2.5 border-b hairline surface-alt flex items-center justify-between">
                   <span class="mono text-xs font-extrabold tracking-[0.14em] uppercase">PORTS</span>
                   <button onclick="openGuardModal('auth')" class="mono text-[10px] font-bold accent hover:underline cursor-pointer">SSH AUTH →</button>
                 </div>
-                <div id="portsBody" class="divide-y divide-[var(--line)] mono text-xs px-4 max-h-60 overflow-y-auto"></div>
+                <div id="portsBody" class="divide-y divide-[var(--line)] mono text-xs px-4 max-h-56 overflow-y-auto"></div>
+              </div>
+
+              <div class="lg:col-span-4 panel-card flex flex-col">
+                <div class="px-4 py-2.5 border-b hairline surface-alt mono text-xs font-extrabold tracking-[0.14em] uppercase">DAEMONS</div>
+                <div id="daemonsBody" class="divide-y divide-[var(--line)] mono text-xs px-4 max-h-56 overflow-y-auto"></div>
               </div>
             </div>
           </div>
@@ -805,6 +844,7 @@
 
     window.selectNode = async (id) => {
       currentNodeId = id;
+      resetSparklines();
       closeAllDrops();
       renderNodeMenu();
       await refreshActiveNode();
@@ -923,47 +963,132 @@
       showToast('NODE ADDED // ' + node.id.toUpperCase());
     };
 
-    // ---------- TELEMETRY (LIVE SSH) ----------
-    window.refreshActiveNode = async () => {
+    // ---------- TELEMETRY (REAL LIVE SSH + 3S ROLLING SPARKLINES) ----------
+    let livePollEnabled = true;
+    let pollInFlight = false;
+    let lastNetSample = null;
+    const sparkSeries = { cpu: [], mem: [], net: [] };
+
+    function resetSparklines() {
+      sparkSeries.cpu = [];
+      sparkSeries.mem = [];
+      sparkSeries.net = [];
+      lastNetSample = null;
+    }
+
+    function drawSpark(svgId, data, maxVal, useAccent) {
+      const svg = document.getElementById(svgId);
+      if (!svg) return;
+      if (!data.length) { svg.innerHTML = ''; return; }
+      const pts = data.length === 1 ? [data[0], data[0]] : data;
+      const w = 180, h = 48, padY = 4;
+      const hi = Math.max(maxVal, ...pts, 1);
+      const step = w / (pts.length - 1);
+      const coords = pts.map((v, i) => [i * step, h - padY - (Math.min(v, hi) / hi) * (h - padY * 2)]);
+      const line = coords.map((p, i) => (i ? 'L' : 'M') + p[0].toFixed(1) + ',' + p[1].toFixed(1)).join(' ');
+      const area = `${line} L${w},${h} L0,${h} Z`;
+      const stroke = useAccent ? 'var(--accent)' : 'var(--ink)';
+      const fill = useAccent ? 'var(--accent-soft)' : 'rgba(128,128,136,0.12)';
+      svg.innerHTML = `<path d="${area}" fill="${fill}"/><path d="${line}" fill="none" stroke="${stroke}" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>`;
+    }
+
+    window.toggleLivePoll = () => {
+      livePollEnabled = !livePollEnabled;
+      const btn = document.getElementById('livePollBtn');
+      if (btn) {
+        btn.className = `${livePollEnabled ? 'btn-accent' : 'btn-ghost'} w-24 py-1 text-center text-[10px] uppercase cursor-pointer`;
+        btn.textContent = livePollEnabled ? '● LIVE 3S' : 'PAUSED';
+      }
+      if (livePollEnabled) refreshActiveNode();
+    };
+
+    window.reloadDaemon = async (unit) => {
+      if (!currentNodeId) return;
+      const res = await fetch(`/api/nodes/${encodeURIComponent(currentNodeId)}/exec`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command: `systemctl reload-or-restart ${unit}` })
+      });
+      const d = await res.json().catch(() => ({}));
+      showToast(d.exit_code === 0 ? `RELOADED // ${unit}` : `ERR // ${unit}`);
+    };
+
+    window.refreshActiveNode = async (silent = false) => {
+      if (pollInFlight) return;
       const emptyBanner = document.getElementById('nodeEmptyBanner');
       const wrap = document.getElementById('nodeTelemetryWrap');
       const cur = nodesList.find(n => n.id === currentNodeId);
       if (!cur) {
         document.getElementById('nodeTitle').textContent = 'NO NODE SELECTED';
         document.getElementById('loadAvg').textContent = '—';
-        document.getElementById('uptimeLbl').textContent = '—';
         emptyBanner.classList.remove('hidden');
         wrap.classList.add('hidden');
         return;
       }
       emptyBanner.classList.add('hidden');
       wrap.classList.remove('hidden');
-      document.getElementById('nodeTitle').textContent = `${cur.id} · ${cur.user}@${cur.host}:${cur.port}`;
-      document.getElementById('loadAvg').textContent = 'FETCHING...';
+      if (!silent && !sparkSeries.cpu.length) {
+        document.getElementById('nodeTitle').textContent = `${cur.id} · ${cur.user}@${cur.host}:${cur.port}`;
+        document.getElementById('loadAvg').textContent = 'FETCHING...';
+      }
 
+      pollInFlight = true;
       try {
+        const now = Date.now();
         const res = await fetch(`/api/nodes/${encodeURIComponent(cur.id)}/telemetry`);
         const t = await res.json();
         if (!t.live) {
           document.getElementById('loadAvg').textContent = 'OFFLINE';
-          document.getElementById('uptimeLbl').textContent = t.error || 'SSH UNREACHABLE';
-          document.getElementById('cpuVal').textContent = '—';
-          document.getElementById('memVal').textContent = '—';
-          document.getElementById('diskVal').textContent = '—';
           document.getElementById('procBody').innerHTML = `<tr><td colspan="4" class="py-6 text-center ink-muted">${esc(t.error || 'SSH CONNECTION FAILED')}</td></tr>`;
-          document.getElementById('portsBody').innerHTML = '<div class="py-6 text-center ink-muted">—</div>';
           return;
         }
         const memPct = t.mem_total_mb ? Math.round((t.mem_used_mb / t.mem_total_mb) * 100) : 0;
+        const memGbUsed = (t.mem_used_mb / 1024).toFixed(2);
+        const memGbTot = (t.mem_total_mb / 1024).toFixed(2);
+
+        let rxKbs = 0, txKbs = 0;
+        if (lastNetSample && lastNetSample.node === cur.id && now > lastNetSample.ts) {
+          const dt = (now - lastNetSample.ts) / 1000;
+          rxKbs = Math.max(0, Math.round((t.net_rx_bytes - lastNetSample.rx) / 1024 / dt));
+          txKbs = Math.max(0, Math.round((t.net_tx_bytes - lastNetSample.tx) / 1024 / dt));
+        }
+        lastNetSample = { node: cur.id, ts: now, rx: t.net_rx_bytes, tx: t.net_tx_bytes };
+        const netTotKbs = rxKbs + txKbs;
+
+        const pushPt = (arr, v) => { arr.push(v); if (arr.length > 24) arr.shift(); };
+        pushPt(sparkSeries.cpu, Math.round(t.cpu_pct));
+        pushPt(sparkSeries.mem, memPct);
+        pushPt(sparkSeries.net, netTotKbs);
+
+        document.getElementById('nodeTitle').textContent = `${t.os_pretty} · ${t.cores}C ${Math.round(t.mem_total_mb / 1024)}G · ${cur.id}`;
         document.getElementById('loadAvg').textContent = t.load_avg;
-        document.getElementById('uptimeLbl').textContent = t.uptime;
+        document.getElementById('procCnt').textContent = t.proc_count;
+        document.getElementById('tcpCnt').textContent = t.tcp_count;
+
         document.getElementById('cpuVal').textContent = `${Math.round(t.cpu_pct)}%`;
-        document.getElementById('cpuBar').style.width = `${Math.round(t.cpu_pct)}%`;
+        document.getElementById('cpuUsrSys').textContent = `USR ${t.cpu_usr.toFixed(1)}% · SYS ${t.cpu_sys.toFixed(1)}%`;
+        document.getElementById('cpuIow').textContent = `IOW ${t.cpu_iow.toFixed(1)}%`;
+        drawSpark('cpuChart', sparkSeries.cpu, 100, false);
+
         document.getElementById('memVal').textContent = `${memPct}%`;
-        document.getElementById('memBar').style.width = `${memPct}%`;
-        document.getElementById('memSub').textContent = `${t.mem_used_mb} / ${t.mem_total_mb} MB`;
+        document.getElementById('memSub').textContent = `${memGbUsed} / ${memGbTot} GB`;
+        document.getElementById('memCache').textContent = `CACHE ${t.mem_cache_mb}M`;
+        drawSpark('memChart', sparkSeries.mem, 100, false);
+
+        const fmtNet = (k) => k >= 1024 ? `${(k / 1024).toFixed(1)}M/s` : `${k}K/s`;
+        document.getElementById('netVal').textContent = fmtNet(netTotKbs);
+        document.getElementById('netRx').textContent = `↓ ${fmtNet(rxKbs)}`;
+        document.getElementById('netTx').textContent = `↑ ${fmtNet(txKbs)}`;
+        drawSpark('netChart', sparkSeries.net, 64, true);
+
         document.getElementById('diskVal').textContent = `${t.disk_pct}%`;
         document.getElementById('diskBar').style.width = `${t.disk_pct}%`;
+        document.getElementById('diskDev').textContent = t.disk_dev;
+        document.getElementById('diskDev').title = t.disk_dev;
+        document.getElementById('diskCap').textContent = `${t.disk_used} / ${t.disk_total}`;
+        document.getElementById('diskInodes').textContent = `INODES ${t.disk_inodes}`;
+        document.getElementById('uptimeLbl').textContent = t.uptime;
+        document.getElementById('uptimeLbl').title = t.uptime;
+        document.getElementById('coreSpec').textContent = `${t.cores} vCPU · ${cur.user}`;
 
         document.getElementById('procBody').innerHTML = (t.processes || []).map(p => `
           <tr class="hover:bg-[var(--surface-alt)]">
@@ -974,13 +1099,32 @@
           </tr>
         `).join('') || '<tr><td colspan="4" class="py-4 text-center ink-muted">NO DATA</td></tr>';
 
-        document.getElementById('portsBody').innerHTML = (t.ports || []).map(pt => `
-          <div class="py-2 flex justify-between items-center"><span class="font-bold truncate" title="${esc(pt)}">${esc(pt)}</span><span class="text-[10px] ink-muted">LISTEN</span></div>
-        `).join('') || '<div class="py-4 text-center ink-muted">NO PORTS</div>';
+        document.getElementById('portsBody').innerHTML = (t.ports || []).map(pt => {
+          const isPub = pt.startsWith('0.0.0.0:') || pt.startsWith('[::]:') || pt.startsWith('*:');
+          return `<div class="py-2 flex justify-between items-center gap-2"><span class="font-bold truncate" title="${esc(pt)}">${esc(pt)}</span><span class="w-16 text-center text-[10px] font-bold py-0.5 rounded-md shrink-0 ${isPub ? 'border strong-border' : 'ink-muted'}">${isPub ? 'PUBLIC' : 'LOCAL'}</span></div>`;
+        }).join('') || '<div class="py-4 text-center ink-muted">NO PORTS</div>';
+
+        document.getElementById('daemonsBody').innerHTML = (t.daemons || []).map(d => `
+          <div class="py-2 flex items-center justify-between gap-2">
+            <div class="flex items-center gap-2 min-w-0">
+              <span class="dot-live shrink-0"></span>
+              <span class="font-bold truncate" title="${esc(d.name)}">${esc(d.name)}</span>
+            </div>
+            <button type="button" onclick="reloadDaemon('${esc(d.name)}')" class="btn-ghost w-16 py-0.5 text-center text-[10px] uppercase shrink-0 cursor-pointer">RELOAD</button>
+          </div>
+        `).join('') || '<div class="py-4 text-center ink-muted">NO DAEMONS</div>';
       } catch (e) {
-        showToast('ERR // TELEMETRY FAILED');
+        if (!silent) showToast('ERR // TELEMETRY FAILED');
+      } finally {
+        pollInFlight = false;
       }
     };
+
+    setInterval(() => {
+      if (livePollEnabled && currentTab === 'node' && currentNodeId && document.visibilityState === 'visible') {
+        refreshActiveNode(true);
+      }
+    }, 3000);
 
     // ---------- PODMAN & DOCKER (LIVE SSH + AUTO WEB UI TUNNEL) ----------
     function detectGuiPort(portsStr) {

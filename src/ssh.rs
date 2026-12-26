@@ -1,4 +1,4 @@
-use crate::models::{AuthLogRow, ContainerInfo, Node, NodeTelemetry, NodeTestResult, ProcRow, SshConfigHost};
+use crate::models::{AuthLogRow, ContainerInfo, DaemonRow, Node, NodeTelemetry, NodeTestResult, ProcRow, SshConfigHost};
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -164,55 +164,89 @@ pub async fn test_connection(node: &Node) -> NodeTestResult {
     }
 }
 
+fn offline_telemetry(node_id: &str, err: String) -> NodeTelemetry {
+    NodeTelemetry {
+        node_id: node_id.to_string(),
+        live: false,
+        os_pretty: "OFFLINE".into(),
+        cores: 0,
+        load_avg: "—".into(),
+        cpu_pct: 0.0,
+        cpu_usr: 0.0,
+        cpu_sys: 0.0,
+        cpu_iow: 0.0,
+        mem_used_mb: 0,
+        mem_total_mb: 0,
+        mem_cache_mb: 0,
+        net_rx_bytes: 0,
+        net_tx_bytes: 0,
+        disk_pct: 0,
+        disk_dev: "—".into(),
+        disk_used: "0".into(),
+        disk_total: "0".into(),
+        disk_inodes: "—".into(),
+        proc_count: 0,
+        tcp_count: 0,
+        uptime: "OFFLINE".into(),
+        processes: Vec::new(),
+        ports: Vec::new(),
+        daemons: Vec::new(),
+        error: Some(err),
+    }
+}
+
 pub async fn collect_telemetry(node: &Node) -> NodeTelemetry {
-    let script = r#"echo "LOAD:$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null || echo '0 0 0')"
-echo "MEM:$(awk '/MemTotal|MemAvailable/{print $1 $2}' /proc/meminfo 2>/dev/null | tr '\n' ' ')"
-echo "DISK:$(df -P / 2>/dev/null | awk 'NR==2{print $5}')"
+    let script = r#"echo "OS:$(. /etc/os-release 2>/dev/null && echo "$PRETTY_NAME" || uname -sr)"
+echo "CORES:$(nproc 2>/dev/null || echo 1)"
+echo "LOAD:$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null || echo '0 0 0')"
+echo "CPU:$(awk 'NR==1{u=$2+$3;s=$4+$7+$8;i=$5;w=$6;t=u+s+i+w; if(t>0) printf "%.1f %.1f %.1f %.1f", (t-i)*100/t, u*100/t, s*100/t, w*100/t; else print "0 0 0 0"}' /proc/stat 2>/dev/null)"
+echo "MEM:$(awk '/^(MemTotal|MemAvailable|Cached|Buffers):/{print $1 $2}' /proc/meminfo 2>/dev/null | tr '\n' ' ')"
+echo "NET:$(awk 'NR>2 && $1 !~ /^lo:/ {rx+=$2; tx+=$10} END {printf "%d %d", rx, tx}' /proc/net/dev 2>/dev/null)"
+echo "DISK:$(df -hP / 2>/dev/null | awk 'NR==2{print $1, $3, $2, $5}')"
+echo "INODE:$(df -iP / 2>/dev/null | awk 'NR==2{print $5}')"
+echo "COUNTS:$(ps -e --no-headers 2>/dev/null | wc -l) $(ss -tanH 2>/dev/null | wc -l)"
 echo "UP:$(uptime -p 2>/dev/null || echo 'up')"
 echo "---PROCS---"
-ps -eo pid,comm,pcpu,rss --sort=-%cpu 2>/dev/null | head -n 9 | tail -n +2
+ps -eo pid,comm,pcpu,rss --sort=-%cpu 2>/dev/null | head -n 10 | tail -n +2
 echo "---PORTS---"
-ss -tulnH 2>/dev/null | awk '{print $5}' | head -n 12"#;
+ss -tulnH 2>/dev/null | awk '{print $5}' | sort -u | head -n 14
+echo "---DAEMONS---"
+for u in ssh sshd systemd-journald systemd-timesyncd chrony ufw fail2ban caddy nginx podman docker cron; do
+  st=$(systemctl is-active "$u" 2>/dev/null || true)
+  if [ "$st" = "active" ] || [ "$st" = "activating" ]; then echo "$u.service ACTIVE"; fi
+done"#;
 
     match exec(node, script).await {
         Ok(res) if res.exit_code == 0 => parse_telemetry(&node.id, &res.stdout),
-        Ok(res) => NodeTelemetry {
-            node_id: node.id.clone(),
-            live: false,
-            load_avg: "—".into(),
-            cpu_pct: 0.0,
-            mem_used_mb: 0,
-            mem_total_mb: 0,
-            disk_pct: 0,
-            uptime: "OFFLINE".into(),
-            processes: Vec::new(),
-            ports: Vec::new(),
-            error: Some(res.stderr.trim().to_string()),
-        },
-        Err(e) => NodeTelemetry {
-            node_id: node.id.clone(),
-            live: false,
-            load_avg: "—".into(),
-            cpu_pct: 0.0,
-            mem_used_mb: 0,
-            mem_total_mb: 0,
-            disk_pct: 0,
-            uptime: "OFFLINE".into(),
-            processes: Vec::new(),
-            ports: Vec::new(),
-            error: Some(e.to_string()),
-        },
+        Ok(res) => offline_telemetry(&node.id, res.stderr.trim().to_string()),
+        Err(e) => offline_telemetry(&node.id, e.to_string()),
     }
 }
 
 pub fn parse_telemetry(node_id: &str, raw: &str) -> NodeTelemetry {
+    let mut os_pretty = "Linux".to_string();
+    let mut cores: u32 = 1;
     let mut load_avg = "0.00 / 0.00 / 0.00".to_string();
+    let mut cpu_pct: f64 = 0.0;
+    let mut cpu_usr: f64 = 0.0;
+    let mut cpu_sys: f64 = 0.0;
+    let mut cpu_iow: f64 = 0.0;
     let mut mem_total_kb: u64 = 0;
     let mut mem_avail_kb: u64 = 0;
+    let mut mem_cache_kb: u64 = 0;
+    let mut net_rx_bytes: u64 = 0;
+    let mut net_tx_bytes: u64 = 0;
     let mut disk_pct: u64 = 0;
+    let mut disk_dev = "/".to_string();
+    let mut disk_used = "0G".to_string();
+    let mut disk_total = "0G".to_string();
+    let mut disk_inodes = "0%".to_string();
+    let mut proc_count: u32 = 0;
+    let mut tcp_count: u32 = 0;
     let mut uptime = "—".to_string();
     let mut processes = Vec::new();
     let mut ports = Vec::new();
+    let mut daemons = Vec::new();
     let mut section = "";
 
     for line in raw.lines() {
@@ -223,6 +257,10 @@ pub fn parse_telemetry(node_id: &str, raw: &str) -> NodeTelemetry {
         }
         if trimmed == "---PORTS---" {
             section = "ports";
+            continue;
+        }
+        if trimmed == "---DAEMONS---" {
+            section = "daemons";
             continue;
         }
         if section == "procs" {
@@ -244,10 +282,38 @@ pub fn parse_telemetry(node_id: &str, raw: &str) -> NodeTelemetry {
             }
             continue;
         }
-        if let Some(rest) = line.strip_prefix("LOAD:") {
+        if section == "daemons" {
+            let cols: Vec<&str> = trimmed.split_whitespace().collect();
+            if cols.len() >= 2 {
+                daemons.push(DaemonRow {
+                    name: cols[0].to_string(),
+                    status: cols[1].to_string(),
+                });
+            }
+            continue;
+        }
+
+        if let Some(rest) = line.strip_prefix("OS:") {
+            if !rest.trim().is_empty() {
+                os_pretty = rest.trim().to_string();
+            }
+        } else if let Some(rest) = line.strip_prefix("CORES:") {
+            cores = rest.trim().parse().unwrap_or(1);
+        } else if let Some(rest) = line.strip_prefix("LOAD:") {
             let parts: Vec<&str> = rest.split_whitespace().collect();
             if parts.len() >= 3 {
                 load_avg = format!("{} / {} / {}", parts[0], parts[1], parts[2]);
+            }
+        } else if let Some(rest) = line.strip_prefix("CPU:") {
+            let p: Vec<f64> = rest
+                .split_whitespace()
+                .filter_map(|s| s.parse().ok())
+                .collect();
+            if p.len() >= 4 {
+                cpu_pct = p[0];
+                cpu_usr = p[1];
+                cpu_sys = p[2];
+                cpu_iow = p[3];
             }
         } else if let Some(rest) = line.strip_prefix("MEM:") {
             for tok in rest.split_whitespace() {
@@ -255,10 +321,42 @@ pub fn parse_telemetry(node_id: &str, raw: &str) -> NodeTelemetry {
                     mem_total_kb = v.parse().unwrap_or(0);
                 } else if let Some(v) = tok.strip_prefix("MemAvailable:") {
                     mem_avail_kb = v.parse().unwrap_or(0);
+                } else if let Some(v) = tok.strip_prefix("Cached:") {
+                    mem_cache_kb += v.parse::<u64>().unwrap_or(0);
+                } else if let Some(v) = tok.strip_prefix("Buffers:") {
+                    mem_cache_kb += v.parse::<u64>().unwrap_or(0);
                 }
             }
+        } else if let Some(rest) = line.strip_prefix("NET:") {
+            let p: Vec<u64> = rest
+                .split_whitespace()
+                .filter_map(|s| s.parse().ok())
+                .collect();
+            if p.len() >= 2 {
+                net_rx_bytes = p[0];
+                net_tx_bytes = p[1];
+            }
         } else if let Some(rest) = line.strip_prefix("DISK:") {
-            disk_pct = rest.trim().trim_end_matches('%').parse().unwrap_or(0);
+            let p: Vec<&str> = rest.split_whitespace().collect();
+            if p.len() >= 4 {
+                disk_dev = p[0].to_string();
+                disk_used = p[1].to_string();
+                disk_total = p[2].to_string();
+                disk_pct = p[3].trim_end_matches('%').parse().unwrap_or(0);
+            } else if let Some(first) = p.first() {
+                disk_pct = first.trim_end_matches('%').parse().unwrap_or(0);
+            }
+        } else if let Some(rest) = line.strip_prefix("INODE:") {
+            disk_inodes = rest.trim().to_string();
+        } else if let Some(rest) = line.strip_prefix("COUNTS:") {
+            let p: Vec<u32> = rest
+                .split_whitespace()
+                .filter_map(|s| s.parse().ok())
+                .collect();
+            if p.len() >= 2 {
+                proc_count = p[0];
+                tcp_count = p[1];
+            }
         } else if let Some(rest) = line.strip_prefix("UP:") {
             uptime = rest.trim().to_string();
         }
@@ -266,23 +364,34 @@ pub fn parse_telemetry(node_id: &str, raw: &str) -> NodeTelemetry {
 
     let mem_total_mb = mem_total_kb / 1024;
     let mem_used_mb = mem_total_kb.saturating_sub(mem_avail_kb) / 1024;
-    let first_load: f64 = load_avg
-        .split('/')
-        .next()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0.0);
+    let mem_cache_mb = mem_cache_kb / 1024;
 
     NodeTelemetry {
         node_id: node_id.to_string(),
         live: true,
+        os_pretty,
+        cores,
         load_avg,
-        cpu_pct: (first_load * 25.0).min(100.0),
+        cpu_pct,
+        cpu_usr,
+        cpu_sys,
+        cpu_iow,
         mem_used_mb,
         mem_total_mb,
+        mem_cache_mb,
+        net_rx_bytes,
+        net_tx_bytes,
         disk_pct,
+        disk_dev,
+        disk_used,
+        disk_total,
+        disk_inodes,
+        proc_count,
+        tcp_count,
         uptime,
         processes,
         ports,
+        daemons,
         error: None,
     }
 }
