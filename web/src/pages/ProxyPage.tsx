@@ -510,11 +510,7 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
                   <Globe size={16} className="accent" />
                   <span>Sing-box · VLESS + Reality + TCP BBR</span>
                 </div>
-                <div className="ink-muted leading-relaxed">
-                  {status === 'error'
-                    ? errMsg
-                    : 'Agentless 1-click encrypted outbound tunnel for overseas VPS hosts. No domain name, no certificate setup, and zero web admin panel exposed on the server.'}
-                </div>
+                {status === 'error' && <div className="ink-muted">{errMsg}</div>}
               </div>
             </div>
 
