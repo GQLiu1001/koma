@@ -85,21 +85,23 @@ export function SftpPage({ nodeId, toast }: SftpPageProps) {
 
   return (
     <section className="page-enter space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-4 border-b-2 strong-border pb-3">
-        <div className="flex items-center gap-2 mono text-xs">
-          <h1 className="text-xl font-extrabold tracking-tight mr-2">SFTP</h1>
-          <button type="button" onClick={goUp} className="btn-ghost px-2.5 py-1 text-[11px] cursor-pointer">
-            ..
-          </button>
-          <input
-            value={cwd}
-            onChange={(e) => setCwd(e.target.value)}
-            onKeyDown={(e) => e.key === 'Enter' && loadDir(cwd)}
-            className="w-56 sm:w-72 px-2.5 py-1 surface border hairline focus:outline-none focus:border-[var(--accent)] font-bold"
-          />
-          <button type="button" onClick={() => loadDir(cwd)} className="btn-primary px-3 py-1 text-[11px] cursor-pointer">
-            OPEN
-          </button>
+      <div className="flex flex-wrap items-center justify-between gap-4 border-b-2 strong-border pb-3 min-h-[52px]">
+        <div className="flex items-center gap-3 flex-wrap">
+          <h1 className="text-xl font-extrabold tracking-tight uppercase">SFTP</h1>
+          <div className="flex items-center gap-1.5 mono text-xs">
+            <button type="button" onClick={goUp} className="btn-ghost px-2.5 py-1 text-[11px] cursor-pointer">
+              ..
+            </button>
+            <input
+              value={cwd}
+              onChange={(e) => setCwd(e.target.value)}
+              onKeyDown={(e) => e.key === 'Enter' && loadDir(cwd)}
+              className="w-56 sm:w-72 px-2.5 py-1 surface border hairline focus:outline-none focus:border-[var(--accent)] font-bold"
+            />
+            <button type="button" onClick={() => loadDir(cwd)} className="btn-primary px-3 py-1 text-[11px] cursor-pointer">
+              OPEN
+            </button>
+          </div>
         </div>
       </div>
 

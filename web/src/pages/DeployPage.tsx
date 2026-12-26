@@ -78,8 +78,8 @@ export function DeployPage({ nodeId, toast }: DeployPageProps) {
 
   return (
     <section className="page-enter space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-4 border-b-2 strong-border pb-3">
-        <h1 className="text-xl font-extrabold tracking-tight">Deploy</h1>
+      <div className="flex flex-wrap items-center justify-between gap-4 border-b-2 strong-border pb-3 min-h-[52px]">
+        <h1 className="text-xl font-extrabold tracking-tight uppercase">DEPLOY</h1>
         <div className="flex items-center gap-2 mono text-xs">
           {detectedRuntimes && !detectedRuntimes.podman && !detectedRuntimes.docker && (
             <span className="text-[10px] font-bold px-2 py-1 rounded bg-accent-soft">

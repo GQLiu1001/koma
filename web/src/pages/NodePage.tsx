@@ -83,8 +83,11 @@ export function NodePage({ node, onOpenAddNode, onOpenGuard, onSwitchTab, toast 
   if (!node) {
     return (
       <section className="page-enter space-y-5">
-        <div className="border-b-2 strong-border pb-3">
-          <h1 className="text-xl font-extrabold tracking-tight">NO NODE SELECTED</h1>
+        <div className="flex flex-wrap items-center justify-between gap-4 border-b-2 strong-border pb-3 min-h-[52px]">
+          <div className="flex items-center gap-3 min-w-0">
+            <h1 className="text-xl font-extrabold tracking-tight uppercase shrink-0">NODE</h1>
+            <span className="mono text-xs ink-muted truncate">NO NODE SELECTED</span>
+          </div>
         </div>
         <div className="panel-card p-10 text-center space-y-3 mono">
           <div className="text-sm font-extrabold uppercase tracking-wider">NO SSH NODE REGISTERED</div>
@@ -103,12 +106,22 @@ export function NodePage({ node, onOpenAddNode, onOpenGuard, onSwitchTab, toast 
 
   return (
     <section className="page-enter space-y-5">
-      <div className="flex flex-wrap items-end justify-between gap-4 border-b-2 strong-border pb-3">
-        <h1 className="text-xl font-extrabold tracking-tight">
-          {tel?.live
-            ? `${tel.os_pretty} · ${tel.cores}C ${Math.round(tel.mem_total_mb / 1024)}G · ${node.id}`
-            : `${node.id} · ${node.user}@${node.host}:${node.port}`}
-        </h1>
+      <div className="flex flex-wrap items-center justify-between gap-4 border-b-2 strong-border pb-3 min-h-[52px]">
+        <div className="flex items-center gap-3 min-w-0">
+          <h1 className="text-xl font-extrabold tracking-tight uppercase shrink-0">NODE</h1>
+          <span
+            className="mono text-xs ink-muted truncate"
+            title={
+              tel?.live
+                ? `${tel.os_pretty} · ${tel.cores}C ${Math.round(tel.mem_total_mb / 1024)}G · ${node.id}`
+                : `${node.id} · ${node.user}@${node.host}:${node.port}`
+            }
+          >
+            {tel?.live
+              ? `${tel.os_pretty} · ${tel.cores}C ${Math.round(tel.mem_total_mb / 1024)}G · ${node.id}`
+              : `${node.id} · ${node.user}@${node.host}:${node.port}`}
+          </span>
+        </div>
         <div className="flex items-center gap-3 mono text-xs font-bold">
           <span>
             LOAD <span className="accent">{tel ? tel.load_avg : 'FETCHING...'}</span>

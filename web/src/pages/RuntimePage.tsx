@@ -173,7 +173,7 @@ export function RuntimePage({ runtime, nodeId, onOpenLogs, toast }: RuntimePageP
   if (!nodeId) {
     return (
       <section className="page-enter space-y-5">
-        <div className="border-b-2 strong-border pb-3">
+        <div className="flex flex-wrap items-center justify-between gap-4 border-b-2 strong-border pb-3 min-h-[52px]">
           <h1 className="text-xl font-extrabold tracking-tight uppercase">{runtime}</h1>
         </div>
         <div className="panel-card p-8 text-center mono text-xs ink-muted">SELECT OR ADD AN SSH NODE FIRST</div>
@@ -184,7 +184,7 @@ export function RuntimePage({ runtime, nodeId, onOpenLogs, toast }: RuntimePageP
   if (status === 'idle' || status === 'loading') {
     return (
       <section className="page-enter space-y-5">
-        <div className="flex flex-wrap items-center justify-between gap-4 border-b-2 strong-border pb-3">
+        <div className="flex flex-wrap items-center justify-between gap-4 border-b-2 strong-border pb-3 min-h-[52px]">
           <h1 className="text-xl font-extrabold tracking-tight uppercase">{runtime}</h1>
           <span className="mono text-[11px] font-bold ink-muted inline-flex items-center gap-1.5">
             <span className="dot-live" />
@@ -201,7 +201,7 @@ export function RuntimePage({ runtime, nodeId, onOpenLogs, toast }: RuntimePageP
   if (status === 'missing' || status === 'error') {
     return (
       <section className="page-enter space-y-5">
-        <div className="flex flex-wrap items-center justify-between gap-4 border-b-2 strong-border pb-3">
+        <div className="flex flex-wrap items-center justify-between gap-4 border-b-2 strong-border pb-3 min-h-[52px]">
           <h1 className="text-xl font-extrabold tracking-tight uppercase">{runtime}</h1>
           <span className="mono text-[11px] font-bold ink-muted inline-flex items-center gap-1.5">
             <span className="dot-off" />
@@ -264,7 +264,7 @@ export function RuntimePage({ runtime, nodeId, onOpenLogs, toast }: RuntimePageP
 
   return (
     <section className="page-enter space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-4 border-b-2 strong-border pb-3">
+      <div className="flex flex-wrap items-center justify-between gap-4 border-b-2 strong-border pb-3 min-h-[52px]">
         <h1 className="text-xl font-extrabold tracking-tight uppercase">{runtime}</h1>
         <div className="flex items-center gap-2 mono text-xs">
           <button

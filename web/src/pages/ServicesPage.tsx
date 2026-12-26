@@ -129,8 +129,8 @@ export function ServicesPage({ nodeId, onOpenLogs, toast }: ServicesPageProps) {
 
   return (
     <section className="page-enter space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-4 border-b-2 strong-border pb-3">
-        <h1 className="text-xl font-extrabold tracking-tight">Services</h1>
+      <div className="flex flex-wrap items-center justify-between gap-4 border-b-2 strong-border pb-3 min-h-[52px]">
+        <h1 className="text-xl font-extrabold tracking-tight uppercase">SERVICES</h1>
         <div className="flex items-center gap-2 mono text-xs">
           <div className="inline-flex items-center gap-1 p-1 rounded-lg border hairline surface">
             {(

@@ -48,8 +48,8 @@ export function ShellPage({ node, toast }: ShellPageProps) {
 
   return (
     <section className="page-enter space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-4 border-b-2 strong-border pb-3">
-        <h1 className="text-xl font-extrabold tracking-tight">SSH Shell</h1>
+      <div className="flex flex-wrap items-center justify-between gap-4 border-b-2 strong-border pb-3 min-h-[52px]">
+        <h1 className="text-xl font-extrabold tracking-tight uppercase">SHELL</h1>
         <span className="mono text-xs font-bold ink-muted">
           {node ? `${node.id} · ${node.user}@${node.host}:${node.port}` : 'NO NODE'}
         </span>

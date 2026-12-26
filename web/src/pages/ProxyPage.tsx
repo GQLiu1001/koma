@@ -134,9 +134,9 @@ export function ProxyPage({ nodeId, engine, onChangeEngine, onOpenCerts, toast }
   };
 
   const headerBar = (
-    <div className="flex flex-wrap items-center justify-between gap-4 border-b-2 strong-border pb-3">
+    <div className="flex flex-wrap items-center justify-between gap-4 border-b-2 strong-border pb-3 min-h-[52px]">
       <div className="flex items-center gap-3">
-        <h1 className="text-xl font-extrabold tracking-tight">Proxy</h1>
+        <h1 className="text-xl font-extrabold tracking-tight uppercase">PROXY</h1>
         <div className="inline-flex items-center gap-1 p-1 rounded-lg border hairline surface mono text-xs">
           <button
             type="button"

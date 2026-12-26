@@ -94,8 +94,9 @@ export function ReleasePage({ nodeId, toast }: ReleasePageProps) {
 
   return (
     <section className="page-enter space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-4 border-b-2 strong-border pb-3.5">
-        <div className="flex items-center gap-2 flex-wrap">
+      <div className="flex flex-wrap items-center justify-between gap-4 border-b-2 strong-border pb-3 min-h-[52px]">
+        <div className="flex items-center gap-3 flex-wrap">
+          <h1 className="text-xl font-extrabold tracking-tight uppercase">RELEASE</h1>
           <button
             ref={projBtnRef}
             type="button"
