@@ -1,0 +1,168 @@
+import { useRef, useState } from 'react';
+import { ChevronDown } from 'lucide-react';
+import type { NodeItem } from '../types/koma';
+import { PortalDropdown } from './PortalDropdown';
+
+interface HeaderProps {
+  nodes: NodeItem[];
+  currentNodeId: string;
+  version: string;
+  pendingApprovals: number;
+  onSelectNode: (id: string) => void;
+  onRemoveNode: (id: string) => void;
+  onOpenAddNode: () => void;
+  onOpenAi: () => void;
+  onOpenGuard: () => void;
+  onToggleTheme: () => void;
+}
+
+export function Header({
+  nodes,
+  currentNodeId,
+  version,
+  pendingApprovals,
+  onSelectNode,
+  onRemoveNode,
+  onOpenAddNode,
+  onOpenAi,
+  onOpenGuard,
+  onToggleTheme,
+}: HeaderProps) {
+  const [menuOpen, setMenuOpen] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const cur = nodes.find((n) => n.id === currentNodeId) || null;
+  const label = cur ? `${cur.user}@${cur.host} :${cur.port}` : 'NO NODE';
+
+  return (
+    <header className="relative surface border-b strong-border h-13 px-4 sm:px-5 py-2.5 flex items-center justify-between shrink-0 z-20">
+      <div className="flex items-center gap-4 min-w-0">
+        <div className="flex items-center gap-2.5 shrink-0">
+          <div
+            className="w-7 h-7 rounded-lg flex items-center justify-center"
+            style={{ background: 'var(--inv-bg)', color: 'var(--inv-ink)' }}
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
+              <circle cx="8" cy="9.5" r="2.6" fill="currentColor" />
+              <circle cx="16" cy="9.5" r="2.6" fill="currentColor" />
+              <rect x="8.5" y="15.5" width="7" height="2.4" fill="var(--accent)" />
+            </svg>
+          </div>
+          <div className="mono text-sm font-extrabold tracking-[0.22em] uppercase">KOMA</div>
+        </div>
+
+        <span className="h-5 w-px bg-[var(--line)] hidden sm:inline-block" />
+
+        <div className="flex items-center gap-1.5 text-xs mono min-w-0">
+          <button
+            ref={triggerRef}
+            type="button"
+            onClick={() => setMenuOpen((v) => !v)}
+            className="w-64 flex items-center justify-between gap-2 px-2.5 py-1 rounded-lg border strong-border surface hover:bg-[var(--surface-alt)] cursor-pointer transition-colors"
+          >
+            <span className="flex items-center gap-2 min-w-0">
+              <span className={`${cur ? 'dot-live' : 'dot-off'} shrink-0`} />
+              <span className="font-bold truncate" title={label}>
+                {label}
+              </span>
+            </span>
+            <ChevronDown size={13} className="shrink-0 ink-muted" />
+          </button>
+
+          <PortalDropdown
+            open={menuOpen}
+            onClose={() => setMenuOpen(false)}
+            triggerRef={triggerRef}
+            minWidth={256}
+          >
+            {nodes.length === 0 ? (
+              <div className="px-3 py-4 text-center mono text-[11px] ink-muted">NO NODES</div>
+            ) : (
+              nodes.map((n) => {
+                const active = n.id === currentNodeId;
+                const txt = `${n.user}@${n.host} :${n.port}`;
+                return (
+                  <div
+                    key={n.id}
+                    className={`w-full px-2.5 py-2 rounded-lg flex items-center justify-between gap-2 mono text-xs ${
+                      active ? 'surface-alt font-extrabold' : 'hover:bg-[var(--surface-alt)] ink-soft'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        onSelectNode(n.id);
+                      }}
+                      className="flex-1 text-left min-w-0 cursor-pointer"
+                    >
+                      <div className="flex items-center gap-2">
+                        <span className={`${active ? 'dot-live' : 'dot-off'} shrink-0`} />
+                        <span className="truncate" title={txt}>
+                          {txt}
+                        </span>
+                      </div>
+                      <div className="text-[10px] ink-muted pl-4 mt-0.5 truncate" title={`${n.id} · ${n.key_path}`}>
+                        {n.id} · {n.key_path}
+                      </div>
+                    </button>
+                    {active ? (
+                      <span className="accent font-extrabold shrink-0">✓</span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onRemoveNode(n.id);
+                        }}
+                        className="ink-muted hover:ink px-1.5 py-0.5 text-[11px] cursor-pointer shrink-0"
+                      >
+                        ×
+                      </button>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </PortalDropdown>
+
+          <button
+            type="button"
+            onClick={onOpenAddNode}
+            className="btn-primary px-2.5 py-1 text-[11px] tracking-wider uppercase cursor-pointer shrink-0"
+          >
+            + NODE
+          </button>
+        </div>
+      </div>
+
+      <div className="flex items-center gap-2">
+        <span className="hidden lg:inline-block mono text-[11px] font-semibold ink-soft mr-1">
+          RUST v{version} · {nodes.length} {nodes.length === 1 ? 'NODE' : 'NODES'}
+        </span>
+        <button
+          type="button"
+          onClick={onOpenAi}
+          className="btn-ghost px-2.5 py-1 text-[11px] mono tracking-wider uppercase cursor-pointer flex items-center gap-1.5 whitespace-nowrap"
+        >
+          <span className={pendingApprovals > 0 ? 'dot-live' : 'dot-ok'} />
+          <span>{pendingApprovals > 0 ? `AI · ${pendingApprovals}` : 'AI'}</span>
+        </button>
+        <button
+          type="button"
+          onClick={onOpenGuard}
+          className="btn-ghost px-2.5 py-1 text-[11px] mono tracking-wider uppercase cursor-pointer flex items-center gap-1.5"
+        >
+          <span className="dot-live" />
+          GUARD
+        </button>
+        <button
+          type="button"
+          onClick={onToggleTheme}
+          className="btn-ghost px-2.5 py-1 text-[11px] mono tracking-wider uppercase cursor-pointer"
+        >
+          INVERT
+        </button>
+      </div>
+    </header>
+  );
+}

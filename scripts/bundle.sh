@@ -16,6 +16,9 @@ if [ -f "$HOME/.cargo/env" ]; then
   source "$HOME/.cargo/env"
 fi
 
+echo "▸ Building React + TypeScript + Tailwind frontend..."
+(cd "$ROOT_DIR/web" && npm run build)
+
 echo "▸ Building Rust release binary..."
 cargo build --release
 

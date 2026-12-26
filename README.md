@@ -67,7 +67,12 @@ koma/
 │   ├── ssh.rs       # OpenSSH ControlMaster 执行器、~/.ssh/config 解析与隧道管理
 │   ├── store.rs     # 本地 ~/.koma/koma.db SQLite 持久化层
 │   └── models.rs    # 核心数据结构
-├── web/index.html   # rust-embed 编译进单二进制的真实前端（零 mock 数据）
-├── scripts/         # macOS .app 打包与安装脚本
+├── web/             # Vite + React 19 + TypeScript + Tailwind v4 模块化前端
+│   └── src/
+│       ├── api/        # 强类型 Rust REST API 客户端
+│       ├── components/ # Header / Sidebar / Modal / PortalDropdown / Sparkline / LogViewer
+│       ├── modals/     # AddNode / Guard (5 tabs) / AiOps (MCP) / Certs
+│       └── pages/      # Node / Services / Runtime / Release / Deploy / Sftp / Proxy / Store / Shell
+├── scripts/         # macOS .app 打包与安装脚本（自动编译前端 + Rust 单二进制）
 └── docs/            # 架构文档与 README 展示截图
 ```
