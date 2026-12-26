@@ -335,6 +335,7 @@ export function ReleasePage({ nodes, currentNodeId, toast }: ReleasePageProps) {
 
     const script = [
       'set -e',
+      '[ -f "$HOME/.config/containers/auth.json" ] && export REGISTRY_AUTH_FILE="$HOME/.config/containers/auth.json" || true',
       'ts() { date +%H:%M:%S; }',
       'RT=$(command -v podman >/dev/null 2>&1 && echo podman || (command -v docker >/dev/null 2>&1 && echo docker || echo ""))',
       'if [ -z "$RT" ]; then echo "__STAGE__:start:failed:$(ts)|No container runtime (Podman/Docker) installed"; exit 12; fi',

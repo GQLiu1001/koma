@@ -303,7 +303,7 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
     }
     try {
       const { url } = await api.openTunnel(node.id, port, port);
-      window.open(url, '_blank', 'noopener');
+      window.open(url, '_blank');
     } catch (e) {
       toast(`Tunnel failed: ${String(e)}`);
     }

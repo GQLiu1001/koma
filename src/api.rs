@@ -97,6 +97,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(serve_index))
         .route("/favicon.svg", get(serve_favicon))
+        .route("/favicon.png", get(serve_favicon_png))
         .route("/assets/{*path}", get(serve_asset))
         .route("/api/health", get(api_health))
         .route("/api/auth/bootstrap", get(api_auth_bootstrap))
@@ -271,6 +272,17 @@ async fn serve_favicon() -> Response {
         )
             .into_response(),
         None => (StatusCode::NOT_FOUND, "favicon missing").into_response(),
+    }
+}
+
+async fn serve_favicon_png() -> Response {
+    match WebAssets::get("favicon.png") {
+        Some(content) => (
+            [(header::CONTENT_TYPE, "image/png")],
+            content.data.into_owned(),
+        )
+            .into_response(),
+        None => (StatusCode::NOT_FOUND, "favicon.png missing").into_response(),
     }
 }
 

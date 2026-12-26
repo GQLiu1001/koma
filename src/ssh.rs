@@ -83,13 +83,9 @@ impl TunnelManager {
             listener.local_addr()?.port()
         };
 
-        let mut cmd = build_ssh_command(node)?;
+        let mut cmd = build_ssh_command_opts(node, false)?;
         cmd.kill_on_drop(false)
             .arg("-N")
-            .arg("-o")
-            .arg("ControlMaster=no")
-            .arg("-o")
-            .arg("ControlPath=none")
             .arg("-o")
             .arg("ExitOnForwardFailure=yes")
             .arg("-L")
@@ -243,7 +239,10 @@ pub fn ssh_pty_args(node: &Node) -> Result<Vec<String>> {
 }
 
 fn build_ssh_command(node: &Node) -> Result<Command> {
-    let ctl = control_dir().join("%C");
+    build_ssh_command_opts(node, true)
+}
+
+fn build_ssh_command_opts(node: &Node, multiplex: bool) -> Result<Command> {
     let mut cmd = Command::new("ssh");
     cmd.kill_on_drop(true)
         .arg("-o")
@@ -255,13 +254,22 @@ fn build_ssh_command(node: &Node) -> Result<Command> {
         .arg("-o")
         .arg("ServerAliveCountMax=2")
         .arg("-o")
-        .arg("StrictHostKeyChecking=accept-new")
-        .arg("-o")
-        .arg("ControlMaster=auto")
-        .arg("-o")
-        .arg("ControlPersist=120s")
-        .arg("-o")
-        .arg(format!("ControlPath={}", ctl.display()));
+        .arg("StrictHostKeyChecking=accept-new");
+
+    if multiplex {
+        let ctl = control_dir().join("%C");
+        cmd.arg("-o")
+            .arg("ControlMaster=auto")
+            .arg("-o")
+            .arg("ControlPersist=120s")
+            .arg("-o")
+            .arg(format!("ControlPath={}", ctl.display()));
+    } else {
+        cmd.arg("-o")
+            .arg("ControlMaster=no")
+            .arg("-o")
+            .arg("ControlPath=none");
+    }
 
     if ssh_config_alias(node).is_none() {
         cmd.arg("-p").arg(node.port.to_string());

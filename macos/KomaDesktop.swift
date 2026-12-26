@@ -247,6 +247,7 @@ final class KomaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
 
     private func setupWindow() {
         let config = WKWebViewConfiguration()
+        config.preferences.javaScriptCanOpenWindowsAutomatically = true
         config.preferences.setValue(true, forKey: "developerExtrasEnabled")
 
         webView = WKWebView(frame: .zero, configuration: config)
