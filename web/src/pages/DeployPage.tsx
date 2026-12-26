@@ -133,7 +133,7 @@ export function DeployPage({ node, onSwitchTab, toast }: DeployPageProps) {
   const cleanPort = (port.trim() || '8080').replace(/[^0-9:]/g, '');
   const portPair = cleanPort.includes(':') ? cleanPort : `${cleanPort}:${cleanPort}`;
   const mountFlag = mount.trim() ? ` -v '${mount.trim().replace(/'/g, '')}'` : '';
-  const fullCmd = `${runtime} rm -f ${cleanName} >/dev/null 2>&1 || true && ${runtime} run -d --restart=always --name ${cleanName} -m ${mem || '512m'}${mountFlag} -p 127.0.0.1:${portPair} ${image}${cmd.trim() ? ` ${cmd.trim()}` : ''}`;
+  const fullCmd = `(${runtime} network inspect koma-net >/dev/null 2>&1 || ${runtime} network create koma-net >/dev/null 2>&1 || true) && (${runtime} rm -f ${cleanName} >/dev/null 2>&1 || true) && ${runtime} run -d --restart=always --network koma-net --name ${cleanName} -m ${mem || '512m'}${mountFlag} -p 127.0.0.1:${portPair} ${image}${cmd.trim() ? ` ${cmd.trim()}` : ''}`;
 
   const runDeploy = async () => {
     if (!node || deployTask?.running) {

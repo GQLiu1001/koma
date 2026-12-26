@@ -22,6 +22,23 @@ function generateStrongSecret(len = 18): string {
   return Array.from(arr, (b) => alphabet[b % alphabet.length]).join('');
 }
 
+const PODMAN_MIRROR_SETUP = `mkdir -p /etc/containers/registries.conf.d && [ -f /etc/containers/registries.conf.d/koma-mirrors.conf ] || cat > /etc/containers/registries.conf.d/koma-mirrors.conf << 'EOF'
+unqualified-search-registries = ["docker.io"]
+
+[[registry]]
+prefix = "docker.io"
+location = "docker.io"
+[[registry.mirror]]
+location = "docker.m.daocloud.io"
+[[registry.mirror]]
+location = "docker.1ms.run"
+EOF`;
+
+function wrapContainerCmd(rt: string, inner: string): string {
+  const mirrorPrep = rt === 'podman' ? `${PODMAN_MIRROR_SETUP}\n` : '';
+  return `${mirrorPrep}(${rt} network inspect koma-net >/dev/null 2>&1 || ${rt} network create koma-net >/dev/null 2>&1 || true) && ${inner}`;
+}
+
 const RECIPES: Recipe[] = [
   {
     id: 'podman',
@@ -29,7 +46,7 @@ const RECIPES: Recipe[] = [
     tag: 'RUNTIME',
     checkCmd: () => 'command -v podman',
     buildCmd: () =>
-      'DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y podman podman-compose uidmap slirp4netns',
+      `DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y podman podman-compose uidmap slirp4netns && ${PODMAN_MIRROR_SETUP}`,
   },
   {
     id: 'docker',
@@ -63,7 +80,10 @@ const RECIPES: Recipe[] = [
     containerName: 'mysql8',
     checkCmd: (rt) => `${rt} ps -a --format "{{.Names}}" 2>/dev/null | grep -qx mysql8`,
     buildCmd: (rt, pw, reinst) =>
-      `${reinst ? `${rt} rm -f mysql8 2>/dev/null || true && ` : ''}${rt} run -d --restart=always --name mysql8 -p 127.0.0.1:3306:3306 -e 'MYSQL_ROOT_PASSWORD=${pw.replace(/'/g, '')}' mysql:8.0`,
+      wrapContainerCmd(
+        rt,
+        `mkdir -p /srv/data/mysql8 && ${reinst ? `${rt} rm -f mysql8 2>/dev/null || true && ` : ''}${rt} run -d --restart=always --network koma-net --name mysql8 -v /srv/data/mysql8:/var/lib/mysql -p 127.0.0.1:3306:3306 -e 'MYSQL_ROOT_PASSWORD=${pw.replace(/'/g, '')}' mysql:8.0`,
+      ),
   },
   {
     id: 'postgres17',
@@ -74,7 +94,10 @@ const RECIPES: Recipe[] = [
     containerName: 'pg17',
     checkCmd: (rt) => `${rt} ps -a --format "{{.Names}}" 2>/dev/null | grep -qx pg17`,
     buildCmd: (rt, pw, reinst) =>
-      `${reinst ? `${rt} rm -f pg17 2>/dev/null || true && ` : ''}${rt} run -d --restart=always --name pg17 -p 127.0.0.1:5432:5432 -e 'POSTGRES_PASSWORD=${pw.replace(/'/g, '')}' pgvector/pgvector:pg17`,
+      wrapContainerCmd(
+        rt,
+        `mkdir -p /srv/data/pg17 && ${reinst ? `${rt} rm -f pg17 2>/dev/null || true && ` : ''}${rt} run -d --restart=always --network koma-net --name pg17 -v /srv/data/pg17:/var/lib/postgresql/data -p 127.0.0.1:5432:5432 -e 'POSTGRES_PASSWORD=${pw.replace(/'/g, '')}' pgvector/pgvector:pg17`,
+      ),
   },
   {
     id: 'redis7',
@@ -85,7 +108,10 @@ const RECIPES: Recipe[] = [
     containerName: 'redis7',
     checkCmd: (rt) => `${rt} ps -a --format "{{.Names}}" 2>/dev/null | grep -qx redis7`,
     buildCmd: (rt, pw, reinst) =>
-      `${reinst ? `${rt} rm -f redis7 2>/dev/null || true && ` : ''}${rt} run -d --restart=always --name redis7 -p 127.0.0.1:6379:6379 redis:7.4-alpine --appendonly yes --requirepass '${pw.replace(/'/g, '')}'`,
+      wrapContainerCmd(
+        rt,
+        `mkdir -p /srv/data/redis7 && ${reinst ? `${rt} rm -f redis7 2>/dev/null || true && ` : ''}${rt} run -d --restart=always --network koma-net --name redis7 -v /srv/data/redis7:/data -p 127.0.0.1:6379:6379 redis:7.4-alpine --appendonly yes --requirepass '${pw.replace(/'/g, '')}'`,
+      ),
   },
   {
     id: 'rabbitmq',
@@ -96,7 +122,10 @@ const RECIPES: Recipe[] = [
     containerName: 'rabbitmq',
     checkCmd: (rt) => `${rt} ps -a --format "{{.Names}}" 2>/dev/null | grep -qx rabbitmq`,
     buildCmd: (rt, pw, reinst) =>
-      `${reinst ? `${rt} rm -f rabbitmq 2>/dev/null || true && ` : ''}${rt} run -d --restart=always --name rabbitmq -p 127.0.0.1:5672:5672 -p 127.0.0.1:15672:15672 -e RABBITMQ_DEFAULT_USER=admin -e 'RABBITMQ_DEFAULT_PASS=${pw.replace(/'/g, '')}' rabbitmq:4.0-management-alpine`,
+      wrapContainerCmd(
+        rt,
+        `mkdir -p /srv/data/rabbitmq && ${reinst ? `${rt} rm -f rabbitmq 2>/dev/null || true && ` : ''}${rt} run -d --restart=always --network koma-net --name rabbitmq -v /srv/data/rabbitmq:/var/lib/rabbitmq -p 127.0.0.1:5672:5672 -p 127.0.0.1:15672:15672 -e RABBITMQ_DEFAULT_USER=admin -e 'RABBITMQ_DEFAULT_PASS=${pw.replace(/'/g, '')}' rabbitmq:4.0-management-alpine`,
+      ),
   },
   {
     id: 'minio',
@@ -107,7 +136,10 @@ const RECIPES: Recipe[] = [
     containerName: 'minio',
     checkCmd: (rt) => `${rt} ps -a --format "{{.Names}}" 2>/dev/null | grep -qx minio`,
     buildCmd: (rt, pw, reinst) =>
-      `${reinst ? `${rt} rm -f minio 2>/dev/null || true && ` : ''}${rt} run -d --restart=always --name minio -p 127.0.0.1:9000:9000 -p 127.0.0.1:9001:9001 -e MINIO_ROOT_USER=admin -e 'MINIO_ROOT_PASSWORD=${pw.replace(/'/g, '')}' quay.io/minio/minio:RELEASE server /data --console-address :9001`,
+      wrapContainerCmd(
+        rt,
+        `mkdir -p /srv/data/minio && ${reinst ? `${rt} rm -f minio 2>/dev/null || true && ` : ''}${rt} run -d --restart=always --network koma-net --name minio -v /srv/data/minio:/data -p 127.0.0.1:9000:9000 -p 127.0.0.1:9001:9001 -e MINIO_ROOT_USER=admin -e 'MINIO_ROOT_PASSWORD=${pw.replace(/'/g, '')}' quay.io/minio/minio:RELEASE server /data --console-address :9001`,
+      ),
   },
   {
     id: 'fail2ban',
