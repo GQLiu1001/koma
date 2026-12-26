@@ -68,16 +68,12 @@ export function Header({
     <header className="relative surface border-b hairline h-13 px-4 sm:px-5 py-2 flex items-center justify-between shrink-0 z-20">
       <div className="flex items-center gap-3.5 min-w-0">
         <div className="flex items-center gap-2.5 shrink-0">
-          <div
-            className="w-7 h-7 rounded-lg flex items-center justify-center shadow-xs"
-            style={{ background: 'var(--inv-bg)', color: 'var(--inv-ink)' }}
-          >
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
-              <rect x="5.2" y="4.5" width="2.9" height="15" rx="1.45" fill="currentColor" />
-              <path d="M10.9 11L17.6 6" stroke="currentColor" strokeWidth="2.9" strokeLinecap="round" />
-              <path d="M13 14.3L17.6 18" stroke="var(--accent)" strokeWidth="2.9" strokeLinecap="round" />
-            </svg>
-          </div>
+          <img
+            src="/favicon.png"
+            alt="KOMA"
+            draggable={false}
+            className="w-7 h-7 select-none shrink-0"
+          />
           <div className="mono text-sm font-extrabold tracking-[0.2em]">KOMA</div>
         </div>
 
