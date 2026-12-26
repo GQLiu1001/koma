@@ -55,6 +55,11 @@ function fmtRate(kbps: number): string {
   return `${kbps} KB/s`;
 }
 
+function fmtAxisRate(kbps: number): string {
+  if (kbps >= 1024) return `${(kbps / 1024).toFixed(1)}M`;
+  return `${Math.round(kbps)}K`;
+}
+
 function nowTimeLabel(): string {
   const d = new Date();
   return [d.getHours(), d.getMinutes(), d.getSeconds()]
@@ -67,7 +72,7 @@ function SegmentedBar({ pct, warnAt = 80 }: { pct: number; warnAt?: number }) {
   const filled = Math.round((Math.min(100, Math.max(0, pct)) / 100) * blocks);
   const hot = pct >= warnAt;
   return (
-    <div className="grid grid-cols-10 gap-1 pt-1.5">
+    <div className="w-full grid grid-cols-10 gap-1">
       {Array.from({ length: blocks }).map((_, i) => (
         <span
           key={i}
@@ -83,18 +88,24 @@ function SegmentedBar({ pct, warnAt = 80 }: { pct: number; warnAt?: number }) {
   );
 }
 
-function MiniLine({ values }: { values: number[] }) {
+function MiniLine({ values, active }: { values: number[]; active?: boolean }) {
   const pts = values.length < 2 ? [0, 0] : values.slice(-28);
   const hi = Math.max(64, ...pts, 1);
   const w = 160;
-  const h = 20;
+  const h = 16;
   const step = w / (pts.length - 1);
   const d = pts
     .map((v, i) => `${i === 0 ? 'M' : 'L'}${(i * step).toFixed(1)},${(h - 2 - (v / hi) * (h - 4)).toFixed(1)}`)
     .join(' ');
   return (
-    <svg className="w-full h-5 mt-1" viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="none">
-      <path d={d} fill="none" stroke="var(--ink-soft)" strokeWidth="1.5" strokeLinecap="round" />
+    <svg className="w-full h-4 block" viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="none">
+      <path
+        d={d}
+        fill="none"
+        stroke={active ? 'var(--ink)' : 'var(--ink-soft)'}
+        strokeWidth="1.5"
+        strokeLinecap="round"
+      />
     </svg>
   );
 }
@@ -326,40 +337,38 @@ export function NodePage({
     return `${tel.disk_dev} · ${tel.disk_used} / ${tel.disk_total} · inodes ${tel.disk_inodes}`;
   })();
 
-  const secondaryMetrics: { key: MetricKey; label: string; summary: string; pct?: number; warn?: number }[] = (
-    [
-      {
-        key: 'cpu' as const,
-        label: 'CPU',
-        summary: tel?.live ? `${Math.round(inspectedSample?.cpu ?? tel.cpu_pct)}%` : '—',
-        pct: inspectedSample?.cpu ?? tel?.cpu_pct ?? 0,
-        warn: 70,
-      },
-      {
-        key: 'memory' as const,
-        label: 'Memory',
-        summary: tel?.live
-          ? `${((inspectedSample?.memUsedMb ?? tel.mem_used_mb) / 1024).toFixed(1)} / ${(
-              (inspectedSample?.memTotalMb ?? tel.mem_total_mb) / 1024
-            ).toFixed(1)} GB`
-          : '—',
-        pct: memPct,
-        warn: 82,
-      },
-      {
-        key: 'network' as const,
-        label: 'Network',
-        summary: tel?.live ? fmtRate(inspectedSample?.netKbps ?? 0) : '—',
-      },
-      {
-        key: 'disk' as const,
-        label: 'Disk',
-        summary: tel?.live ? `${inspectedSample?.diskPct ?? tel.disk_pct}%` : '—',
-        pct: inspectedSample?.diskPct ?? tel?.disk_pct ?? 0,
-        warn: 85,
-      },
-    ]
-  ).filter((m) => m.key !== activeMetric);
+  const metricTabs: { key: MetricKey; label: string; summary: string; pct?: number; warn?: number }[] = [
+    {
+      key: 'cpu',
+      label: 'CPU',
+      summary: tel?.live ? `${Math.round(inspectedSample?.cpu ?? tel.cpu_pct)}%` : '—',
+      pct: inspectedSample?.cpu ?? tel?.cpu_pct ?? 0,
+      warn: 70,
+    },
+    {
+      key: 'memory',
+      label: 'Memory',
+      summary: tel?.live
+        ? `${((inspectedSample?.memUsedMb ?? tel.mem_used_mb) / 1024).toFixed(1)} / ${(
+            (inspectedSample?.memTotalMb ?? tel.mem_total_mb) / 1024
+          ).toFixed(1)} GB`
+        : '—',
+      pct: memPct,
+      warn: 82,
+    },
+    {
+      key: 'network',
+      label: 'Network',
+      summary: tel?.live ? fmtRate(inspectedSample?.netKbps ?? 0) : '—',
+    },
+    {
+      key: 'disk',
+      label: 'Disk',
+      summary: tel?.live ? `${inspectedSample?.diskPct ?? tel.disk_pct}%` : '—',
+      pct: inspectedSample?.diskPct ?? tel?.disk_pct ?? 0,
+      warn: 85,
+    },
+  ];
 
   const displayedProcs = inspectedSample?.processes ?? tel?.processes ?? [];
   const skelRows = [0, 1, 2, 3, 4];
@@ -367,7 +376,7 @@ export function NodePage({
   // SVG Hero Chart coordinates
   const svgW = 720;
   const svgH = 172;
-  const padL = 34;
+  const padL = 40;
   const padR = 8;
   const padT = 12;
   const padB = 14;
@@ -426,37 +435,39 @@ export function NodePage({
       </div>
 
       {/* Unified Interactive Hero Dashboard Card */}
-      <div className="panel-card">
+      <div className="panel-card overflow-hidden">
         <div className="p-5 pb-3 space-y-3">
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div>
-              <div className="text-xs font-medium ink-muted">{heroTitle}</div>
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0 flex-1">
+              <div className="h-4 leading-4 text-xs font-medium ink-muted">{heroTitle}</div>
               {isLoading ? (
                 <div className="mt-1 space-y-1.5">
                   <span className="skel block h-9 w-28" />
-                  <span className="skel block h-3.5 w-56" />
+                  <span className="skel block h-4 w-56" />
                 </div>
               ) : (
                 <>
                   <div
-                    className={`mono text-3xl font-extrabold tracking-tight mt-0.5 ${
+                    className={`mono h-9 leading-9 flex items-center text-3xl font-extrabold tracking-tight tabular-nums mt-0.5 ${
                       !tel.live ? 'text-danger' : anySpike ? 'accent' : ''
                     }`}
                   >
                     {heroBigValue}
                   </div>
-                  <div className="mono text-[11px] ink-muted mt-1">{heroSubText}</div>
+                  <div className="mono h-4 leading-4 text-[11px] ink-muted mt-1 truncate tabular-nums">
+                    {heroSubText}
+                  </div>
                 </>
               )}
             </div>
 
-            <div className="mono text-[11px] ink-muted text-right">
+            <div className="mono h-6 flex items-center justify-end text-[11px] ink-muted text-right shrink-0">
               {hoverIdx !== null && paddedSamples[hoverIdx] ? (
-                <span className="px-2 py-0.5 rounded bg-accent-soft font-semibold">
+                <span className="px-2 py-0.5 rounded bg-accent-soft font-semibold tabular-nums">
                   Snapshot · {paddedSamples[hoverIdx]!.timeLabel}
                 </span>
               ) : (
-                <span>{samples.length * 3}s window</span>
+                <span className="tabular-nums">{samples.length * 3}s window</span>
               )}
             </div>
           </div>
@@ -466,16 +477,18 @@ export function NodePage({
             <div className="skel block w-full h-44 rounded-lg" />
           ) : (
             <div className="relative select-none" onMouseLeave={() => setHoverIdx(null)}>
-              <svg className="w-full h-44 overflow-visible" viewBox={`0 0 ${svgW} ${svgH}`}>
+              <svg className="w-full h-44 block" viewBox={`0 0 ${svgW} ${svgH}`}>
                 {[0, 25, 50, 75, 100].map((tick) => {
                   const y = padT + plotH - (tick / 100) * plotH;
                   const lbl =
                     activeMetric === 'network'
                       ? tick === 0
                         ? '0'
-                        : tick === 100
-                          ? fmtRate(Math.round(maxChartVal))
-                          : ''
+                        : tick === 50
+                          ? fmtAxisRate(maxChartVal / 2)
+                          : tick === 100
+                            ? fmtAxisRate(maxChartVal)
+                            : ''
                       : `${tick}`;
                   return (
                     <g key={tick}>
@@ -580,39 +593,57 @@ export function NodePage({
           )}
         </div>
 
-        {/* 3 Clickable Secondary Metric Switchers */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 border-t hairline divide-y sm:divide-y-0 sm:divide-x divide-[var(--line)]">
-          {secondaryMetrics.map((m) => (
-            <button
-              key={m.key}
-              type="button"
-              onClick={() => setActiveMetric(m.key)}
-              className="p-4 text-left hover:bg-[var(--surface-alt)] transition-colors cursor-pointer"
-            >
-              <div className="flex items-baseline justify-between gap-2">
-                <span className="text-xs font-medium ink-soft">{m.label}</span>
-                {isLoading ? (
-                  <span className="skel h-4 w-16" />
-                ) : (
-                  <span className="mono text-xs font-bold">{m.summary}</span>
-                )}
-              </div>
-              {isLoading ? (
-                <span className="skel block h-2.5 w-full mt-2" />
-              ) : m.key === 'network' ? (
-                <MiniLine values={samples.map((s) => s.netKbps)} />
-              ) : (
-                <SegmentedBar pct={m.pct ?? 0} warnAt={m.warn} />
-              )}
-            </button>
-          ))}
+        {/* 4 Fixed-Position Metric Switchers (Zero Reorder, Zero Height Shift) */}
+        <div className="grid grid-cols-2 sm:grid-cols-4 border-t hairline divide-x divide-[var(--line)]">
+          {metricTabs.map((m) => {
+            const isActive = activeMetric === m.key;
+            return (
+              <button
+                key={m.key}
+                type="button"
+                aria-pressed={isActive}
+                onClick={() => setActiveMetric(m.key)}
+                className={`relative h-[74px] px-4 py-3 flex flex-col justify-between text-left transition-colors cursor-pointer ${
+                  isActive ? 'bg-[var(--surface-alt)]' : 'hover:bg-[var(--surface-alt)]'
+                }`}
+              >
+                <span
+                  aria-hidden="true"
+                  className="absolute inset-x-0 top-0 h-[2px] transition-opacity"
+                  style={{
+                    background: 'var(--accent)',
+                    opacity: isActive ? 1 : 0,
+                  }}
+                />
+                <div className="flex items-baseline justify-between gap-2 h-4">
+                  <span className={`text-xs ${isActive ? 'font-semibold' : 'font-medium ink-soft'}`}>
+                    {m.label}
+                  </span>
+                  {isLoading ? (
+                    <span className="skel h-3.5 w-14" />
+                  ) : (
+                    <span className="mono text-xs font-bold tabular-nums truncate">{m.summary}</span>
+                  )}
+                </div>
+                <div className="h-4 flex items-center w-full">
+                  {isLoading ? (
+                    <span className="skel block h-2 w-full" />
+                  ) : m.key === 'network' ? (
+                    <MiniLine values={samples.map((s) => s.netKbps)} active={isActive} />
+                  ) : (
+                    <SegmentedBar pct={m.pct ?? 0} warnAt={m.warn} />
+                  )}
+                </div>
+              </button>
+            );
+          })}
         </div>
       </div>
 
       {/* Bottom Grid: Time-Linked Processes (8 cols) + Ports & Daemons (4 cols) */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
         <div className="lg:col-span-8 panel-card flex flex-col">
-          <div className="px-4 py-3 border-b hairline flex items-center justify-between">
+          <div className="px-4 h-11 border-b hairline flex items-center justify-between">
             <div className="flex items-center gap-2">
               <span className="text-sm font-semibold">Processes</span>
               {hoverIdx !== null && paddedSamples[hoverIdx] && (
