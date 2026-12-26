@@ -12,6 +12,28 @@ interface AddNodeModalProps {
   toast: (msg: string) => void;
 }
 
+function isLocalVmHost(h: SshConfigHost): boolean {
+  const idPath = (h.identity_file || '').toLowerCase();
+  const alias = h.alias.toLowerCase();
+  if (
+    idPath.includes('.orbstack/') ||
+    idPath.includes('.colima/') ||
+    idPath.includes('.lima/') ||
+    alias === 'orb' ||
+    alias.startsWith('colima') ||
+    alias.startsWith('lima-')
+  ) {
+    return true;
+  }
+  return h.host === '127.0.0.1' || h.host === 'localhost' || h.host === '::1';
+}
+
+function findMatchingExistingNode(h: SshConfigHost, existingNodes: NodeItem[]): NodeItem | undefined {
+  return existingNodes.find(
+    (n) => n.id === h.alias || (n.host === h.host && n.port === h.port && n.user === h.user),
+  );
+}
+
 export function AddNodeModal({ open, editNode, existingNodes, onClose, onAdded, toast }: AddNodeModalProps) {
   const [tab, setTab] = useState<'import' | 'manual'>('import');
   const [discovered, setDiscovered] = useState<(SshConfigHost & { checked: boolean })[]>([]);
@@ -46,21 +68,29 @@ export function AddNodeModal({ open, editNode, existingNodes, onClose, onAdded, 
     setDiscovering(true);
     api
       .discoverSshConfig()
-      .then((list) => setDiscovered(list.map((h) => ({ ...h, checked: true }))))
+      .then((list) => {
+        const enriched = list.map((h) => {
+          const already = Boolean(findMatchingExistingNode(h, existingNodes));
+          const localVm = isLocalVmHost(h);
+          return { ...h, checked: !already && !localVm };
+        });
+        setDiscovered(enriched);
+      })
       .catch(() => setDiscovered([]))
       .finally(() => setDiscovering(false));
   }, [open, editNode]);
 
+  const pickedList = discovered.filter((h) => h.checked && !findMatchingExistingNode(h, existingNodes));
+
   const handleImport = async () => {
-    const picked = discovered.filter((h) => h.checked && !existingNodes.some((n) => n.id === h.alias));
-    if (!picked.length) {
-      toast('SELECT AT LEAST 1 HOST');
+    if (!pickedList.length) {
+      toast('Select at least one host to import');
       return;
     }
     setBusy(true);
     try {
       let last: NodeItem | null = null;
-      for (const h of picked) {
+      for (const h of pickedList) {
         last = await api.upsertNode({
           id: h.alias,
           host: h.host,
@@ -72,10 +102,10 @@ export function AddNodeModal({ open, editNode, existingNodes, onClose, onAdded, 
         });
       }
       if (last) onAdded(last);
-      toast(`IMPORTED ${picked.length} NODE(S)`);
+      toast(`Imported ${pickedList.length} host${pickedList.length > 1 ? 's' : ''}`);
       onClose();
     } catch (e) {
-      toast('ERR // ' + String(e));
+      toast(`Import failed: ${String(e)}`);
     } finally {
       setBusy(false);
     }
@@ -85,7 +115,7 @@ export function AddNodeModal({ open, editNode, existingNodes, onClose, onAdded, 
     const cleanHost = host.trim();
     const cleanId = id.trim() || cleanHost.replace(/[^a-zA-Z0-9._-]/g, '-');
     if (!cleanId || !cleanHost) {
-      toast('ERR // ID & HOST REQUIRED');
+      toast('Host alias and IP/domain are required');
       return;
     }
     setBusy(true);
@@ -96,7 +126,6 @@ export function AddNodeModal({ open, editNode, existingNodes, onClose, onAdded, 
         port: parseInt(port, 10) || 22,
         user: user.trim() || 'root',
         key_path: keyPath.trim(),
-        // If editing an ssh-config node and user manually changed host/port/user, clear ssh-config alias binding
         spec:
           editNode &&
           editNode.spec.startsWith('ssh-config:') &&
@@ -108,24 +137,24 @@ export function AddNodeModal({ open, editNode, existingNodes, onClose, onAdded, 
         overwrite: Boolean(editNode),
       });
       onAdded(node);
-      toast(editNode ? `UPDATED // ${node.id.toUpperCase()}` : `ADDED // ${node.id.toUpperCase()}`);
+      toast(editNode ? `Updated ${node.id}` : `Added ${node.id}`);
       onClose();
     } catch (e) {
-      toast('ERR // ' + String(e));
+      toast(`Save failed: ${String(e)}`);
     } finally {
       setBusy(false);
     }
   };
 
-  // Purely stateless SSH handshake test — NEVER writes to SQLite!
+  // Purely stateless SSH handshake test — NEVER mutates SQLite!
   const handleTest = async () => {
     const cleanHost = host.trim();
     if (!cleanHost) {
-      toast('ERR // HOST REQUIRED');
+      toast('Enter a host or IP first');
       return;
     }
     setTesting(true);
-    setTestOut('Testing SSH handshake (stateless — no changes saved yet)...');
+    setTestOut('Testing SSH handshake…');
     try {
       const res = await api.testRawNode({
         host: cleanHost,
@@ -136,61 +165,75 @@ export function AddNodeModal({ open, editNode, existingNodes, onClose, onAdded, 
       if (res.ok) {
         setTestOut(`OK · ${res.latency_ms}ms · ${res.hostname} (${res.kernel})`);
       } else {
-        setTestOut(`ERR · ${res.error || 'SSH connection failed'}`);
+        setTestOut(`Failed · ${res.error || 'SSH connection failed'}`);
       }
     } catch (e) {
-      setTestOut(`ERR · ${String(e)}`);
+      setTestOut(`Failed · ${String(e)}`);
     } finally {
       setTesting(false);
     }
   };
 
   return (
-    <Modal open={open} title={editNode ? `EDIT NODE // ${editNode.id}` : 'NODE // SSH'} onClose={onClose}>
-      <div className="flex flex-col flex-1 min-h-0 gap-4 mono text-xs">
+    <Modal
+      open={open}
+      medium
+      title={editNode ? `Edit SSH Host · ${editNode.id}` : 'Add SSH Host'}
+      onClose={onClose}
+    >
+      <div className="space-y-4 text-xs">
         {!editNode && (
-          <div className="shrink-0 inline-flex items-center gap-1 p-1 rounded-lg border hairline surface-alt self-start">
+          <div className="inline-flex items-center gap-1 p-1 rounded-lg border hairline surface-alt">
             <button
               type="button"
               onClick={() => setTab('import')}
-              className={`${tab === 'import' ? 'btn-primary' : 'seg-off'} w-32 py-1 text-center text-[11px] cursor-pointer`}
+              className={`${tab === 'import' ? 'btn-primary' : 'seg-off'} px-3.5 py-1 text-center text-xs cursor-pointer`}
             >
-              SSH CONFIG
+              SSH Config
             </button>
             <button
               type="button"
               onClick={() => setTab('manual')}
-              className={`${tab === 'manual' ? 'btn-primary' : 'seg-off'} w-32 py-1 text-center text-[11px] cursor-pointer`}
+              className={`${tab === 'manual' ? 'btn-primary' : 'seg-off'} px-3.5 py-1 text-center text-xs cursor-pointer`}
             >
-              MANUAL
+              Manual
             </button>
           </div>
         )}
 
+        {/* Fixed 236px body height across BOTH tabs so switching SSH Config <-> Manual has zero height jump */}
         {tab === 'import' && !editNode ? (
-          <div className="sub-anim flex-1 min-h-0 flex flex-col gap-3">
-            <div className="flex-1 min-h-0 overflow-y-auto border hairline rounded-xl px-3.5 divide-y divide-[var(--line)]">
+          <div className="space-y-4">
+            <div className="h-[236px] overflow-y-auto border hairline rounded-xl divide-y divide-[var(--line)] surface">
               {discovering ? (
-                [0, 1, 2, 3].map((i) => (
-                  <div key={i} className="py-3 flex items-center gap-3">
+                [0, 1, 2].map((i) => (
+                  <div key={i} className="px-3.5 py-3 flex items-center gap-3">
                     <span className="skel h-4 w-4 rounded shrink-0" />
                     <div className="space-y-1.5 flex-1">
-                      <span className="skel block h-3.5 w-32" />
+                      <span className="skel block h-3.5 w-28" />
                       <span className="skel block h-3 w-52" />
                     </div>
                   </div>
                 ))
               ) : discovered.length === 0 ? (
-                <div className="py-10 text-center ink-muted text-[11px]">NO HOSTS FOUND IN ~/.ssh/config</div>
+                <div className="h-full flex flex-col items-center justify-center text-center px-6 space-y-1.5">
+                  <div className="font-medium">No hosts found in ~/.ssh/config</div>
+                  <div className="ink-muted">Switch to the Manual tab to connect with an IP or domain.</div>
+                </div>
               ) : (
                 discovered.map((h, idx) => {
-                  const exists = existingNodes.some((n) => n.id === h.alias);
+                  const matched = findMatchingExistingNode(h, existingNodes);
+                  const exists = Boolean(matched);
+                  const localVm = isLocalVmHost(h);
+
                   return (
                     <label
                       key={h.alias}
-                      className={`py-2.5 flex items-center justify-between gap-2 ${exists ? 'opacity-50' : 'cursor-pointer'}`}
+                      className={`px-3.5 py-3 flex items-center justify-between gap-3 transition-colors ${
+                        exists ? 'opacity-55 cursor-default' : 'hover:bg-[var(--surface-alt)] cursor-pointer'
+                      }`}
                     >
-                      <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="flex items-center gap-3 min-w-0">
                         <input
                           type="checkbox"
                           checked={h.checked && !exists}
@@ -202,10 +245,25 @@ export function AddNodeModal({ open, editNode, existingNodes, onClose, onAdded, 
                           }}
                         />
                         <div className="min-w-0">
-                          <div className="font-extrabold truncate" title={h.alias}>
-                            {h.alias} {exists && <span className="text-[10px] ink-muted">(ADDED)</span>}
+                          <div className="flex items-center gap-2">
+                            <span className="font-semibold mono truncate" title={h.alias}>
+                              {h.alias}
+                            </span>
+                            {matched && (
+                              <span className="px-1.5 py-0.5 rounded bg-ok-soft text-[10px] font-medium shrink-0">
+                                {matched.id === h.alias ? 'Added' : `Added as ${matched.id}`}
+                              </span>
+                            )}
+                            {!matched && localVm && (
+                              <span className="px-1.5 py-0.5 rounded surface-alt border hairline text-[10px] ink-muted shrink-0">
+                                Local VM
+                              </span>
+                            )}
                           </div>
-                          <div className="text-[10px] ink-muted truncate" title={`${h.user}@${h.host}:${h.port}`}>
+                          <div
+                            className="mono text-[11px] ink-muted truncate mt-0.5"
+                            title={`${h.user}@${h.host}:${h.port} · ${h.identity_file}`}
+                          >
                             {h.user}@{h.host}:{h.port} · {h.identity_file}
                           </div>
                         </div>
@@ -215,103 +273,118 @@ export function AddNodeModal({ open, editNode, existingNodes, onClose, onAdded, 
                 })
               )}
             </div>
-            <div className="shrink-0 flex justify-end gap-2 pt-2 border-t hairline">
-              <button type="button" onClick={onClose} className="btn-ghost w-20 py-1.5 text-center cursor-pointer">
-                CANCEL
-              </button>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={handleImport}
-                className="btn-accent w-28 py-1.5 text-center cursor-pointer"
-              >
-                {busy ? 'IMPORTING...' : 'IMPORT'}
-              </button>
+
+            <div className="h-10 flex items-center justify-between gap-2 pt-2 border-t hairline">
+              <span className="text-[11px] ink-muted">
+                {pickedList.length > 0
+                  ? `${pickedList.length} host${pickedList.length > 1 ? 's' : ''} selected`
+                  : 'All remote hosts already added — or switch to Manual'}
+              </span>
+              <div className="flex items-center gap-2">
+                <button type="button" onClick={onClose} className="btn-ghost px-3 py-1.5 cursor-pointer">
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={busy || pickedList.length === 0}
+                  onClick={handleImport}
+                  className="btn-accent px-4 py-1.5 cursor-pointer disabled:opacity-40"
+                >
+                  {busy ? 'Importing…' : pickedList.length > 0 ? `Import (${pickedList.length})` : 'Import'}
+                </button>
+              </div>
             </div>
           </div>
         ) : (
-          <div className="sub-anim flex-1 min-h-0 flex flex-col justify-between gap-3">
-            <div className="space-y-3">
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="text-[10px] font-bold ink-muted block mb-1">NODE ID</label>
-                  <input
-                    value={id}
-                    disabled={!!editNode}
-                    onChange={(e) => setId(e.target.value)}
-                    placeholder="ali-hz-01"
-                    className="w-full px-3 py-2 font-bold surface border hairline focus:outline-none focus:border-[var(--accent)] disabled:opacity-60"
-                  />
+          <div className="space-y-4">
+            <div className="h-[236px] flex flex-col justify-between">
+              <div className="space-y-3">
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="text-[11px] font-medium ink-muted block mb-1">Alias / Name</label>
+                    <input
+                      value={id}
+                      disabled={!!editNode}
+                      onChange={(e) => setId(e.target.value)}
+                      placeholder="prod-hz-01"
+                      className="w-full px-3 py-2 rounded-lg mono font-semibold surface border hairline focus:outline-none focus:border-[var(--accent)] disabled:opacity-60"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[11px] font-medium ink-muted block mb-1">Host / IP</label>
+                    <input
+                      value={host}
+                      onChange={(e) => setHost(e.target.value)}
+                      placeholder="203.0.113.10"
+                      className="w-full px-3 py-2 rounded-lg mono font-semibold surface border hairline focus:outline-none focus:border-[var(--accent)]"
+                    />
+                  </div>
                 </div>
-                <div>
-                  <label className="text-[10px] font-bold ink-muted block mb-1">HOST / IP</label>
-                  <input
-                    value={host}
-                    onChange={(e) => setHost(e.target.value)}
-                    placeholder="1.2.3.4"
-                    className="w-full px-3 py-2 font-bold surface border hairline focus:outline-none focus:border-[var(--accent)]"
-                  />
+
+                <div className="grid grid-cols-3 gap-3">
+                  <div>
+                    <label className="text-[11px] font-medium ink-muted block mb-1">User</label>
+                    <input
+                      value={user}
+                      onChange={(e) => setUser(e.target.value)}
+                      className="w-full px-3 py-2 rounded-lg mono surface border hairline focus:outline-none focus:border-[var(--accent)]"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[11px] font-medium ink-muted block mb-1">Port</label>
+                    <input
+                      value={port}
+                      onChange={(e) => setPort(e.target.value)}
+                      className="w-full px-3 py-2 rounded-lg mono surface border hairline focus:outline-none focus:border-[var(--accent)]"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[11px] font-medium ink-muted block mb-1">Private Key</label>
+                    <input
+                      value={keyPath}
+                      onChange={(e) => setKeyPath(e.target.value)}
+                      placeholder="~/.ssh/id_ed25519"
+                      className="w-full px-3 py-2 rounded-lg mono surface border hairline focus:outline-none focus:border-[var(--accent)]"
+                    />
+                  </div>
                 </div>
               </div>
-              <div className="grid grid-cols-3 gap-3">
-                <div>
-                  <label className="text-[10px] font-bold ink-muted block mb-1">USER</label>
-                  <input
-                    value={user}
-                    onChange={(e) => setUser(e.target.value)}
-                    className="w-full px-3 py-2 surface border hairline focus:outline-none focus:border-[var(--accent)]"
-                  />
-                </div>
-                <div>
-                  <label className="text-[10px] font-bold ink-muted block mb-1">PORT</label>
-                  <input
-                    value={port}
-                    onChange={(e) => setPort(e.target.value)}
-                    className="w-full px-3 py-2 surface border hairline focus:outline-none focus:border-[var(--accent)]"
-                  />
-                </div>
-                <div>
-                  <label className="text-[10px] font-bold ink-muted block mb-1">KEY PATH (OR agent)</label>
-                  <input
-                    value={keyPath}
-                    onChange={(e) => setKeyPath(e.target.value)}
-                    placeholder="~/.ssh/id_ed25519 or agent"
-                    className="w-full px-3 py-2 surface border hairline focus:outline-none focus:border-[var(--accent)]"
-                  />
-                </div>
+
+              <div
+                className="h-9 px-3 rounded-lg mono text-[11px] flex items-center truncate border hairline"
+                style={{
+                  background: testOut ? 'var(--term-bg)' : 'var(--surface-alt)',
+                  color: !testOut
+                    ? 'var(--ink-muted)'
+                    : testOut.startsWith('OK')
+                      ? '#65C466'
+                      : 'var(--accent)',
+                }}
+              >
+                {testOut || 'Click Test Connection to verify SSH handshake before saving'}
               </div>
-              {testOut && (
-                <div
-                  className="px-3 py-2 rounded-lg text-[11px] font-bold"
-                  style={{
-                    background: 'var(--term-bg)',
-                    color: testOut.startsWith('OK') ? '#65C466' : 'var(--accent)',
-                  }}
-                >
-                  {testOut}
-                </div>
-              )}
             </div>
-            <div className="shrink-0 flex items-center justify-between gap-2 pt-3 border-t hairline">
+
+            <div className="h-10 flex items-center justify-between gap-2 pt-2 border-t hairline">
               <button
                 type="button"
                 disabled={testing || busy}
                 onClick={handleTest}
-                className="btn-ghost px-3 py-1.5 text-center text-[11px] cursor-pointer disabled:opacity-50"
+                className="btn-ghost px-3 py-1.5 cursor-pointer disabled:opacity-50"
               >
-                {testing ? 'TESTING...' : 'TEST SSH'}
+                {testing ? 'Testing…' : 'Test Connection'}
               </button>
               <div className="flex items-center gap-2">
-                <button type="button" onClick={onClose} className="btn-ghost w-20 py-1.5 text-center cursor-pointer">
-                  CANCEL
+                <button type="button" onClick={onClose} className="btn-ghost px-3 py-1.5 cursor-pointer">
+                  Cancel
                 </button>
                 <button
                   type="button"
                   disabled={busy}
                   onClick={handleManualSave}
-                  className="btn-accent w-28 py-1.5 text-center cursor-pointer"
+                  className="btn-accent px-4 py-1.5 cursor-pointer"
                 >
-                  {busy ? 'SAVING...' : editNode ? 'SAVE' : 'ADD NODE'}
+                  {busy ? 'Saving…' : editNode ? 'Save Changes' : 'Add Host'}
                 </button>
               </div>
             </div>

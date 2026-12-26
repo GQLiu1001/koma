@@ -894,52 +894,55 @@ fi | grep -v '^<none>$' | sort -u`,
 
             return (
               <div className="panel-card px-4 py-3 text-xs">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-2 flex-1 min-w-[260px]">
+                {/* Locked single-row 36px bar: zero wrap & zero 1px height jump between Dropdown and Custom input */}
+                <div className="h-9 flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2 flex-1 min-w-0">
                     {customTagMode ? (
-                      <div className="flex items-center gap-2 flex-1">
-                        <GitCommit size={14} className="ink-muted shrink-0" />
-                        <input
-                          value={activeTargetImage}
-                          onChange={(e) => setReleaseTag(e.target.value)}
-                          placeholder="registry.example.com/ns/app:tag"
-                          className="flex-1 px-3 py-1.5 rounded-lg mono text-xs font-medium surface-alt border hairline focus:outline-none focus:border-[var(--accent)]"
-                        />
+                      <>
+                        <div className="h-9 px-3 rounded-lg surface-alt border hairline focus-within:border-[var(--accent)] flex items-center gap-2 flex-1 min-w-0">
+                          <GitCommit size={14} className="ink-muted shrink-0" />
+                          <input
+                            value={activeTargetImage}
+                            onChange={(e) => setReleaseTag(e.target.value)}
+                            placeholder="registry.example.com/ns/app:tag"
+                            className="w-full bg-transparent mono text-xs font-medium focus:outline-none"
+                          />
+                        </div>
                         <button
                           type="button"
                           onClick={() => setCustomTagMode(false)}
-                          className="btn-ghost px-2.5 py-1.5 text-xs shrink-0 cursor-pointer"
+                          className="btn-ghost h-9 px-3 text-xs shrink-0 inline-flex items-center cursor-pointer"
                         >
                           Versions
                         </button>
-                      </div>
+                      </>
                     ) : (
                       <>
                         <button
                           ref={verBtnRef}
                           type="button"
                           onClick={() => setVerDrop((v) => !v)}
-                          className="flex-1 min-w-0 px-3 py-1.5 rounded-lg surface-alt border hairline hover:strong-border flex items-center justify-between gap-2 text-left cursor-pointer"
+                          className="h-9 flex-1 min-w-0 px-3 rounded-lg surface-alt border hairline hover:strong-border flex items-center justify-between gap-2 text-left cursor-pointer"
                         >
-                          <div className="flex items-center gap-2 min-w-0">
+                          <div className="flex items-center gap-2 min-w-0 flex-1">
                             <GitCommit size={14} className="accent shrink-0" />
                             <span className="mono font-bold shrink-0">{shortTag(activeTargetImage)}</span>
                             {selectedVer?.runNumber ? (
-                              <span className="ink-muted truncate">
+                              <span className="ink-muted truncate min-w-0">
                                 #{selectedVer.runNumber} · {selectedVer.title}
                               </span>
                             ) : selectedVer?.title ? (
-                              <span className="ink-muted truncate">{selectedVer.title}</span>
+                              <span className="ink-muted truncate min-w-0">{selectedVer.title}</span>
                             ) : null}
                           </div>
                           <div className="flex items-center gap-1.5 shrink-0">
                             {selectedVer?.isLatestBuild && (
-                              <span className="px-1.5 py-0.5 rounded bg-ok-soft text-[10px] font-semibold">
+                              <span className="px-1.5 py-0.5 rounded bg-ok-soft text-[10px] leading-none font-semibold">
                                 Latest
                               </span>
                             )}
                             {selectedVer && selectedVer.tag === liveSlotTag && effectiveLiveSlot && (
-                              <span className="px-1.5 py-0.5 rounded surface border hairline text-[10px] mono ink-muted">
+                              <span className="px-1.5 py-0.5 rounded surface border hairline text-[10px] leading-none mono ink-muted hidden md:inline">
                                 Live · {effectiveLiveSlot === 'blue' ? 'Blue' : 'Green'}
                               </span>
                             )}
@@ -951,7 +954,7 @@ fi | grep -v '^<none>$' | sort -u`,
                           type="button"
                           onClick={() => discoverVersions(true)}
                           title="Refresh registry tags & CI builds"
-                          className="btn-ghost p-2 shrink-0 cursor-pointer"
+                          className="btn-ghost h-9 w-9 shrink-0 inline-flex items-center justify-center cursor-pointer"
                         >
                           <RefreshCw size={12} className={loadingVersions ? 'animate-spin' : ''} />
                         </button>
@@ -960,7 +963,7 @@ fi | grep -v '^<none>$' | sort -u`,
                           type="button"
                           onClick={() => setCustomTagMode(true)}
                           title="Enter a custom image tag manually"
-                          className="btn-ghost p-2 shrink-0 cursor-pointer"
+                          className="btn-ghost h-9 w-9 shrink-0 inline-flex items-center justify-center cursor-pointer"
                         >
                           <Pencil size={12} />
                         </button>
@@ -1075,8 +1078,8 @@ fi | grep -v '^<none>$' | sort -u`,
                     )}
                   </div>
 
-                  <div className="flex items-center gap-2.5">
-                    <span className="text-xs ink-muted hidden sm:inline">
+                  <div className="flex items-center gap-2.5 shrink-0">
+                    <span className="text-xs ink-muted hidden lg:inline">
                       Host: <b className="ink">{targetNode ? targetNode.id : 'None'}</b>
                     </span>
                     <button
@@ -1088,7 +1091,7 @@ fi | grep -v '^<none>$' | sort -u`,
                           ? `Instant 1-step rollback to preserved ${nextCandidateSlot} container (${shortTag(standbyPrevImage)})`
                           : 'Available after both Blue & Green slots have served a release'
                       }
-                      className="btn-ghost px-3 py-1.5 text-xs inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
+                      className="btn-ghost h-9 px-3 text-xs inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
                     >
                       <RotateCcw size={12} />
                       <span>
@@ -1099,7 +1102,7 @@ fi | grep -v '^<none>$' | sort -u`,
                       type="button"
                       disabled={releasing || !targetNode}
                       onClick={() => deployToSlot(nextCandidateSlot, 'release')}
-                      className="btn-accent px-4 py-1.5 text-xs cursor-pointer disabled:opacity-45"
+                      className="btn-accent h-9 px-4 text-xs inline-flex items-center cursor-pointer disabled:opacity-45"
                     >
                       {releasing
                         ? `Running · ${releaseTask?.elapsedSec ?? 0}s`
