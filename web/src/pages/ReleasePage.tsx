@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { ChevronDown } from 'lucide-react';
 import { api } from '../api/client';
+import { startStreamingTask, useTask } from '../api/tasks';
 import { Modal } from '../components/Modal';
 import { PortalDropdown } from '../components/PortalDropdown';
 import type { NodeItem } from '../types/koma';
@@ -90,9 +91,7 @@ export function ReleasePage({ nodes, currentNodeId, toast }: ReleasePageProps) {
   const [newVarV, setNewVarV] = useState('');
   const [newVarSec, setNewVarSec] = useState(false);
 
-  const [releasing, setReleasing] = useState(false);
   const [releaseTag, setReleaseTag] = useState('');
-  const [releaseLog, setReleaseLog] = useState('');
 
   const syncProjects = () => {
     api
@@ -141,6 +140,10 @@ export function ReleasePage({ nodes, currentNodeId, toast }: ReleasePageProps) {
   const curEnv = curProj?.envs.find((e) => e.name === envName) || curProj?.envs[0] || null;
   const effectiveNodeId = curProj?.targetNodeId || currentNodeId;
   const targetNode = nodes.find((n) => n.id === effectiveNodeId) || null;
+  const releaseTaskKey = `release:${curProj?.id || '_'}:${curEnv?.name || '_'}`;
+  const releaseTask = useTask(releaseTaskKey);
+  const releasing = Boolean(releaseTask?.running);
+  const releaseLog = releaseTask?.log || '';
 
   const createProject = async () => {
     const clean = newProjId.trim().replace(/[^a-zA-Z0-9_-]/g, '');
@@ -270,32 +273,33 @@ export function ReleasePage({ nodes, currentNodeId, toast }: ReleasePageProps) {
       `echo "SUCCESS: ${curEnv.domain} -> 100% ${targetSlot.toUpperCase()} (:${targetPort})"`,
     ].join('\n');
 
-    setReleasing(true);
-    setReleaseLog(`$ ssh ${targetNode.user}@${targetNode.host} (blue-green release -> ${targetSlot.toUpperCase()})\n`);
-    try {
-      const res = await api.exec(targetNode.id, script);
-      const out = `${res.stdout || ''}${res.stderr ? '\n' + res.stderr : ''}`;
-      setReleaseLog((prev) => prev + out);
-      if (res.exit_code === 0) {
-        const nextProj: ProjectCfg = {
-          ...curProj,
-          targetNodeId: targetNode.id,
-          image: img,
-          envs: curProj.envs.map((e) =>
-            e.name === curEnv.name ? { ...e, activeSlot: targetSlot, deployedImage: img } : e,
-          ),
-        };
-        await saveProject(nextProj);
-        toast(`RELEASE LIVE // ${targetSlot.toUpperCase()} :${targetPort}`);
-      } else {
-        toast('ERR // RELEASE FAILED — TRAFFIC UNCHANGED');
-      }
-    } catch (e) {
-      setReleaseLog((prev) => `${prev}\nERROR: ${String(e)}`);
-      toast(`ERR // ${String(e)}`);
-    } finally {
-      setReleasing(false);
-    }
+    const projSnapshot = curProj;
+    const envSnapshot = curEnv;
+    const nodeSnapshot = targetNode;
+    await startStreamingTask({
+      key: releaseTaskKey,
+      tab: 'release',
+      label: `RELEASE ${projSnapshot.id}/${envSnapshot.name}`,
+      nodeId: nodeSnapshot.id,
+      command: script,
+      headerLine: `$ ssh ${nodeSnapshot.user}@${nodeSnapshot.host} (blue-green release -> ${targetSlot.toUpperCase()})\n`,
+      onFinish: async (res) => {
+        if (res.exit_code === 0) {
+          const nextProj: ProjectCfg = {
+            ...projSnapshot,
+            targetNodeId: nodeSnapshot.id,
+            image: img,
+            envs: projSnapshot.envs.map((e) =>
+              e.name === envSnapshot.name ? { ...e, activeSlot: targetSlot, deployedImage: img } : e,
+            ),
+          };
+          await saveProject(nextProj);
+          toast(`RELEASE LIVE // ${targetSlot.toUpperCase()} :${targetPort}`);
+        } else {
+          toast('ERR // RELEASE FAILED — TRAFFIC UNCHANGED');
+        }
+      },
+    });
   };
 
   return (

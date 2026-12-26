@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api } from '../api/client';
+import { startStreamingTask, useTask } from '../api/tasks';
 import { nodeSignature, type NodeItem, type TabId } from '../types/koma';
 
 const PRESETS = [
@@ -82,8 +83,11 @@ export function DeployPage({ node, onSwitchTab, toast }: DeployPageProps) {
   const [mem, setMem] = useState(PRESETS[0].mem);
   const [mount, setMount] = useState(PRESETS[0].mount);
   const [cmd, setCmd] = useState(PRESETS[0].cmd);
-  const [status, setStatus] = useState<'IDLE' | 'RUNNING' | 'LIVE' | 'CRASHED' | 'ERR'>('IDLE');
-  const [log, setLog] = useState('$ ready');
+  const deployTaskKey = `deploy:${sig}`;
+  const deployTask = useTask(deployTaskKey);
+  const [lastVerifyStatus, setLastVerifyStatus] = useState<'IDLE' | 'LIVE' | 'CRASHED' | 'ERR'>('IDLE');
+  const status = deployTask?.running ? 'RUNNING' : lastVerifyStatus;
+  const log = deployTask?.log || '$ ready';
 
   useEffect(() => {
     if (!node) {
@@ -132,34 +136,34 @@ export function DeployPage({ node, onSwitchTab, toast }: DeployPageProps) {
   const fullCmd = `${runtime} rm -f ${cleanName} >/dev/null 2>&1 || true && ${runtime} run -d --restart=always --name ${cleanName} -m ${mem || '512m'}${mountFlag} -p 127.0.0.1:${portPair} ${image}${cmd.trim() ? ` ${cmd.trim()}` : ''}`;
 
   const runDeploy = async () => {
-    if (!node) {
-      toast('ERR // ADD AN SSH NODE FIRST');
+    if (!node || deployTask?.running) {
+      if (!node) toast('ERR // ADD AN SSH NODE FIRST');
       return;
     }
-    setStatus('RUNNING');
-    setLog(`$ ${fullCmd}\nDeploying & verifying container health on ${node.id}...\n`);
-    try {
-      const hostDir = mount.trim().split(':')[0];
-      const prep = hostDir && hostDir.startsWith('/') ? `mkdir -p '${hostDir.replace(/'/g, '')}' && ` : '';
-      const verifyScript = `${prep}${fullCmd} && sleep 1.5 && STATE=$(${runtime} inspect -f '{{.State.Running}} {{.State.ExitCode}}' ${cleanName} 2>&1) && echo "INSPECT:$STATE" && ${runtime} logs --tail 25 ${cleanName} 2>&1`;
-      const res = await api.exec(node.id, verifyScript);
-      const combined = `${res.stdout || ''}${res.stderr || ''}`;
-      setLog((prev) => prev + combined);
+    const hostDir = mount.trim().split(':')[0];
+    const prep = hostDir && hostDir.startsWith('/') ? `mkdir -p '${hostDir.replace(/'/g, '')}' && ` : '';
+    const verifyScript = `${prep}${fullCmd} && sleep 1.5 && STATE=$(${runtime} inspect -f '{{.State.Running}} {{.State.ExitCode}}' ${cleanName} 2>&1) && echo "INSPECT:$STATE" && ${runtime} logs --tail 25 ${cleanName} 2>&1`;
 
-      if (res.exit_code !== 0) {
-        setStatus('ERR');
-        toast('ERR // DEPLOY COMMAND FAILED');
-      } else if (combined.includes('INSPECT:true ')) {
-        setStatus('LIVE');
-        toast(`LIVE // ${cleanName} RUNNING`);
-      } else {
-        setStatus('CRASHED');
-        toast(`ERR // ${cleanName} EXITED AFTER START — CHECK LOGS`);
-      }
-    } catch (e) {
-      setStatus('ERR');
-      setLog((prev) => prev + String(e));
-    }
+    await startStreamingTask({
+      key: deployTaskKey,
+      tab: 'deploy',
+      label: `DEPLOY ${cleanName} · ${node.id}`,
+      nodeId: node.id,
+      command: verifyScript,
+      headerLine: `$ ${fullCmd}\nStreaming deploy & container health verification on ${node.id}...\n\n`,
+      onFinish: (res) => {
+        if (res.exit_code !== 0) {
+          setLastVerifyStatus('ERR');
+          toast('ERR // DEPLOY COMMAND FAILED');
+        } else if (res.output.includes('INSPECT:true ')) {
+          setLastVerifyStatus('LIVE');
+          toast(`LIVE // ${cleanName} RUNNING`);
+        } else {
+          setLastVerifyStatus('CRASHED');
+          toast(`ERR // ${cleanName} EXITED AFTER START — CHECK LOGS`);
+        }
+      },
+    });
   };
 
   return (
@@ -267,9 +271,11 @@ export function DeployPage({ node, onSwitchTab, toast }: DeployPageProps) {
             type="button"
             disabled={status === 'RUNNING'}
             onClick={runDeploy}
-            className="btn-accent w-full py-2.5 text-center text-xs uppercase tracking-wider cursor-pointer disabled:opacity-50"
+            className="btn-accent w-full py-2.5 text-center text-xs uppercase tracking-wider cursor-pointer disabled:opacity-75"
           >
-            {status === 'RUNNING' ? 'DEPLOYING & VERIFYING...' : `DEPLOY TO ${nodeId ? nodeId.toUpperCase() : 'NODE'}`}
+            {status === 'RUNNING'
+              ? `DEPLOYING · ${deployTask?.elapsedSec ?? 0}S...`
+              : `DEPLOY TO ${nodeId ? nodeId.toUpperCase() : 'NODE'}`}
           </button>
         </div>
 

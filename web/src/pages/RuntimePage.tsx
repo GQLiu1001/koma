@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Folder } from 'lucide-react';
 import { api } from '../api/client';
+import { clearTask, startStreamingTask, useTask } from '../api/tasks';
 import { Modal } from '../components/Modal';
 import { nodeSignature, type ContainerInfo, type NodeItem } from '../types/koma';
 
@@ -55,10 +56,13 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
   const [containers, setContainers] = useState<ContainerInfo[]>(cached?.containers || []);
   const [rawTabOut, setRawTabOut] = useState('');
   const [composeDirs, setComposeDirs] = useState<string[]>([]);
-  const [installing, setInstalling] = useState(false);
-  const [installLog, setInstallLog] = useState('');
   const [busyOp, setBusyOp] = useState<string | null>(null);
   const [armedRmKey, setArmedRmKey] = useState<string | null>(null);
+  const installTaskKey = `rt-install:${cacheKey}`;
+  const installTask = useTask(installTaskKey);
+  const installing = Boolean(installTask?.running);
+  const installLog = installTask?.log || '';
+  const installPreRef = useRef<HTMLPreElement>(null);
 
   // Quick + RUN modal
   const [runOpen, setRunOpen] = useState(false);
@@ -153,11 +157,21 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
   };
 
   useEffect(() => {
-    setInstallLog('');
     setArmedRmKey(null);
     setSubTab('containers');
+    // If an install is actively running in background for this node+runtime, stay on install view!
+    if (installTask?.running) {
+      setStatus('missing');
+      return;
+    }
     loadContainers();
-  }, [cacheKey]);
+  }, [cacheKey, installTask?.running]);
+
+  useEffect(() => {
+    if (installPreRef.current) {
+      installPreRef.current.scrollTop = installPreRef.current.scrollHeight;
+    }
+  }, [installLog]);
 
   useEffect(() => {
     if (status === 'ready' && subTab !== 'containers') loadSubTab(subTab);
@@ -165,20 +179,35 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
 
   const handleInstall = async () => {
     if (!node || installing) return;
-    setInstalling(true);
-    setInstallLog(`$ ${INSTALL_CMDS[runtime]}\nInstalling on ${node.id} (20-60s)...`);
-    try {
-      const res = await api.exec(node.id, INSTALL_CMDS[runtime]);
-      if (res.exit_code === 0) {
-        toast(`INSTALLED // ${runtime.toUpperCase()}`);
-        loadContainers(true);
-      } else {
-        setInstallLog(`${res.stdout}\n${res.stderr}`);
-        toast(`ERR // ${runtime.toUpperCase()} INSTALL FAILED`);
-      }
-    } finally {
-      setInstalling(false);
-    }
+    const reqNodeId = node.id;
+    const reqKey = cacheKey;
+    await startStreamingTask({
+      key: installTaskKey,
+      tab: runtime,
+      label: `${runtime.toUpperCase()} · ${reqNodeId}`,
+      nodeId: reqNodeId,
+      command: INSTALL_CMDS[runtime],
+      headerLine: `$ ${INSTALL_CMDS[runtime]}\nStreaming live install output from ${reqNodeId}...\n\n`,
+      onFinish: async (res) => {
+        if (res.exit_code === 0) {
+          try {
+            const list = await api.listContainers(reqNodeId, runtime);
+            runtimeCache.set(reqKey, { status: 'ready', containers: list, errMsg: '' });
+            if (activeKeyRef.current === reqKey) {
+              setContainers(list);
+              setErrMsg('');
+              setStatus('ready');
+            }
+          } catch {
+            runtimeCache.delete(reqKey);
+          }
+          clearTask(installTaskKey);
+          toast(`INSTALLED // ${runtime.toUpperCase()} ON ${reqNodeId.toUpperCase()}`);
+        } else {
+          toast(`ERR // ${runtime.toUpperCase()} INSTALL FAILED`);
+        }
+      },
+    });
   };
 
   const handleAction = async (name: string, act: 'start' | 'stop' | 'restart' | 'rm') => {
@@ -358,15 +387,15 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
                   type="button"
                   disabled={installing}
                   onClick={handleInstall}
-                  className="btn-accent w-32 py-2 text-center text-xs uppercase cursor-pointer"
+                  className="btn-accent w-40 py-2 text-center text-xs uppercase cursor-pointer disabled:opacity-75"
                 >
-                  {installing ? 'INSTALLING...' : 'INSTALL'}
+                  {installing ? `INSTALLING · ${installTask?.elapsedSec ?? 0}S` : 'INSTALL'}
                 </button>
               )}
             </div>
           </div>
 
-          {status === 'missing' && (
+          {status === 'missing' && !installLog && (
             <div
               className="rounded-lg p-3.5 text-xs break-all"
               style={{ background: 'var(--term-bg)', color: 'var(--term-ink)' }}
@@ -378,7 +407,8 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
 
           {installLog && (
             <pre
-              className="rounded-lg p-3.5 text-[11px] leading-5 max-h-56 overflow-y-auto whitespace-pre-wrap break-all"
+              ref={installPreRef}
+              className="rounded-lg p-3.5 text-[11px] leading-5 max-h-72 overflow-y-auto whitespace-pre-wrap break-all"
               style={{ background: 'var(--term-bg)', color: 'var(--term-ink)' }}
             >
               {installLog}

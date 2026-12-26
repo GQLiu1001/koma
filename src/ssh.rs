@@ -282,6 +282,15 @@ pub fn shell_escape(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+pub fn build_streaming_ssh_command(node: &Node, remote_cmd: &str) -> Result<Command> {
+    let mut cmd = build_ssh_command(node)?;
+    cmd.arg(ssh_destination(node))
+        .arg(remote_cmd)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    Ok(cmd)
+}
+
 pub async fn exec(node: &Node, remote_cmd: &str) -> Result<SshExecResult> {
     let timeout = if remote_cmd.contains("apt-get install")
         || remote_cmd.contains("get.docker.com")

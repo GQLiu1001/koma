@@ -120,6 +120,51 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ command }),
     }),
+  execStream: async (
+    id: string,
+    command: string,
+    onChunk: (text: string) => void,
+  ): Promise<{ exit_code: number; output: string }> => {
+    const csrf = await ensureCsrfToken();
+    const res = await fetch(`/api/nodes/${encodeURIComponent(id)}/exec-stream`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(csrf ? { 'X-Koma-Csrf': csrf } : {}),
+      },
+      credentials: 'same-origin',
+      body: JSON.stringify({ command }),
+    });
+    if (!res.ok || !res.body) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error((errData as { error?: string }).error || `HTTP ${res.status}`);
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let full = '';
+    let exitCode = 0;
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const chunk = decoder.decode(value, { stream: true });
+      full += chunk;
+      const markerIdx = full.lastIndexOf('\n__KOMA_EXIT__:');
+      if (markerIdx >= 0) {
+        const tail = full.slice(markerIdx);
+        const m = tail.match(/\n__KOMA_EXIT__:(-?\d+)\n?/);
+        if (m) {
+          exitCode = parseInt(m[1], 10);
+          const clean = full.slice(0, markerIdx);
+          onChunk(clean);
+          full = clean;
+          continue;
+        }
+      }
+      onChunk(full);
+    }
+    return { exit_code: exitCode, output: full };
+  },
   openTunnel: (id: string, local_port: number, remote_port: number) =>
     jsonFetch<{ url: string }>(`/api/nodes/${encodeURIComponent(id)}/tunnel`, {
       method: 'POST',

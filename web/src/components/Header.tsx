@@ -1,7 +1,8 @@
 import { useRef, useState } from 'react';
 import { ChevronDown, Command, Moon, Pencil, Sun, Zap } from 'lucide-react';
 import { api } from '../api/client';
-import type { NodeItem } from '../types/koma';
+import { useRunningTasks } from '../api/tasks';
+import type { NodeItem, TabId } from '../types/koma';
 import { PortalDropdown } from './PortalDropdown';
 
 interface HeaderProps {
@@ -12,6 +13,7 @@ interface HeaderProps {
   version: string;
   pendingApprovals: number;
   onSelectNode: (id: string) => void;
+  onSelectTab: (tab: TabId) => void;
   onEditNode: (node: NodeItem) => void;
   onRemoveNode: (id: string) => void;
   onOpenAddNode: () => void;
@@ -30,6 +32,7 @@ export function Header({
   version,
   pendingApprovals,
   onSelectNode,
+  onSelectTab,
   onEditNode,
   onRemoveNode,
   onOpenAddNode,
@@ -42,6 +45,7 @@ export function Header({
   const [menuOpen, setMenuOpen] = useState(false);
   const [confirmDel, setConfirmDel] = useState<string | null>(null);
   const [pingMap, setPingMap] = useState<Record<string, string>>({});
+  const runningTasks = useRunningTasks();
   const triggerRef = useRef<HTMLButtonElement>(null);
   const cur = nodes.find((n) => n.id === currentNodeId) || null;
   const label = cur ? `${cur.user}@${cur.host} :${cur.port}` : 'NO NODE';
@@ -221,6 +225,17 @@ export function Header({
       </div>
 
       <div className="flex items-center gap-2">
+        {runningTasks.length > 0 && (
+          <button
+            type="button"
+            onClick={() => onSelectTab(runningTasks[0].tab)}
+            title="Click to jump to running background task"
+            className="btn-accent px-2.5 py-1 text-[10px] mono tracking-wider uppercase cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap"
+          >
+            <span>● {runningTasks[0].label}</span>
+            <span>{runningTasks[0].elapsedSec}S</span>
+          </button>
+        )}
         <span className="hidden xl:inline-block mono text-[11px] font-semibold ink-muted mr-1">
           v{version} · {nodes.length} {nodes.length === 1 ? 'NODE' : 'NODES'}
         </span>

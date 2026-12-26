@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
+import { clearTask, startStreamingTask, useTask } from '../api/tasks';
 import { Modal } from '../components/Modal';
 import { nodeSignature, type NodeItem } from '../types/koma';
 
@@ -138,7 +139,9 @@ export function StorePage({ node, toast }: StorePageProps) {
   const [pendingSecret, setPendingSecret] = useState<{ recipe: Recipe; secret: string; reinstall: boolean } | null>(
     null,
   );
-  const [execLog, setExecLog] = useState<{ title: string; output: string } | null>(null);
+  const storeTaskKey = `store:${sig}`;
+  const storeTask = useTask(storeTaskKey);
+  const [modalClosedManually, setModalClosedManually] = useState(false);
 
   const activeSigRef = useRef(sig);
   activeSigRef.current = sig;
@@ -191,24 +194,24 @@ export function StorePage({ node, toast }: StorePageProps) {
     const cmd = r.buildCmd(rt, secret, isReinstall);
     const displayCmd = secret ? cmd.split(secret).join('••••••••') : cmd;
     setPendingSecret(null);
-    setExecLog({ title: `EXEC // ${r.name}`, output: `$ ${displayCmd}\nRunning on ${node.id}...` });
-    try {
-      const res = await api.exec(node.id, cmd);
-      const rawOut = `${res.stdout || ''}${res.stderr || ''}`;
-      const safeOut = secret ? rawOut.split(secret).join('••••••••') : rawOut;
-      setExecLog({
-        title: `EXEC // ${r.name}`,
-        output: `$ ${displayCmd}\n\n${safeOut}\n[exit ${res.exit_code}]`,
-      });
-      if (res.exit_code === 0) {
-        toast(`INSTALLED // ${r.name.toUpperCase()}`);
-        probeInstalled();
-      } else {
-        toast(`ERR // ${r.name.toUpperCase()} INSTALL FAILED`);
-      }
-    } catch (e) {
-      setExecLog({ title: `EXEC // ${r.name}`, output: String(e) });
-    }
+    setModalClosedManually(false);
+
+    await startStreamingTask({
+      key: storeTaskKey,
+      tab: 'store',
+      label: `${r.name.toUpperCase()} · ${node.id}`,
+      nodeId: node.id,
+      command: cmd,
+      headerLine: `$ ${displayCmd}\nStreaming live install on ${node.id}...\n\n`,
+      onFinish: (res) => {
+        if (res.exit_code === 0) {
+          toast(`INSTALLED // ${r.name.toUpperCase()}`);
+          probeInstalled();
+        } else {
+          toast(`ERR // ${r.name.toUpperCase()} INSTALL FAILED`);
+        }
+      },
+    });
   };
 
   const handleClickRecipe = (r: Recipe) => {
@@ -376,12 +379,42 @@ export function StorePage({ node, toast }: StorePageProps) {
         )}
       </Modal>
 
-      <Modal open={!!execLog} title={execLog?.title || 'EXEC'} onClose={() => setExecLog(null)}>
+      {storeTask && modalClosedManually && (
+        <div className="panel-card px-4 py-2.5 flex items-center justify-between mono text-xs">
+          <span className="inline-flex items-center gap-2 font-bold">
+            <span className={storeTask.running ? 'dot-live' : 'dot-ok'} />
+            {storeTask.label} — {storeTask.running ? `INSTALLING · ${storeTask.elapsedSec}S` : `FINISHED (EXIT ${storeTask.exitCode})`}
+          </span>
+          <button
+            type="button"
+            onClick={() => setModalClosedManually(false)}
+            className="btn-ghost px-2.5 py-1 text-[10px] cursor-pointer"
+          >
+            VIEW LOG
+          </button>
+        </div>
+      )}
+
+      <Modal
+        open={Boolean(storeTask && !modalClosedManually)}
+        title={
+          storeTask
+            ? `EXEC // ${storeTask.label}${storeTask.running ? ` (${storeTask.elapsedSec}S)` : ''}`
+            : 'EXEC'
+        }
+        onClose={() => {
+          if (storeTask?.running) {
+            setModalClosedManually(true);
+          } else {
+            clearTask(storeTaskKey);
+          }
+        }}
+      >
         <pre
           className="flex-1 p-4 mono text-xs leading-6 whitespace-pre-wrap rounded-lg overflow-auto"
           style={{ background: 'var(--term-bg)', color: 'var(--term-ink)' }}
         >
-          {execLog?.output}
+          {storeTask?.log}
         </pre>
       </Modal>
     </section>

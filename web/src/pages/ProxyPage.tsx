@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
+import { clearTask, startStreamingTask, useTask } from '../api/tasks';
 import { Modal } from '../components/Modal';
 import { nodeSignature, type NodeItem } from '../types/koma';
 
@@ -43,9 +44,11 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
   const [routesMap, setRoutesMap] = useState<Record<string, RouteRow[]>>(persistedRoutesMap ?? {});
   const routes = routesMap[stateKey] ?? [];
   const [remoteRaw, setRemoteRaw] = useState(hit?.raw || '');
-  const [installing, setInstalling] = useState(false);
   const [applying, setApplying] = useState(false);
-  const [installLog, setInstallLog] = useState('');
+  const installTaskKey = `proxy-install:${cacheKey}`;
+  const installTask = useTask(installTaskKey);
+  const installing = Boolean(installTask?.running);
+  const installLog = installTask?.log || '';
 
   const [addOpen, setAddOpen] = useState(false);
   const [host, setHost] = useState('');
@@ -148,26 +151,37 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
   };
 
   useEffect(() => {
-    setInstallLog('');
+    if (installTask?.running) {
+      setStatus('missing');
+      return;
+    }
     probeEngine(false);
-  }, [cacheKey]);
+  }, [cacheKey, installTask?.running]);
 
   const handleInstall = async () => {
     if (!node || installing) return;
-    setInstalling(true);
-    setInstallLog(`$ ${INSTALL_CMDS[engine]}\nInstalling ${engine} on ${node.id}...`);
-    try {
-      const res = await api.exec(node.id, INSTALL_CMDS[engine]);
-      if (res.exit_code === 0) {
-        toast(`INSTALLED // ${engine.toUpperCase()}`);
-        probeEngine(true);
-      } else {
-        setInstallLog(`${res.stdout}\n${res.stderr}`);
-        toast(`ERR // ${engine.toUpperCase()} INSTALL FAILED`);
-      }
-    } finally {
-      setInstalling(false);
-    }
+    const reqNodeId = node.id;
+    const reqCacheKey = cacheKey;
+    await startStreamingTask({
+      key: installTaskKey,
+      tab: 'proxy',
+      label: `${engine.toUpperCase()} · ${reqNodeId}`,
+      nodeId: reqNodeId,
+      command: INSTALL_CMDS[engine],
+      headerLine: `$ ${INSTALL_CMDS[engine]}\nStreaming live install output from ${reqNodeId}...\n\n`,
+      onFinish: async (res) => {
+        if (res.exit_code === 0) {
+          proxyCache.delete(reqCacheKey);
+          clearTask(installTaskKey);
+          toast(`INSTALLED // ${engine.toUpperCase()} ON ${reqNodeId.toUpperCase()}`);
+          if (activeKeyRef.current === reqCacheKey) {
+            probeEngine(true);
+          }
+        } else {
+          toast(`ERR // ${engine.toUpperCase()} INSTALL FAILED`);
+        }
+      },
+    });
   };
 
   const generated = routes
@@ -346,9 +360,9 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
                   type="button"
                   disabled={installing}
                   onClick={handleInstall}
-                  className="btn-accent w-32 py-2 text-center text-xs uppercase cursor-pointer"
+                  className="btn-accent w-40 py-2 text-center text-xs uppercase cursor-pointer disabled:opacity-75"
                 >
-                  {installing ? 'INSTALLING...' : 'INSTALL'}
+                  {installing ? `INSTALLING · ${installTask?.elapsedSec ?? 0}S` : 'INSTALL'}
                 </button>
               )}
             </div>

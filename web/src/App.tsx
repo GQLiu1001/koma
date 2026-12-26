@@ -161,6 +161,7 @@ export default function App() {
           setCurrentNodeId(id);
           toast(`NODE // ${id.toUpperCase()}`);
         }}
+        onSelectTab={handleSelectTab}
         onEditNode={(n) => {
           setEditingNode(n);
           setAddNodeOpen(true);

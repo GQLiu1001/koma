@@ -5,7 +5,7 @@ use crate::models::{
 use crate::monitor;
 use crate::ssh::{self, TunnelManager};
 use crate::store::{Store, short_hex};
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
@@ -65,6 +65,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/nodes/{id}/auth-logs", get(api_auth_logs))
         .route("/api/nodes/{id}/exec", post(api_exec_cmd))
+        .route("/api/nodes/{id}/exec-stream", post(api_exec_stream))
         .route("/api/nodes/{id}/tunnel", post(api_open_tunnel))
         .route("/api/nodes/{id}/sftp/list", get(api_sftp_list))
         .route("/api/nodes/{id}/sftp/read", get(api_sftp_read))
@@ -501,6 +502,95 @@ async fn api_exec_cmd(
         ),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
     }
+}
+
+async fn api_exec_stream(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<ExecReq>,
+) -> Response {
+    let Ok(Some(node)) = st.store.get_node(&id) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "node not found" }))).into_response();
+    };
+    let mut cmd = match ssh::build_streaming_ssh_command(&node, &req.command) {
+        Ok(c) => c,
+        Err(e) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))).into_response();
+        }
+    };
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+
+    if let Some(mut out) = stdout {
+        let tx_out = tx.clone();
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let mut buf = [0u8; 2048];
+            while let Ok(n) = out.read(&mut buf).await {
+                if n == 0 || tx_out.send(buf[..n].to_vec()).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    if let Some(mut err) = stderr {
+        let tx_err = tx.clone();
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let mut buf = [0u8; 2048];
+            while let Ok(n) = err.read(&mut buf).await {
+                if n == 0 || tx_err.send(buf[..n].to_vec()).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    tokio::spawn(async move {
+        let code = match tokio::time::timeout(std::time::Duration::from_secs(600), child.wait()).await {
+            Ok(Ok(status)) => status.code().unwrap_or(-1),
+            Ok(Err(_)) => -1,
+            Err(_) => {
+                let _ = child.kill().await;
+                -124
+            }
+        };
+        let _ = tx.send(format!("\n__KOMA_EXIT__:{code}\n").into_bytes()).await;
+    });
+
+    let stream = async_stream_from_rx(&mut rx);
+    let body = Body::from_stream(stream);
+    (
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache, no-transform"),
+            (header::HeaderName::from_static("x-accel-buffering"), "no"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+fn async_stream_from_rx(
+    rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
+) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> + use<> {
+    let mut owned = std::mem::replace(rx, tokio::sync::mpsc::channel(1).1);
+    futures_util::stream::unfold(owned, |mut r| async move {
+        r.recv().await.map(|chunk| (Ok(Bytes::from(chunk)), r))
+    })
 }
 
 #[derive(Deserialize)]
