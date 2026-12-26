@@ -147,7 +147,8 @@ echo "✓ Bundled: $APP_BUNDLE"
 du -sh "$APP_BUNDLE"
 
 if [ "${1:-}" = "--install" ]; then
+  pkill -f "/Applications/$APP_NAME.app/Contents/MacOS/koma-bin" 2>/dev/null || true
   rm -rf "/Applications/$APP_NAME.app"
   cp -R "$APP_BUNDLE" "/Applications/$APP_NAME.app"
-  echo "✓ Installed to /Applications/$APP_NAME.app"
+  echo "✓ Installed to /Applications/$APP_NAME.app (old daemon stopped)"
 fi
