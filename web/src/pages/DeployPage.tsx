@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { Copy } from 'lucide-react';
 import { api } from '../api/client';
 import { startStreamingTask, useTask } from '../api/tasks';
 import { nodeSignature, type NodeItem, type TabId } from '../types/koma';
@@ -142,7 +143,7 @@ export function DeployPage({ node, onSwitchTab, toast }: DeployPageProps) {
     }
     const hostDir = mount.trim().split(':')[0];
     const prep = hostDir && hostDir.startsWith('/') ? `mkdir -p '${hostDir.replace(/'/g, '')}' && ` : '';
-    const verifyScript = `${prep}${fullCmd} && sleep 1.5 && STATE=$(${runtime} inspect -f '{{.State.Running}} {{.State.ExitCode}}' ${cleanName} 2>&1) && echo "INSPECT:$STATE" && ${runtime} logs --tail 25 ${cleanName} 2>&1`;
+    const verifyScript = `${prep}${fullCmd} && sleep 1.5 && STATE=$(${runtime} inspect -f '{{.State.Running}} {{.State.ExitCode}}' ${cleanName} 2>&1) && echo "INSPECT:$STATE" && ${runtime} logs --tail 80 ${cleanName} 2>&1`;
 
     await startStreamingTask({
       key: deployTaskKey,
@@ -297,7 +298,23 @@ export function DeployPage({ node, onSwitchTab, toast }: DeployPageProps) {
                 <span className="font-semibold" style={{ color: 'var(--term-muted)' }}>
                   Command Preview
                 </span>
-                <span className="font-semibold capitalize accent">{runtime}</span>
+                <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      navigator.clipboard
+                        ?.writeText(fullCmd)
+                        .then(() => toast('Copied command'))
+                        .catch(() => toast('Clipboard permission denied'))
+                    }
+                    className="inline-flex items-center gap-1 hover:underline cursor-pointer"
+                    style={{ color: 'var(--term-muted)' }}
+                  >
+                    <Copy size={11} />
+                    <span>Copy</span>
+                  </button>
+                  <span className="font-semibold capitalize accent">{runtime}</span>
+                </div>
               </div>
               <pre className="h-[92px] p-3.5 text-[11px] leading-5 overflow-y-auto whitespace-pre-wrap break-all">
                 {fullCmd}
@@ -312,17 +329,33 @@ export function DeployPage({ node, onSwitchTab, toast }: DeployPageProps) {
                 <span className="font-semibold" style={{ color: 'var(--term-muted)' }}>
                   Deploy &amp; Health Log
                 </span>
-                <span
-                  className={`font-semibold ${
-                    status === 'Live'
-                      ? 'text-ok'
-                      : status === 'Failed' || status === 'Exited'
-                        ? 'text-danger'
-                        : 'accent'
-                  }`}
-                >
-                  {status}
-                </span>
+                <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      navigator.clipboard
+                        ?.writeText(log)
+                        .then(() => toast('Copied deploy log'))
+                        .catch(() => toast('Clipboard permission denied'))
+                    }
+                    className="inline-flex items-center gap-1 hover:underline cursor-pointer"
+                    style={{ color: 'var(--term-muted)' }}
+                  >
+                    <Copy size={11} />
+                    <span>Copy</span>
+                  </button>
+                  <span
+                    className={`font-semibold ${
+                      status === 'Live'
+                        ? 'text-ok'
+                        : status === 'Failed' || status === 'Exited'
+                          ? 'text-danger'
+                          : 'accent'
+                    }`}
+                  >
+                    {status}
+                  </span>
+                </div>
               </div>
               <pre className="h-52 lg:h-0 lg:flex-1 p-3.5 text-[11px] leading-5 overflow-y-auto whitespace-pre-wrap break-all">
                 {log}

@@ -18,6 +18,7 @@ export function LogViewerModal({ open, title, fetchLogs, onClose }: LogViewerMod
   const [filter, setFilter] = useState('');
   const [fontSize, setFontSize] = useState(12);
   const [wrap, setWrap] = useState(true);
+  const [copied, setCopied] = useState(false);
   const [scanSummary, setScanSummary] = useState<string | null>(null);
   const inFlightRef = useRef(false);
 
@@ -152,6 +153,22 @@ export function LogViewerModal({ open, title, fetchLogs, onClose }: LogViewerMod
           </div>
 
           <div className="flex items-center gap-1">
+            <button
+              type="button"
+              disabled={!loaded}
+              onClick={() => {
+                navigator.clipboard
+                  ?.writeText(filtered.join('\n'))
+                  .then(() => {
+                    setCopied(true);
+                    setTimeout(() => setCopied(false), 1600);
+                  })
+                  .catch(() => {});
+              }}
+              className="px-2.5 py-0.5 rounded-md border border-white/25 font-bold hover:border-white cursor-pointer mr-1 disabled:opacity-40"
+            >
+              {copied ? 'COPIED ✓' : 'COPY'}
+            </button>
             <button
               type="button"
               disabled={!loaded}

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { ChevronRight, ExternalLink, Folder, Plus, RefreshCw } from 'lucide-react';
+import { ChevronRight, Copy, ExternalLink, Folder, Plus, RefreshCw } from 'lucide-react';
 import { api } from '../api/client';
 import { clearTask, startStreamingTask, useTask } from '../api/tasks';
 import { Modal } from '../components/Modal';
@@ -649,18 +649,36 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
                       <div className="px-9 pb-3.5 pt-2 surface-alt border-t hairline space-y-2">
                         <div className="flex items-center justify-between text-[11px] ink-muted">
                           <span className="mono">{c.image} · {c.ports || 'no published ports'}</span>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onOpenLogs(`${titleLabel} · ${c.name}`, async (tail) => {
-                                const d = await api.containerLogs(nodeId, runtime, c.name, tail);
-                                return d.logs;
-                              })
-                            }
-                            className="hover:ink underline cursor-pointer"
-                          >
-                            Open full log viewer →
-                          </button>
+                          <div className="flex items-center gap-3">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const logKey = `${cacheKey}:${c.name}`;
+                                const txt = inlineLog[logKey] ?? containerLogCache.get(logKey) ?? '';
+                                if (!txt) return;
+                                navigator.clipboard
+                                  ?.writeText(txt)
+                                  .then(() => toast('Copied container log'))
+                                  .catch(() => toast('Clipboard permission denied'));
+                              }}
+                              className="inline-flex items-center gap-1 hover:ink cursor-pointer"
+                            >
+                              <Copy size={11} />
+                              <span>Copy</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onOpenLogs(`${titleLabel} · ${c.name}`, async (tail) => {
+                                  const d = await api.containerLogs(nodeId, runtime, c.name, tail);
+                                  return d.logs;
+                                })
+                              }
+                              className="hover:ink underline cursor-pointer"
+                            >
+                              Open full log viewer →
+                            </button>
+                          </div>
                         </div>
                         {(() => {
                           const logKey = `${cacheKey}:${c.name}`;

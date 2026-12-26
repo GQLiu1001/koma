@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Check, ChevronDown, GitCommit, Lock, Plus, SlidersHorizontal, Terminal } from 'lucide-react';
+import { Check, ChevronDown, Copy, GitCommit, Lock, Plus, SlidersHorizontal, Terminal } from 'lucide-react';
 import { api } from '../api/client';
 import { startStreamingTask, useTask } from '../api/tasks';
 import { Modal } from '../components/Modal';
@@ -342,12 +342,12 @@ export function ReleasePage({ nodes, currentNodeId, toast }: ReleasePageProps) {
       `echo "__STAGE__:start:running:$(ts)|Starting ${shortTag(img)} on ${targetSlot} (:${targetPort})"`,
       `($RT network inspect koma-net >/dev/null 2>&1 || $RT network create koma-net >/dev/null 2>&1 || true)`,
       `$RT rm -f '${newContainer}' >/dev/null 2>&1 || true`,
-      `if ! $RT run -d --restart=always --network koma-net --name '${newContainer}' ${envFlags} -p 127.0.0.1:${targetPort}:${curProj.containerPort} '${img}'; then echo "__STAGE__:start:failed:$(ts)|Container launch failed"; exit 12; fi`,
+      `if ! $RT run -d --pull=always --restart=always --network koma-net --name '${newContainer}' ${envFlags} -p 127.0.0.1:${targetPort}:${curProj.containerPort} '${img}'; then echo "__STAGE__:start:failed:$(ts)|Container launch failed"; exit 12; fi`,
       `echo "__STAGE__:start:ok:$(ts)|${shortTag(img)} container started"`,
       `echo "__STAGE__:health:running:$(ts)|GET http://127.0.0.1:${targetPort} health probe..."`,
       'OK=0',
       `for i in $(seq 1 45); do sleep 1; if ! $RT inspect -f '{{.State.Running}}' '${newContainer}' 2>/dev/null | grep -qx true; then break; fi; if curl -sSI --max-time 2 "http://127.0.0.1:${targetPort}" >/dev/null 2>&1; then OK=1; break; fi; done`,
-      `if [ "$OK" -ne 1 ]; then echo "__STAGE__:health:failed:$(ts)|Health check failed on :${targetPort}"; $RT logs --tail 20 '${newContainer}' >&2 || true; $RT rm -f '${newContainer}' >/dev/null 2>&1 || true; exit 13; fi`,
+      `if [ "$OK" -ne 1 ]; then echo "__STAGE__:health:failed:$(ts)|Health check failed on :${targetPort}"; $RT logs --tail 100 '${newContainer}' >&2 || true; $RT rm -f '${newContainer}' >/dev/null 2>&1 || true; exit 13; fi`,
       `echo "__STAGE__:health:ok:$(ts)|Health check passed (127.0.0.1:${targetPort})"`,
       `echo "__STAGE__:switch:running:$(ts)|Switching proxy traffic -> ${targetSlot} (:${targetPort})"`,
       // Strict proxy switch: NO `|| true` swallowing reload failures! Roll back config & abort if proxy reload fails!
@@ -408,6 +408,7 @@ export function ReleasePage({ nodes, currentNodeId, toast }: ReleasePageProps) {
           await saveProject(nextProj);
           toast(`Live on ${targetSlot} (:${targetPort})`);
         } else {
+          setRawLogOpen(true);
           toast('Release aborted — live traffic unchanged');
         }
       },
@@ -1045,14 +1046,36 @@ export function ReleasePage({ nodes, currentNodeId, toast }: ReleasePageProps) {
             <div className="panel-card p-4 space-y-2.5 text-xs">
               <div className="flex items-center justify-between">
                 <span className="font-semibold">Activity</span>
-                <button
-                  type="button"
-                  onClick={() => setRawLogOpen((v) => !v)}
-                  className="text-[11px] ink-muted hover:ink inline-flex items-center gap-1 cursor-pointer"
-                >
-                  <Terminal size={11} />
-                  <span>{rawLogOpen ? 'Hide raw SSH log' : 'Raw SSH log'}</span>
-                </button>
+                <div className="flex items-center gap-3">
+                  {releaseLog && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const cleanLog = releaseLog
+                          .split('\n')
+                          .filter((l) => !l.startsWith('__STAGE__:') && !l.startsWith('__META__:'))
+                          .join('\n')
+                          .trim();
+                        navigator.clipboard
+                          ?.writeText(cleanLog || releaseLog)
+                          .then(() => toast('Copied release log'))
+                          .catch(() => toast('Clipboard permission denied'));
+                      }}
+                      className="text-[11px] ink-muted hover:ink inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Copy size={11} />
+                      <span>Copy log</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setRawLogOpen((v) => !v)}
+                    className="text-[11px] ink-muted hover:ink inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Terminal size={11} />
+                    <span>{rawLogOpen ? 'Hide raw SSH log' : 'Raw SSH log'}</span>
+                  </button>
+                </div>
               </div>
 
               {pipeline.activities.length > 0 && (
