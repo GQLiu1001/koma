@@ -1152,24 +1152,63 @@
       }
     };
 
+    const runtimeInstallCmd = {
+      podman: 'DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y podman podman-compose uidmap slirp4netns',
+      docker: 'curl -fsSL https://get.docker.com | sh && systemctl enable --now docker'
+    };
+
+    window.installRuntimeOnNode = async (rt) => {
+      if (!currentNodeId) return;
+      const btn = document.getElementById(`rtInstallBtn-${rt}`);
+      const logEl = document.getElementById(`rtInstallOut-${rt}`);
+      if (btn) { btn.disabled = true; btn.textContent = 'INSTALLING...'; }
+      if (logEl) { logEl.classList.remove('hidden'); logEl.textContent = `$ ${runtimeInstallCmd[rt]}\nInstalling on ${currentNodeId} (may take 20-60s)...`; }
+      const res = await fetch(`/api/nodes/${encodeURIComponent(currentNodeId)}/exec`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command: runtimeInstallCmd[rt] })
+      });
+      const d = await res.json().catch(() => ({}));
+      if (d.exit_code === 0) {
+        showToast(`INSTALLED // ${rt.toUpperCase()}`);
+        loadRuntime(rt);
+      } else {
+        if (btn) { btn.disabled = false; btn.textContent = 'RETRY INSTALL'; }
+        if (logEl) logEl.textContent = (d.stdout || '') + '\n' + (d.stderr || 'install failed');
+        showToast(`ERR // ${rt.toUpperCase()} INSTALL FAILED`);
+      }
+    };
+
     window.loadRuntime = async (rt) => {
       const sec = document.getElementById('tab-' + rt);
       if (!currentNodeId) {
         sec.innerHTML = `<div class="border-b-2 strong-border pb-3"><h1 class="text-xl font-extrabold tracking-tight uppercase">${rt}</h1></div><div class="panel-card p-8 text-center mono text-xs ink-muted">SELECT OR ADD AN SSH NODE FIRST</div>`;
         return;
       }
-      sec.innerHTML = `<div class="border-b-2 strong-border pb-3 flex justify-between items-center"><h1 class="text-xl font-extrabold tracking-tight uppercase">${rt}</h1><span class="mono text-xs ink-muted">LOADING...</span></div>`;
+      sec.innerHTML = `<div class="border-b-2 strong-border pb-3 flex justify-between items-center"><h1 class="text-xl font-extrabold tracking-tight uppercase">${rt}</h1><span class="mono text-xs ink-muted">CHECKING...</span></div>`;
       const res = await fetch(`/api/nodes/${encodeURIComponent(currentNodeId)}/containers/${rt}`);
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
+        const notFound = /not found|No such file/i.test(err.error || '');
         sec.innerHTML = `
-          <div class="border-b-2 strong-border pb-3 flex justify-between items-center">
+          <div class="flex flex-wrap items-center justify-between gap-4 border-b-2 strong-border pb-3">
             <h1 class="text-xl font-extrabold tracking-tight uppercase">${rt}</h1>
-            <button onclick="loadRuntime('${rt}')" class="btn-ghost px-3 py-1 text-[11px] mono uppercase cursor-pointer">RETRY</button>
+            <span class="mono text-[11px] font-bold ink-muted inline-flex items-center gap-1.5"><span class="dot-off"></span>${notFound ? 'NOT INSTALLED' : 'UNAVAILABLE'}</span>
           </div>
-          <div class="panel-card p-8 text-center space-y-2 mono text-xs">
-            <div class="font-extrabold uppercase">${rt.toUpperCase()} UNAVAILABLE ON ${esc(currentNodeId)}</div>
-            <div class="ink-muted">${esc(err.error || 'Not installed or SSH unreachable')}</div>
+          <div class="panel-card p-8 max-w-2xl mx-auto mt-4 space-y-5 mono">
+            <div class="flex items-center justify-between gap-4">
+              <div>
+                <div class="text-lg font-extrabold tracking-tight uppercase">${rt}</div>
+                <div class="text-xs ink-muted mt-1">${notFound ? `NOT DETECTED ON ${esc(currentNodeId.toUpperCase())}` : esc(err.error || 'SSH error')}</div>
+              </div>
+              <div class="flex items-center gap-2 shrink-0">
+                <button type="button" onclick="loadRuntime('${rt}')" class="btn-ghost px-3 py-2 text-xs uppercase cursor-pointer">RETRY</button>
+                <button id="rtInstallBtn-${rt}" type="button" onclick="installRuntimeOnNode('${rt}')" class="btn-accent w-32 py-2 text-center text-xs uppercase cursor-pointer">INSTALL</button>
+              </div>
+            </div>
+            <div class="rounded-lg p-3.5 text-xs break-all" style="background:var(--term-bg); color:var(--term-ink);">
+              <span style="color:var(--accent);font-weight:700;">$ </span>${esc(runtimeInstallCmd[rt])}
+            </div>
+            <pre id="rtInstallOut-${rt}" class="hidden rounded-lg p-3.5 text-[11px] leading-5 max-h-56 overflow-y-auto whitespace-pre-wrap break-all" style="background:var(--term-bg); color:var(--term-ink);"></pre>
           </div>`;
         return;
       }
