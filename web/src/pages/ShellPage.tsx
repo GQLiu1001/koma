@@ -1,5 +1,7 @@
-import { useRef, useState, type FormEvent } from 'react';
-import { api } from '../api/client';
+import { useEffect, useRef, useState } from 'react';
+import { FitAddon } from '@xterm/addon-fit';
+import { Terminal } from '@xterm/xterm';
+import '@xterm/xterm/css/xterm.css';
 import type { NodeItem } from '../types/koma';
 
 interface ShellPageProps {
@@ -8,91 +10,172 @@ interface ShellPageProps {
 }
 
 export function ShellPage({ node, toast }: ShellPageProps) {
-  const [cmd, setCmd] = useState('');
-  const [history, setHistory] = useState<string[]>([]);
-  const [histIdx, setHistIdx] = useState(-1);
-  const [output, setOutput] = useState('$ ready — run commands over multiplexed SSH');
-  const [running, setRunning] = useState(false);
-  const preRef = useRef<HTMLPreElement>(null);
+  const hostRef = useRef<HTMLDivElement>(null);
+  const termRef = useRef<Terminal | null>(null);
+  const fitRef = useRef<FitAddon | null>(null);
+  const wsRef = useRef<WebSocket | null>(null);
+  const [connState, setConnState] = useState<'idle' | 'connecting' | 'live' | 'closed'>('idle');
+  const [sessionSeq, setSessionSeq] = useState(0);
 
-  const onSubmit = async (e: FormEvent) => {
-    e.preventDefault();
-    const trimmed = cmd.trim();
-    if (!trimmed) return;
-    if (trimmed === 'clear') {
-      setOutput('');
-      setCmd('');
+  useEffect(() => {
+    if (!node || !hostRef.current) {
+      setConnState('idle');
       return;
     }
-    if (!node) {
-      toast('ERR // SELECT AN SSH NODE FIRST');
-      return;
-    }
-    setHistory((h) => [trimmed, ...h].slice(0, 50));
-    setHistIdx(-1);
-    setCmd('');
-    setRunning(true);
-    setOutput((prev) => `${prev}\n${node.user}@${node.id}:~$ ${trimmed}\n`);
-    try {
-      const res = await api.exec(node.id, trimmed);
-      setOutput((prev) => prev + (res.stdout || '') + (res.stderr || ''));
-    } catch (err) {
-      setOutput((prev) => prev + String(err) + '\n');
-    } finally {
-      setRunning(false);
-      requestAnimationFrame(() => {
-        if (preRef.current) preRef.current.scrollTop = preRef.current.scrollHeight;
-      });
-    }
-  };
+
+    const container = hostRef.current;
+    container.innerHTML = '';
+
+    const term = new Terminal({
+      cursorBlink: true,
+      cursorStyle: 'block',
+      fontSize: 13,
+      lineHeight: 1.35,
+      fontFamily: 'ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace',
+      theme: {
+        background: '#111113',
+        foreground: '#EDEDEC',
+        cursor: '#D9531E',
+        cursorAccent: '#111113',
+        selectionBackground: 'rgba(217, 83, 30, 0.35)',
+        black: '#1A1A1D',
+        red: '#E85D4A',
+        green: '#65C466',
+        yellow: '#E5B567',
+        blue: '#6BA4E8',
+        magenta: '#C792EA',
+        cyan: '#66C7C7',
+        white: '#EDEDEC',
+        brightBlack: '#6E6E76',
+        brightWhite: '#FFFFFF',
+      },
+      scrollback: 3000,
+    });
+
+    const fit = new FitAddon();
+    term.loadAddon(fit);
+    term.open(container);
+    fit.fit();
+
+    termRef.current = term;
+    fitRef.current = fit;
+
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const wsUrl = `${proto}//${window.location.host}/api/nodes/${encodeURIComponent(node.id)}/pty?cols=${term.cols}&rows=${term.rows}`;
+
+    setConnState('connecting');
+    term.writeln(`\x1b[90m$ connecting SSH PTY -> ${node.user}@${node.host}:${node.port}...\x1b[0m`);
+
+    const ws = new WebSocket(wsUrl);
+    wsRef.current = ws;
+
+    ws.onopen = () => {
+      setConnState('live');
+      term.focus();
+      ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
+    };
+
+    ws.onmessage = (ev) => {
+      if (typeof ev.data === 'string') {
+        term.write(ev.data);
+      } else if (ev.data instanceof Blob) {
+        ev.data.text().then((t) => term.write(t));
+      }
+    };
+
+    ws.onerror = () => {
+      setConnState('closed');
+      toast('ERR // PTY CONNECTION FAILED');
+    };
+
+    ws.onclose = () => {
+      setConnState('closed');
+      term.writeln('\r\n\x1b[90m[SSH PTY session closed — click RECONNECT to start a new session]\x1b[0m');
+    };
+
+    const dataSub = term.onData((data) => {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(data);
+      }
+    });
+
+    const ro = new ResizeObserver(() => {
+      try {
+        fit.fit();
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
+        }
+      } catch {
+        // ignore layout race
+      }
+    });
+    ro.observe(container);
+
+    return () => {
+      ro.disconnect();
+      dataSub.dispose();
+      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+        ws.close();
+      }
+      term.dispose();
+      termRef.current = null;
+      fitRef.current = null;
+      wsRef.current = null;
+    };
+  }, [node?.id, sessionSeq]);
 
   return (
     <section className="page-enter space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-4 border-b-2 strong-border pb-3 min-h-[52px]">
-        <h1 className="text-xl font-extrabold tracking-tight uppercase">SHELL</h1>
-        <span className="mono text-xs font-bold ink-muted">
-          {node ? `${node.id} · ${node.user}@${node.host}:${node.port}` : 'NO NODE'}
-        </span>
-      </div>
-      <div
-        className="border-2 strong-border rounded-xl overflow-hidden flex flex-col h-[calc(100vh-196px)] min-h-[420px]"
-        style={{ background: 'var(--term-bg)', color: 'var(--term-ink)' }}
-      >
-        <pre ref={preRef} className="flex-1 p-4 mono text-xs leading-6 overflow-y-auto whitespace-pre-wrap">
-          {output}
-        </pre>
-        <form
-          onSubmit={onSubmit}
-          className="flex items-center gap-2 px-4 py-2.5 border-t border-white/15"
-          style={{ background: 'var(--term-surface)' }}
-        >
-          <span className="mono text-xs font-extrabold accent">$</span>
-          <input
-            value={cmd}
-            disabled={running}
-            onChange={(e) => setCmd(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'ArrowUp' && history.length) {
-                e.preventDefault();
-                const next = Math.min(history.length - 1, histIdx + 1);
-                setHistIdx(next);
-                setCmd(history[next]);
-              } else if (e.key === 'ArrowDown') {
-                e.preventDefault();
-                const next = histIdx - 1;
-                setHistIdx(next);
-                setCmd(next >= 0 ? history[next] : '');
-              }
-            }}
-            autoComplete="off"
-            placeholder="uname -a / df -h / podman ps / clear"
-            className="flex-1 bg-transparent mono text-xs text-white focus:outline-none"
-          />
-          <button type="submit" disabled={running} className="btn-accent px-3 py-1 text-[11px] mono uppercase cursor-pointer">
-            {running ? '...' : 'RUN'}
+        <div className="flex items-center gap-3 min-w-0">
+          <h1 className="text-xl font-extrabold tracking-tight uppercase shrink-0">SHELL</h1>
+          <span className="mono text-xs ink-muted truncate">
+            {node ? `${node.id} · ${node.user}@${node.host}:${node.port}` : 'NO NODE'}
+          </span>
+        </div>
+        <div className="flex items-center gap-2 mono text-xs">
+          <span className="inline-flex items-center gap-1.5 text-[11px] font-bold ink-muted mr-1">
+            <span className={connState === 'live' ? 'dot-live' : 'dot-off'} />
+            {connState === 'live'
+              ? 'PTY LIVE'
+              : connState === 'connecting'
+                ? 'CONNECTING'
+                : connState === 'closed'
+                  ? 'CLOSED'
+                  : 'IDLE'}
+          </span>
+          <button
+            type="button"
+            disabled={!node}
+            onClick={() => termRef.current?.clear()}
+            className="btn-ghost w-16 py-1 text-center text-[10px] uppercase cursor-pointer disabled:opacity-40"
+          >
+            CLEAR
           </button>
-        </form>
+          <button
+            type="button"
+            disabled={!node}
+            onClick={() => setSessionSeq((n) => n + 1)}
+            className="btn-primary w-24 py-1 text-center text-[10px] uppercase cursor-pointer disabled:opacity-40"
+          >
+            RECONNECT
+          </button>
+        </div>
       </div>
+
+      {!node ? (
+        <div className="panel-card p-10 text-center mono text-xs ink-muted">
+          SELECT OR ADD AN SSH NODE TO LAUNCH AN INTERACTIVE PTY TERMINAL
+        </div>
+      ) : (
+        <div
+          className="border-2 strong-border rounded-xl overflow-hidden p-3 h-[calc(100vh-196px)] min-h-[420px]"
+          style={{ background: '#111113' }}
+          onClick={() => termRef.current?.focus()}
+        >
+          <div ref={hostRef} className="w-full h-full" />
+        </div>
+      )}
     </section>
   );
 }

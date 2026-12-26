@@ -1,5 +1,6 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ChevronDown } from 'lucide-react';
+import { api } from '../api/client';
 import { Modal } from '../components/Modal';
 import { PortalDropdown } from '../components/PortalDropdown';
 
@@ -23,10 +24,12 @@ interface ReleasePageProps {
   toast: (msg: string) => void;
 }
 
+let releaseCache: ProjectCfg[] | null = null;
+
 export function ReleasePage({ nodeId, toast }: ReleasePageProps) {
-  const [projects, setProjects] = useState<ProjectCfg[]>([]);
-  const [projId, setProjId] = useState('');
-  const [envName, setEnvName] = useState('');
+  const [projects, setProjects] = useState<ProjectCfg[]>(releaseCache ?? []);
+  const [projId, setProjId] = useState(releaseCache?.[0]?.id ?? '');
+  const [envName, setEnvName] = useState(releaseCache?.[0]?.envs[0]?.name ?? '');
   const [projDrop, setProjDrop] = useState(false);
   const [envDrop, setEnvDrop] = useState(false);
   const projBtnRef = useRef<HTMLButtonElement>(null);
@@ -40,6 +43,28 @@ export function ReleasePage({ nodeId, toast }: ReleasePageProps) {
   const [newEnvName, setNewEnvName] = useState('pre');
   const [newEnvDom, setNewEnvDom] = useState('');
   const [newEnvPort, setNewEnvPort] = useState('18080');
+
+  useEffect(() => {
+    api
+      .getState<ProjectCfg[]>('release_projects')
+      .then((res) => {
+        if (res.exists && Array.isArray(res.value)) {
+          releaseCache = res.value;
+          setProjects(res.value);
+          if (res.value.length > 0) {
+            setProjId((cur) => cur || res.value![0].id);
+            setEnvName((cur) => cur || res.value![0].envs[0]?.name || '');
+          }
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  const persist = (next: ProjectCfg[]) => {
+    releaseCache = next;
+    setProjects(next);
+    api.setState('release_projects', next).catch(() => toast('ERR // SAVE FAILED'));
+  };
 
   const curProj = projects.find((p) => p.id === projId) || projects[0] || null;
   const curEnv = curProj?.envs.find((e) => e.name === envName) || curProj?.envs[0] || null;
@@ -64,7 +89,7 @@ export function ReleasePage({ nodeId, toast }: ReleasePageProps) {
         },
       ],
     };
-    setProjects([...projects, p]);
+    persist([...projects, p]);
     setProjId(p.id);
     setEnvName('prod');
     setNewProjId('');
@@ -86,10 +111,22 @@ export function ReleasePage({ nodeId, toast }: ReleasePageProps) {
       activeSlot: 'blue',
       vars: [{ k: 'APP_ENV', v: clean, secret: false }],
     };
-    setProjects(projects.map((p) => (p.id === curProj.id ? { ...p, envs: [...p.envs, nextEnv] } : p)));
+    persist(projects.map((p) => (p.id === curProj.id ? { ...p, envs: [...p.envs, nextEnv] } : p)));
     setEnvName(clean);
     setAddEnvOpen(false);
     toast(`ADDED ENV // ${clean.toUpperCase()}`);
+  };
+
+  const switchSlot = (slot: 'blue' | 'green') => {
+    if (!curProj || !curEnv || curEnv.activeSlot === slot) return;
+    persist(
+      projects.map((p) =>
+        p.id === curProj.id
+          ? { ...p, envs: p.envs.map((e) => (e.name === curEnv.name ? { ...e, activeSlot: slot } : e)) }
+          : p,
+      ),
+    );
+    toast(`TRAFFIC → 100% ${slot.toUpperCase()}`);
   };
 
   return (
@@ -241,8 +278,19 @@ export function ReleasePage({ nodeId, toast }: ReleasePageProps) {
                       {active ? 'SERVING' : 'STANDBY'}
                     </span>
                   </div>
-                  <div className="text-[11px] ink-muted">
-                    NODE: {nodeId || 'UNASSIGNED'} · REPO: {curProj.repo}
+                  <div className="flex items-center justify-between gap-2 pt-1">
+                    <div className="text-[11px] ink-muted truncate">
+                      NODE: {nodeId || 'UNASSIGNED'} · REPO: {curProj.repo}
+                    </div>
+                    {!active && (
+                      <button
+                        type="button"
+                        onClick={() => switchSlot(slot)}
+                        className="btn-accent px-2.5 py-1 text-[10px] uppercase shrink-0 cursor-pointer"
+                      >
+                        SWITCH HERE
+                      </button>
+                    )}
                   </div>
                 </div>
               );

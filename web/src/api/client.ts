@@ -62,6 +62,24 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ local_port, remote_port }),
     }),
+  uploadFile: async (id: string, remotePath: string, file: File) => {
+    const res = await fetch(
+      `/api/nodes/${encodeURIComponent(id)}/sftp/upload?path=${encodeURIComponent(remotePath)}`,
+      { method: 'POST', body: file },
+    );
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error((data as { error?: string }).error || `HTTP ${res.status}`);
+    return data as { ok: boolean; bytes: number };
+  },
+  downloadUrl: (id: string, remotePath: string) =>
+    `/api/nodes/${encodeURIComponent(id)}/sftp/download?path=${encodeURIComponent(remotePath)}`,
+  getState: <T>(key: string) => jsonFetch<{ exists: boolean; value: T | null }>(`/api/state/${encodeURIComponent(key)}`),
+  setState: <T>(key: string, value: T) =>
+    jsonFetch<{ ok: boolean }>(`/api/state/${encodeURIComponent(key)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(value),
+    }),
   getAiConfig: () => jsonFetch<AiConfig>('/api/ai/config'),
   setAiPolicy: (policy: string) =>
     jsonFetch<AiConfig>('/api/ai/config', {

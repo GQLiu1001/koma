@@ -86,27 +86,10 @@ fi
 
 cp "$ROOT_DIR/Assets/AppIcon.icns" "$RESOURCES_DIR/AppIcon.icns"
 
-# App launcher: ensure local Rust daemon is up on :9000, then open Web UI
-cat > "$MACOS_DIR/$APP_NAME" << 'LAUNCHER'
-#!/usr/bin/env bash
-set -euo pipefail
-SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
-PORT="${KOMA_PORT:-9000}"
-LOG_DIR="$HOME/.koma"
-mkdir -p "$LOG_DIR"
-
-if ! curl -sf "http://127.0.0.1:${PORT}/api/health" >/dev/null 2>&1; then
-  nohup "$SELF_DIR/koma-bin" serve --host 127.0.0.1 --port "$PORT" >"$LOG_DIR/koma.log" 2>&1 &
-  for _ in 1 2 3 4 5 6 7 8 9 10; do
-    sleep 0.15
-    if curl -sf "http://127.0.0.1:${PORT}/api/health" >/dev/null 2>&1; then
-      break
-    fi
-  done
-fi
-
-open "http://127.0.0.1:${PORT}"
-LAUNCHER
+echo "▸ Compiling native macOS WKWebView desktop wrapper..."
+swiftc -O -framework AppKit -framework WebKit \
+  "$ROOT_DIR/macos/KomaDesktop.swift" \
+  -o "$MACOS_DIR/$APP_NAME"
 chmod +x "$MACOS_DIR/$APP_NAME"
 
 cat > "$CONTENTS/Info.plist" << 'PLIST'
@@ -136,8 +119,6 @@ cat > "$CONTENTS/Info.plist" << 'PLIST'
     <string>1</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
-    <key>LSUIElement</key>
-    <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
 </dict>
@@ -150,6 +131,7 @@ echo "✓ Bundled: $APP_BUNDLE"
 du -sh "$APP_BUNDLE"
 
 if [ "${1:-}" = "--install" ]; then
+  pkill -f "/Applications/$APP_NAME.app/Contents/MacOS/$APP_NAME" 2>/dev/null || true
   pkill -f "/Applications/$APP_NAME.app/Contents/MacOS/koma-bin" 2>/dev/null || true
   rm -rf "/Applications/$APP_NAME.app"
   cp -R "$APP_BUNDLE" "/Applications/$APP_NAME.app"

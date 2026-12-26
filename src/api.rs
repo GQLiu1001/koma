@@ -2,14 +2,19 @@ use crate::mcp::{self, JsonRpcReq};
 use crate::models::{CreateNodeReq, ExecResp, HealthResp, UpdateAiConfigReq};
 use crate::ssh::{self, TunnelManager};
 use crate::store::Store;
-use axum::extract::{Path, Query, State};
+use axum::body::Bytes;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use futures_util::{SinkExt, StreamExt};
+use portable_pty::{CommandBuilder, NativePtySystem, PtySize, PtySystem};
 use rust_embed::Embed;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::io::{Read, Write};
 use std::sync::Arc;
 use tower_http::cors::CorsLayer;
 
@@ -48,6 +53,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/nodes/{id}/auth-logs", get(api_auth_logs))
         .route("/api/nodes/{id}/exec", post(api_exec_cmd))
         .route("/api/nodes/{id}/tunnel", post(api_open_tunnel))
+        .route(
+            "/api/nodes/{id}/sftp/upload",
+            post(api_sftp_upload).layer(DefaultBodyLimit::max(100 * 1024 * 1024)),
+        )
+        .route("/api/nodes/{id}/sftp/download", get(api_sftp_download))
+        .route("/api/nodes/{id}/pty", get(api_node_pty))
+        .route("/api/state/{key}", get(api_get_state).put(api_set_state))
         .route("/api/ai/config", get(api_get_ai_config).post(api_set_ai_config))
         .route("/api/ai/token/rotate", post(api_rotate_ai_token))
         .route("/api/ai/approvals", get(api_list_approvals))
@@ -423,4 +435,229 @@ async fn api_mcp_endpoint(
 
     let resp = mcp::handle_rpc(&st.store, req, agent).await;
     Json::<Value>(serde_json::to_value(resp).unwrap_or_else(|_| json!({}))).into_response()
+}
+
+fn is_allowed_state_key(key: &str) -> bool {
+    matches!(
+        key,
+        "release_projects" | "proxy_routes" | "guard_alerts" | "guard_backup" | "certs_dns"
+    )
+}
+
+async fn api_get_state(
+    State(st): State<Arc<AppState>>,
+    Path(key): Path<String>,
+) -> impl IntoResponse {
+    if !is_allowed_state_key(&key) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid state key" })));
+    }
+    match st.store.get_ui_state(&key) {
+        Ok(Some(raw)) => {
+            let val: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+            (StatusCode::OK, Json(json!({ "exists": true, "value": val })))
+        }
+        Ok(None) => (StatusCode::OK, Json(json!({ "exists": false, "value": Value::Null }))),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+async fn api_set_state(
+    State(st): State<Arc<AppState>>,
+    Path(key): Path<String>,
+    Json(val): Json<Value>,
+) -> impl IntoResponse {
+    if !is_allowed_state_key(&key) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid state key" })));
+    }
+    let serialized = serde_json::to_string(&val).unwrap_or_else(|_| "null".into());
+    match st.store.set_ui_state(&key, &serialized) {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct PathQuery {
+    path: String,
+}
+
+async fn api_sftp_upload(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(q): Query<PathQuery>,
+    body: Bytes,
+) -> impl IntoResponse {
+    let Ok(Some(node)) = st.store.get_node(&id) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "node not found" })));
+    };
+    if q.path.trim().is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "path required" })));
+    }
+    match ssh::upload_file(&node, q.path.trim(), &body).await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true, "bytes": body.len() }))),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+async fn api_sftp_download(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(q): Query<PathQuery>,
+) -> Response {
+    let Ok(Some(node)) = st.store.get_node(&id) else {
+        return (StatusCode::NOT_FOUND, "node not found").into_response();
+    };
+    let path = q.path.trim();
+    if path.is_empty() {
+        return (StatusCode::BAD_REQUEST, "path required").into_response();
+    }
+    let filename = path
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("download")
+        .replace('"', "");
+    match ssh::download_file(&node, path).await {
+        Ok(bytes) => (
+            [
+                (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+                (
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"{filename}\""),
+                ),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct PtyQuery {
+    cols: Option<u16>,
+    rows: Option<u16>,
+}
+
+async fn api_node_pty(
+    ws: WebSocketUpgrade,
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(q): Query<PtyQuery>,
+) -> Response {
+    let Ok(Some(node)) = st.store.get_node(&id) else {
+        return (StatusCode::NOT_FOUND, "node not found").into_response();
+    };
+    let cols = q.cols.unwrap_or(100).clamp(20, 400);
+    let rows = q.rows.unwrap_or(28).clamp(8, 160);
+    ws.on_upgrade(move |socket| handle_pty_ws(socket, node, cols, rows))
+}
+
+#[derive(Deserialize)]
+struct PtyCtrlMsg {
+    #[serde(rename = "type")]
+    kind: String,
+    cols: Option<u16>,
+    rows: Option<u16>,
+}
+
+async fn handle_pty_ws(socket: WebSocket, node: crate::models::Node, cols: u16, rows: u16) {
+    let pty_system = NativePtySystem::default();
+    let Ok(pair) = pty_system.openpty(PtySize {
+        rows,
+        cols,
+        pixel_width: 0,
+        pixel_height: 0,
+    }) else {
+        return;
+    };
+
+    let mut cmd = CommandBuilder::new("ssh");
+    for arg in ssh::ssh_pty_args(&node) {
+        cmd.arg(arg);
+    }
+    cmd.env("TERM", "xterm-256color");
+
+    let Ok(mut child) = pair.slave.spawn_command(cmd) else {
+        return;
+    };
+    drop(pair.slave);
+
+    let Ok(mut reader) = pair.master.try_clone_reader() else {
+        let _ = child.kill();
+        return;
+    };
+    let Ok(mut writer) = pair.master.take_writer() else {
+        let _ = child.kill();
+        return;
+    };
+    let master = pair.master;
+
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+
+    // Blocking reader thread -> channel
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if out_tx.blocking_send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    // Forward PTY output to WebSocket
+    let send_task = tokio::spawn(async move {
+        while let Some(chunk) = out_rx.recv().await {
+            let txt = String::from_utf8_lossy(&chunk).to_string();
+            if ws_tx.send(Message::Text(txt.into())).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    // Forward WebSocket input & resize events to PTY
+    while let Some(Ok(msg)) = ws_rx.next().await {
+        match msg {
+            Message::Text(text) => {
+                let s = text.as_str();
+                if s.starts_with('{') {
+                    if let Ok(ctrl) = serde_json::from_str::<PtyCtrlMsg>(s) {
+                        if ctrl.kind == "resize" {
+                            if let (Some(c), Some(r)) = (ctrl.cols, ctrl.rows) {
+                                let _ = master.resize(PtySize {
+                                    rows: r.clamp(8, 160),
+                                    cols: c.clamp(20, 400),
+                                    pixel_width: 0,
+                                    pixel_height: 0,
+                                });
+                                continue;
+                            }
+                        }
+                    }
+                }
+                if writer.write_all(s.as_bytes()).is_err() {
+                    break;
+                }
+                let _ = writer.flush();
+            }
+            Message::Binary(bin) => {
+                if writer.write_all(&bin).is_err() {
+                    break;
+                }
+                let _ = writer.flush();
+            }
+            Message::Close(_) => break,
+            _ => {}
+        }
+    }
+
+    send_task.abort();
+    let _ = child.kill();
+    let _ = child.wait();
 }

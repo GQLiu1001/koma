@@ -117,6 +117,70 @@ fn base_ssh_command(node: &Node) -> Command {
     cmd
 }
 
+pub fn ssh_pty_args(node: &Node) -> Vec<String> {
+    let ctl = control_dir().join("%C");
+    let mut args = vec![
+        "-tt".to_string(),
+        "-o".to_string(),
+        "BatchMode=yes".to_string(),
+        "-o".to_string(),
+        "ConnectTimeout=8".to_string(),
+        "-o".to_string(),
+        "StrictHostKeyChecking=accept-new".to_string(),
+        "-o".to_string(),
+        "ControlMaster=auto".to_string(),
+        "-o".to_string(),
+        "ControlPersist=120s".to_string(),
+        "-o".to_string(),
+        format!("ControlPath={}", ctl.display()),
+        "-p".to_string(),
+        node.port.to_string(),
+    ];
+    let key = expand_tilde(node.key_path.trim());
+    if !key.is_empty() && std::path::Path::new(&key).exists() {
+        args.push("-i".to_string());
+        args.push(key);
+    }
+    args.push(format!("{}@{}", node.user, node.host));
+    args
+}
+
+fn shell_escape(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+pub async fn upload_file(node: &Node, remote_path: &str, bytes: &[u8]) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    use std::process::Stdio;
+    let mut cmd = base_ssh_command(node);
+    cmd.arg(format!("{}@{}", node.user, node.host))
+        .arg(format!("cat > {}", shell_escape(remote_path)))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().context("failed to spawn ssh upload")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(bytes).await?;
+        stdin.shutdown().await?;
+    }
+    let out = child.wait_with_output().await?;
+    if !out.status.success() {
+        bail!("upload failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(())
+}
+
+pub async fn download_file(node: &Node, remote_path: &str) -> Result<Vec<u8>> {
+    let mut cmd = base_ssh_command(node);
+    cmd.arg(format!("{}@{}", node.user, node.host))
+        .arg(format!("cat {}", shell_escape(remote_path)));
+    let out = cmd.output().await.context("failed to invoke ssh download")?;
+    if !out.status.success() {
+        bail!("download failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(out.stdout)
+}
+
 pub async fn exec(node: &Node, remote_cmd: &str) -> Result<SshExecResult> {
     let start = Instant::now();
     let mut cmd = base_ssh_command(node);

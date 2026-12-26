@@ -197,6 +197,29 @@ impl Store {
         Ok(affected > 0)
     }
 
+    pub fn get_ui_state(&self, key: &str) -> Result<Option<String>> {
+        let db_key = format!("ui_state:{key}");
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT v FROM settings WHERE k = ?1")?;
+        let mut rows = stmt.query(params![db_key])?;
+        if let Some(r) = rows.next()? {
+            Ok(Some(r.get(0)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn set_ui_state(&self, key: &str, json_str: &str) -> Result<()> {
+        let db_key = format!("ui_state:{key}");
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO settings (k, v) VALUES (?1, ?2)
+             ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            params![db_key, json_str],
+        )?;
+        Ok(())
+    }
+
     pub fn get_ai_config(&self) -> Result<AiConfig> {
         let conn = self.conn.lock().unwrap();
         let policy: String = conn.query_row(

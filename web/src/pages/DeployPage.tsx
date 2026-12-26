@@ -10,14 +10,17 @@ const PRESETS = [
   { id: 'image', name: 'IMAGE', image: 'ghcr.io/user/app:latest', port: '8080', mem: '512m', cmd: '' },
 ];
 
+import type { TabId } from '../types/koma';
+
 interface DeployPageProps {
   nodeId: string;
+  onSwitchTab: (tab: TabId) => void;
   toast: (msg: string) => void;
 }
 
 const deployRuntimeCache = new Map<string, { podman: boolean; docker: boolean }>();
 
-export function DeployPage({ nodeId, toast }: DeployPageProps) {
+export function DeployPage({ nodeId, onSwitchTab, toast }: DeployPageProps) {
   const cachedRt = nodeId ? deployRuntimeCache.get(nodeId) ?? null : null;
   const [stack, setStack] = useState('java');
   const [name, setName] = useState('app');
@@ -95,9 +98,13 @@ export function DeployPage({ nodeId, toast }: DeployPageProps) {
         <h1 className="text-xl font-extrabold tracking-tight uppercase">DEPLOY</h1>
         <div className="flex items-center gap-2 mono text-xs">
           {detectedRuntimes && !detectedRuntimes.podman && !detectedRuntimes.docker && (
-            <span className="text-[10px] font-bold px-2 py-1 rounded bg-accent-soft">
-              NO RUNTIME INSTALLED
-            </span>
+            <button
+              type="button"
+              onClick={() => onSwitchTab(runtime)}
+              className="text-[10px] font-bold px-2.5 py-1 rounded bg-accent-soft hover:underline cursor-pointer"
+            >
+              NO RUNTIME · INSTALL {runtime.toUpperCase()} →
+            </button>
           )}
           <div className="inline-flex items-center gap-1 p-1 rounded-lg border hairline surface">
             {(['podman', 'docker'] as const).map((rt) => (

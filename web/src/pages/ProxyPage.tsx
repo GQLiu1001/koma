@@ -23,6 +23,7 @@ const INSTALL_CMDS: Record<'caddy' | 'nginx', string> = {
 
 type ProxyCacheEntry = { status: 'ready' | 'missing'; raw: string; ver: string };
 const proxyCache = new Map<string, ProxyCacheEntry>();
+let persistedRoutesMap: Record<string, RouteRow[]> | null = null;
 
 export function ProxyPage({ nodeId, engine, onChangeEngine, onOpenCerts, toast }: ProxyPageProps) {
   const key = `${nodeId}:${engine}`;
@@ -32,7 +33,8 @@ export function ProxyPage({ nodeId, engine, onChangeEngine, onOpenCerts, toast }
     !nodeId ? 'idle' : hit ? hit.status : 'loading',
   );
   const [ver, setVer] = useState(hit?.ver || '');
-  const [routes, setRoutes] = useState<RouteRow[]>([]);
+  const [routesMap, setRoutesMap] = useState<Record<string, RouteRow[]>>(persistedRoutesMap ?? {});
+  const routes = routesMap[key] ?? [];
   const [remoteRaw, setRemoteRaw] = useState(hit?.raw || '');
   const [installing, setInstalling] = useState(false);
   const [installLog, setInstallLog] = useState('');
@@ -41,6 +43,25 @@ export function ProxyPage({ nodeId, engine, onChangeEngine, onOpenCerts, toast }
   const [host, setHost] = useState('');
   const [upstream, setUpstream] = useState('127.0.0.1:8080');
   const [https, setHttps] = useState(true);
+
+  useEffect(() => {
+    api
+      .getState<Record<string, RouteRow[]>>('proxy_routes')
+      .then((res) => {
+        if (res.exists && res.value && typeof res.value === 'object') {
+          persistedRoutesMap = res.value;
+          setRoutesMap(res.value);
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  const saveRoutesForKey = (nextList: RouteRow[]) => {
+    const nextMap = { ...routesMap, [key]: nextList };
+    persistedRoutesMap = nextMap;
+    setRoutesMap(nextMap);
+    api.setState('proxy_routes', nextMap).catch(() => toast('ERR // SAVE FAILED'));
+  };
 
   const probeEngine = async (forceSpinner = false) => {
     if (!nodeId) {
@@ -127,10 +148,10 @@ export function ProxyPage({ nodeId, engine, onChangeEngine, onOpenCerts, toast }
 
   const saveRoute = () => {
     if (!host.trim() || !upstream.trim()) return;
-    setRoutes([...routes, { host: host.trim(), upstream: upstream.trim(), https }]);
+    saveRoutesForKey([...routes, { host: host.trim(), upstream: upstream.trim(), https }]);
     setHost('');
     setAddOpen(false);
-    toast(`ADDED ROUTE // ${host.trim()}`);
+    toast(`SAVED ROUTE // ${host.trim()}`);
   };
 
   const headerBar = (
@@ -309,7 +330,7 @@ export function ProxyPage({ nodeId, engine, onChangeEngine, onOpenCerts, toast }
                   <td className="py-2.5 px-3 text-right">
                     <button
                       type="button"
-                      onClick={() => setRoutes(routes.filter((_, i) => i !== idx))}
+                      onClick={() => saveRoutesForKey(routes.filter((_, i) => i !== idx))}
                       className="btn-ghost w-14 py-1 text-center text-[11px] uppercase cursor-pointer"
                     >
                       DEL

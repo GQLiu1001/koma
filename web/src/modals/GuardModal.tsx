@@ -42,6 +42,38 @@ export function GuardModal({ open, initialTab, nodeId, onClose, toast }: GuardMo
   const [backupFiles, setBackupFiles] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
 
+  useEffect(() => {
+    if (!open) return;
+    api
+      .getState<{ urls?: Record<string, string>; rules?: { down: boolean; disk: boolean; mem: boolean; sshBan: boolean } }>(
+        'guard_alerts',
+      )
+      .then((res) => {
+        if (res.exists && res.value) {
+          if (res.value.urls) setUrls(res.value.urls);
+          if (res.value.rules) setRules((prev) => ({ ...prev, ...res.value!.rules }));
+        }
+      })
+      .catch(() => {});
+    api
+      .getState<{ target?: 'local' | 'r2' | 's3' | 'oss' | 'cos'; path?: string }>('guard_backup')
+      .then((res) => {
+        if (res.exists && res.value) {
+          if (res.value.target) setRemoteTarget(res.value.target);
+          if (res.value.path) setRemotePath(res.value.path);
+        }
+      })
+      .catch(() => {});
+  }, [open]);
+
+  const persistAlerts = (nextUrls = urls, nextRules = rules) => {
+    api.setState('guard_alerts', { urls: nextUrls, rules: nextRules }).catch(() => {});
+  };
+
+  const persistBackup = (target = remoteTarget, path = remotePath) => {
+    api.setState('guard_backup', { target, path }).catch(() => {});
+  };
+
   const switchTab = (next: GuardTab) => {
     setTab(next);
     if (nodeId && next !== 'alerts') setLoading(true);
@@ -185,7 +217,10 @@ export function GuardModal({ open, initialTab, nodeId, onClose, toast }: GuardMo
                   />
                   <button
                     type="button"
-                    onClick={() => toast(urls[channel] ? `SAVED // ${curChan.label}` : 'ERR // WEBHOOK URL REQUIRED')}
+                    onClick={() => {
+                      persistAlerts(urls, rules);
+                      toast(urls[channel] ? `SAVED // ${curChan.label}` : 'SAVED // CLEARED');
+                    }}
                     className="btn-accent w-24 py-1.5 text-center text-[11px] shrink-0 cursor-pointer"
                   >
                     SAVE
@@ -208,7 +243,11 @@ export function GuardModal({ open, initialTab, nodeId, onClose, toast }: GuardMo
                     </div>
                     <button
                       type="button"
-                      onClick={() => setRules({ ...rules, [k]: !rules[k] })}
+                      onClick={() => {
+                        const next = { ...rules, [k]: !rules[k] };
+                        setRules(next);
+                        persistAlerts(urls, next);
+                      }}
                       className={`${rules[k] ? 'btn-accent' : 'btn-ghost'} w-14 py-1 text-center text-[10px] cursor-pointer`}
                     >
                       {rules[k] ? 'ON' : 'OFF'}
@@ -425,7 +464,10 @@ export function GuardModal({ open, initialTab, nodeId, onClose, toast }: GuardMo
                   />
                   <button
                     type="button"
-                    onClick={() => toast(`TARGET SET // ${remoteTarget.toUpperCase()}`)}
+                    onClick={() => {
+                      persistBackup(remoteTarget, remotePath);
+                      toast(`SAVED // ${remoteTarget.toUpperCase()}`);
+                    }}
                     className="btn-accent w-20 py-1.5 text-center text-[10px] cursor-pointer"
                   >
                     SAVE

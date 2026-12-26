@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from './api/client';
+import { CommandPalette } from './components/CommandPalette';
 import { Header } from './components/Header';
 import { LogViewerModal } from './components/LogViewerModal';
 import { Sidebar } from './components/Sidebar';
@@ -18,6 +19,19 @@ import { ShellPage } from './pages/ShellPage';
 import { StorePage } from './pages/StorePage';
 import type { NodeItem, TabId } from './types/koma';
 
+const SHORTCUT_TABS: Record<string, TabId> = {
+  '1': 'node',
+  '2': 'services',
+  '3': 'podman',
+  '4': 'docker',
+  '5': 'release',
+  '6': 'deploy',
+  '7': 'proxy',
+  '8': 'sftp',
+  '9': 'store',
+  '0': 'shell',
+};
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<TabId>('node');
   const [booting, setBooting] = useState(true);
@@ -29,6 +43,8 @@ export default function App() {
   const [obsidian, setObsidian] = useState(() => document.documentElement.classList.contains('obsidian'));
 
   const [addNodeOpen, setAddNodeOpen] = useState(false);
+  const [editingNode, setEditingNode] = useState<NodeItem | null>(null);
+  const [paletteOpen, setPaletteOpen] = useState(false);
   const [aiOpen, setAiOpen] = useState(false);
   const [guardState, setGuardState] = useState<{ open: boolean; tab: GuardTab }>({ open: false, tab: 'alerts' });
   const [certsOpen, setCertsOpen] = useState(false);
@@ -67,7 +83,37 @@ export default function App() {
     refreshMeta();
   }, [refreshMeta]);
 
-  const handleToggleTheme = () => {
+  const handleSelectTab = useCallback((tab: TabId) => {
+    setActiveTab(tab);
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+  }, []);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey)) return;
+      if (e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setPaletteOpen((v) => !v);
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.closest('.xterm'))
+      ) {
+        return;
+      }
+      const tab = SHORTCUT_TABS[e.key];
+      if (tab) {
+        e.preventDefault();
+        handleSelectTab(tab);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [handleSelectTab]);
+
+  const handleToggleTheme = useCallback(() => {
     document.documentElement.classList.add('theme-fade');
     const next = !document.documentElement.classList.contains('obsidian');
     document.documentElement.classList.toggle('obsidian', next);
@@ -79,17 +125,12 @@ export default function App() {
     }
     window.setTimeout(() => document.documentElement.classList.remove('theme-fade'), 220);
     toast(next ? 'THEME // OBSIDIAN' : 'THEME // POLAR');
-  };
+  }, [toast]);
 
   const handleRemoveNode = async (id: string) => {
     await api.deleteNode(id);
     toast(`REMOVED // ${id.toUpperCase()}`);
     refreshMeta();
-  };
-
-  const handleSelectTab = (tab: TabId) => {
-    setActiveTab(tab);
-    if (scrollRef.current) scrollRef.current.scrollTop = 0;
   };
 
   const currentNode = nodes.find((n) => n.id === currentNodeId) || null;
@@ -107,11 +148,20 @@ export default function App() {
           setCurrentNodeId(id);
           toast(`NODE // ${id.toUpperCase()}`);
         }}
+        onEditNode={(n) => {
+          setEditingNode(n);
+          setAddNodeOpen(true);
+        }}
         onRemoveNode={handleRemoveNode}
-        onOpenAddNode={() => setAddNodeOpen(true)}
+        onOpenAddNode={() => {
+          setEditingNode(null);
+          setAddNodeOpen(true);
+        }}
+        onOpenPalette={() => setPaletteOpen(true)}
         onOpenAi={() => setAiOpen(true)}
         onOpenGuard={() => setGuardState({ open: true, tab: 'alerts' })}
         onToggleTheme={handleToggleTheme}
+        toast={toast}
       />
 
       <div className="flex-1 flex flex-col md:flex-row min-h-0 overflow-hidden">
@@ -122,7 +172,10 @@ export default function App() {
               <NodePage
                 booting={booting}
                 node={currentNode}
-                onOpenAddNode={() => setAddNodeOpen(true)}
+                onOpenAddNode={() => {
+                  setEditingNode(null);
+                  setAddNodeOpen(true);
+                }}
                 onOpenGuard={(tab) => setGuardState({ open: true, tab })}
                 onSwitchTab={handleSelectTab}
                 toast={toast}
@@ -154,7 +207,9 @@ export default function App() {
               />
             )}
             {activeTab === 'release' && <ReleasePage nodeId={currentNodeId} toast={toast} />}
-            {activeTab === 'deploy' && <DeployPage nodeId={currentNodeId} toast={toast} />}
+            {activeTab === 'deploy' && (
+              <DeployPage nodeId={currentNodeId} onSwitchTab={handleSelectTab} toast={toast} />
+            )}
             {activeTab === 'sftp' && <SftpPage nodeId={currentNodeId} toast={toast} />}
             {activeTab === 'proxy' && (
               <ProxyPage
@@ -174,10 +229,34 @@ export default function App() {
         </div>
       </div>
 
+      <CommandPalette
+        open={paletteOpen}
+        nodes={nodes}
+        currentNodeId={currentNodeId}
+        onClose={() => setPaletteOpen(false)}
+        onSelectTab={handleSelectTab}
+        onSelectNode={(id) => {
+          setCurrentNodeId(id);
+          toast(`NODE // ${id.toUpperCase()}`);
+        }}
+        onOpenAddNode={() => {
+          setEditingNode(null);
+          setAddNodeOpen(true);
+        }}
+        onOpenAi={() => setAiOpen(true)}
+        onOpenGuard={(tab) => setGuardState({ open: true, tab })}
+        onOpenCerts={() => setCertsOpen(true)}
+        onToggleTheme={handleToggleTheme}
+      />
+
       <AddNodeModal
         open={addNodeOpen}
+        editNode={editingNode}
         existingNodes={nodes}
-        onClose={() => setAddNodeOpen(false)}
+        onClose={() => {
+          setAddNodeOpen(false);
+          setEditingNode(null);
+        }}
         onAdded={(node) => {
           setCurrentNodeId(node.id);
           refreshMeta();
@@ -193,12 +272,7 @@ export default function App() {
         toast={toast}
       />
 
-      <AiOpsModal
-        open={aiOpen}
-        onClose={() => setAiOpen(false)}
-        onChanged={refreshMeta}
-        toast={toast}
-      />
+      <AiOpsModal open={aiOpen} onClose={() => setAiOpen(false)} onChanged={refreshMeta} toast={toast} />
 
       <CertsModal
         open={certsOpen}

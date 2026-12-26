@@ -5,13 +5,14 @@ import type { NodeItem, SshConfigHost } from '../types/koma';
 
 interface AddNodeModalProps {
   open: boolean;
+  editNode?: NodeItem | null;
   existingNodes: NodeItem[];
   onClose: () => void;
   onAdded: (node: NodeItem) => void;
   toast: (msg: string) => void;
 }
 
-export function AddNodeModal({ open, existingNodes, onClose, onAdded, toast }: AddNodeModalProps) {
+export function AddNodeModal({ open, editNode, existingNodes, onClose, onAdded, toast }: AddNodeModalProps) {
   const [tab, setTab] = useState<'import' | 'manual'>('import');
   const [discovered, setDiscovered] = useState<(SshConfigHost & { checked: boolean })[]>([]);
   const [discovering, setDiscovering] = useState(false);
@@ -21,16 +22,34 @@ export function AddNodeModal({ open, existingNodes, onClose, onAdded, toast }: A
   const [port, setPort] = useState('22');
   const [keyPath, setKeyPath] = useState('~/.ssh/id_ed25519');
   const [busy, setBusy] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [testOut, setTestOut] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open) return;
+    setTestOut(null);
+    if (editNode) {
+      setTab('manual');
+      setId(editNode.id);
+      setHost(editNode.host);
+      setUser(editNode.user);
+      setPort(String(editNode.port));
+      setKeyPath(editNode.key_path);
+      return;
+    }
+    setTab('import');
+    setId('');
+    setHost('');
+    setUser('root');
+    setPort('22');
+    setKeyPath('~/.ssh/id_ed25519');
     setDiscovering(true);
     api
       .discoverSshConfig()
       .then((list) => setDiscovered(list.map((h) => ({ ...h, checked: true }))))
       .catch(() => setDiscovered([]))
       .finally(() => setDiscovering(false));
-  }, [open]);
+  }, [open, editNode]);
 
   const handleImport = async () => {
     const picked = discovered.filter((h) => h.checked && !existingNodes.some((n) => n.id === h.alias));
@@ -77,7 +96,7 @@ export function AddNodeModal({ open, existingNodes, onClose, onAdded, toast }: A
         key_path: keyPath.trim() || '~/.ssh/id_ed25519',
       });
       onAdded(node);
-      toast(`ADDED // ${node.id.toUpperCase()}`);
+      toast(editNode ? `UPDATED // ${node.id.toUpperCase()}` : `ADDED // ${node.id.toUpperCase()}`);
       onClose();
     } catch (e) {
       toast('ERR // ' + String(e));
@@ -86,27 +105,60 @@ export function AddNodeModal({ open, existingNodes, onClose, onAdded, toast }: A
     }
   };
 
-  return (
-    <Modal open={open} title="NODE // SSH" onClose={onClose}>
-      <div className="flex flex-col flex-1 min-h-0 gap-4 mono text-xs">
-        <div className="shrink-0 inline-flex items-center gap-1 p-1 rounded-lg border hairline surface-alt self-start">
-          <button
-            type="button"
-            onClick={() => setTab('import')}
-            className={`${tab === 'import' ? 'btn-primary' : 'seg-off'} w-32 py-1 text-center text-[11px] cursor-pointer`}
-          >
-            SSH CONFIG
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab('manual')}
-            className={`${tab === 'manual' ? 'btn-primary' : 'seg-off'} w-32 py-1 text-center text-[11px] cursor-pointer`}
-          >
-            MANUAL
-          </button>
-        </div>
+  const handleTest = async () => {
+    const cleanHost = host.trim();
+    const cleanId = id.trim() || cleanHost.replace(/[^a-zA-Z0-9._-]/g, '-');
+    if (!cleanId || !cleanHost) {
+      toast('ERR // ID & HOST REQUIRED');
+      return;
+    }
+    setTesting(true);
+    setTestOut('Testing SSH handshake...');
+    try {
+      const saved = await api.upsertNode({
+        id: cleanId,
+        host: cleanHost,
+        port: parseInt(port, 10) || 22,
+        user: user.trim() || 'root',
+        key_path: keyPath.trim() || '~/.ssh/id_ed25519',
+      });
+      onAdded(saved);
+      const res = await api.testNode(saved.id);
+      if (res.ok) {
+        setTestOut(`OK · ${res.latency_ms}ms · ${res.hostname} (${res.kernel})`);
+      } else {
+        setTestOut(`ERR · ${res.error || 'SSH connection failed'}`);
+      }
+    } catch (e) {
+      setTestOut(`ERR · ${String(e)}`);
+    } finally {
+      setTesting(false);
+    }
+  };
 
-        {tab === 'import' ? (
+  return (
+    <Modal open={open} title={editNode ? `EDIT NODE // ${editNode.id}` : 'NODE // SSH'} onClose={onClose}>
+      <div className="flex flex-col flex-1 min-h-0 gap-4 mono text-xs">
+        {!editNode && (
+          <div className="shrink-0 inline-flex items-center gap-1 p-1 rounded-lg border hairline surface-alt self-start">
+            <button
+              type="button"
+              onClick={() => setTab('import')}
+              className={`${tab === 'import' ? 'btn-primary' : 'seg-off'} w-32 py-1 text-center text-[11px] cursor-pointer`}
+            >
+              SSH CONFIG
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab('manual')}
+              className={`${tab === 'manual' ? 'btn-primary' : 'seg-off'} w-32 py-1 text-center text-[11px] cursor-pointer`}
+            >
+              MANUAL
+            </button>
+          </div>
+        )}
+
+        {tab === 'import' && !editNode ? (
           <div className="sub-anim flex-1 min-h-0 flex flex-col gap-3">
             <div className="flex-1 min-h-0 overflow-y-auto border hairline rounded-xl px-3.5 divide-y divide-[var(--line)]">
               {discovering ? (
@@ -176,9 +228,10 @@ export function AddNodeModal({ open, existingNodes, onClose, onAdded, toast }: A
                   <label className="text-[10px] font-bold ink-muted block mb-1">NODE ID</label>
                   <input
                     value={id}
+                    disabled={!!editNode}
                     onChange={(e) => setId(e.target.value)}
                     placeholder="ali-hz-01"
-                    className="w-full px-3 py-2 font-bold surface border hairline focus:outline-none focus:border-[var(--accent)]"
+                    className="w-full px-3 py-2 font-bold surface border hairline focus:outline-none focus:border-[var(--accent)] disabled:opacity-60"
                   />
                 </div>
                 <div>
@@ -217,19 +270,40 @@ export function AddNodeModal({ open, existingNodes, onClose, onAdded, toast }: A
                   />
                 </div>
               </div>
+              {testOut && (
+                <div
+                  className="px-3 py-2 rounded-lg text-[11px] font-bold"
+                  style={{
+                    background: 'var(--term-bg)',
+                    color: testOut.startsWith('OK') ? '#65C466' : 'var(--accent)',
+                  }}
+                >
+                  {testOut}
+                </div>
+              )}
             </div>
-            <div className="shrink-0 flex justify-end gap-2 pt-3 border-t hairline">
-              <button type="button" onClick={onClose} className="btn-ghost w-20 py-1.5 text-center cursor-pointer">
-                CANCEL
-              </button>
+            <div className="shrink-0 flex items-center justify-between gap-2 pt-3 border-t hairline">
               <button
                 type="button"
-                disabled={busy}
-                onClick={handleManualSave}
-                className="btn-accent w-28 py-1.5 text-center cursor-pointer"
+                disabled={testing || busy}
+                onClick={handleTest}
+                className="btn-ghost px-3 py-1.5 text-center text-[11px] cursor-pointer disabled:opacity-50"
               >
-                {busy ? 'SAVING...' : 'ADD NODE'}
+                {testing ? 'TESTING...' : 'TEST SSH'}
               </button>
+              <div className="flex items-center gap-2">
+                <button type="button" onClick={onClose} className="btn-ghost w-20 py-1.5 text-center cursor-pointer">
+                  CANCEL
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={handleManualSave}
+                  className="btn-accent w-28 py-1.5 text-center cursor-pointer"
+                >
+                  {busy ? 'SAVING...' : editNode ? 'SAVE' : 'ADD NODE'}
+                </button>
+              </div>
             </div>
           </div>
         )}

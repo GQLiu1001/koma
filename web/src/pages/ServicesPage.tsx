@@ -261,18 +261,21 @@ export function ServicesPage({ nodeId, onOpenLogs, toast }: ServicesPageProps) {
         </>
       ) : (
         <>
-          <div className="space-y-3">
-            <div className="mono text-xs font-extrabold tracking-[0.14em] uppercase accent">
-              INFRA ({infra.length})
+          {infra.length > 0 ? (
+            <div className="space-y-3">
+              <div className="mono text-xs font-extrabold tracking-[0.14em] uppercase accent">
+                INFRA ({infra.length})
+              </div>
+              <div className="space-y-2.5">{infra.map((u) => renderCard(u, true))}</div>
             </div>
-            <div className="space-y-2.5">
-              {infra.length ? (
-                infra.map((u) => renderCard(u, true))
-              ) : (
-                <div className="panel-card p-5 mono text-xs ink-muted">NO INFRA SERVICES DETECTED ON NODE</div>
-              )}
+          ) : (
+            <div className="panel-card px-4 py-2.5 flex items-center justify-between mono text-[11px] ink-muted">
+              <span>
+                <span className="accent font-extrabold mr-2">INFRA (0)</span>
+                NO INFRA SERVICES DETECTED ON NODE
+              </span>
             </div>
-          </div>
+          )}
 
           <div className="space-y-3">
             <div className="mono text-xs font-extrabold tracking-[0.14em] uppercase ink-muted">

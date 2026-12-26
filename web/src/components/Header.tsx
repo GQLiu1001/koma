@@ -1,5 +1,6 @@
 import { useRef, useState } from 'react';
-import { ChevronDown, Moon, Sun } from 'lucide-react';
+import { ChevronDown, Command, Moon, Pencil, Sun, Zap } from 'lucide-react';
+import { api } from '../api/client';
 import type { NodeItem } from '../types/koma';
 import { PortalDropdown } from './PortalDropdown';
 
@@ -11,11 +12,14 @@ interface HeaderProps {
   version: string;
   pendingApprovals: number;
   onSelectNode: (id: string) => void;
+  onEditNode: (node: NodeItem) => void;
   onRemoveNode: (id: string) => void;
   onOpenAddNode: () => void;
+  onOpenPalette: () => void;
   onOpenAi: () => void;
   onOpenGuard: () => void;
   onToggleTheme: () => void;
+  toast: (msg: string) => void;
 }
 
 export function Header({
@@ -26,17 +30,38 @@ export function Header({
   version,
   pendingApprovals,
   onSelectNode,
+  onEditNode,
   onRemoveNode,
   onOpenAddNode,
+  onOpenPalette,
   onOpenAi,
   onOpenGuard,
   onToggleTheme,
+  toast,
 }: HeaderProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [confirmDel, setConfirmDel] = useState<string | null>(null);
+  const [pingMap, setPingMap] = useState<Record<string, string>>({});
   const triggerRef = useRef<HTMLButtonElement>(null);
   const cur = nodes.find((n) => n.id === currentNodeId) || null;
   const label = cur ? `${cur.user}@${cur.host} :${cur.port}` : 'NO NODE';
+
+  const pingNode = async (id: string) => {
+    setPingMap((m) => ({ ...m, [id]: '...' }));
+    try {
+      const res = await api.testNode(id);
+      if (res.ok) {
+        setPingMap((m) => ({ ...m, [id]: `${res.latency_ms}ms` }));
+        toast(`SSH OK // ${id.toUpperCase()} (${res.latency_ms}ms)`);
+      } else {
+        setPingMap((m) => ({ ...m, [id]: 'ERR' }));
+        toast(`ERR // ${res.error || 'SSH UNREACHABLE'}`);
+      }
+    } catch {
+      setPingMap((m) => ({ ...m, [id]: 'ERR' }));
+      toast(`ERR // ${id.toUpperCase()} UNREACHABLE`);
+    }
+  };
 
   return (
     <header className="relative surface border-b strong-border h-13 px-4 sm:px-5 py-2.5 flex items-center justify-between shrink-0 z-20">
@@ -90,7 +115,7 @@ export function Header({
               setMenuOpen(false);
             }}
             triggerRef={triggerRef}
-            minWidth={256}
+            minWidth={320}
           >
             {nodes.length === 0 ? (
               <div className="px-3 py-4 text-center mono text-[11px] ink-muted">NO NODES</div>
@@ -99,6 +124,7 @@ export function Header({
                 const active = n.id === currentNodeId;
                 const txt = `${n.user}@${n.host} :${n.port}`;
                 const armed = confirmDel === n.id;
+                const ping = pingMap[n.id];
                 return (
                   <div
                     key={n.id}
@@ -125,33 +151,59 @@ export function Header({
                         {n.id} · {n.key_path}
                       </div>
                     </button>
-                    {active ? (
-                      <span className="accent font-extrabold shrink-0">✓</span>
-                    ) : armed ? (
+
+                    <div className="flex items-center gap-1 shrink-0">
                       <button
                         type="button"
+                        title="Test SSH latency"
                         onClick={(e) => {
                           e.stopPropagation();
-                          setConfirmDel(null);
-                          onRemoveNode(n.id);
+                          pingNode(n.id);
                         }}
-                        className="btn-accent px-1.5 py-0.5 text-[10px] cursor-pointer shrink-0"
+                        className="btn-ghost px-1.5 py-0.5 text-[10px] inline-flex items-center gap-0.5 cursor-pointer"
                       >
-                        DEL?
+                        <Zap size={10} className={ping && ping !== 'ERR' && ping !== '...' ? 'accent' : ''} />
+                        <span>{ping || 'PING'}</span>
                       </button>
-                    ) : (
                       <button
                         type="button"
-                        title="Remove node"
+                        title="Edit node"
                         onClick={(e) => {
                           e.stopPropagation();
-                          setConfirmDel(n.id);
+                          setMenuOpen(false);
+                          onEditNode(n);
                         }}
-                        className="ink-muted hover:ink px-1.5 py-0.5 text-[11px] cursor-pointer shrink-0"
+                        className="btn-ghost p-1 cursor-pointer"
                       >
-                        ×
+                        <Pencil size={11} />
                       </button>
-                    )}
+                      {armed ? (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setConfirmDel(null);
+                            setMenuOpen(false);
+                            onRemoveNode(n.id);
+                          }}
+                          className="btn-accent px-1.5 py-0.5 text-[10px] cursor-pointer"
+                        >
+                          DEL?
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          title="Remove node"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setConfirmDel(n.id);
+                          }}
+                          className="btn-ghost px-1.5 py-0.5 text-[10px] ink-muted hover:ink cursor-pointer"
+                        >
+                          ×
+                        </button>
+                      )}
+                    </div>
                   </div>
                 );
               })
@@ -169,9 +221,18 @@ export function Header({
       </div>
 
       <div className="flex items-center gap-2">
-        <span className="hidden lg:inline-block mono text-[11px] font-semibold ink-muted mr-1">
+        <span className="hidden xl:inline-block mono text-[11px] font-semibold ink-muted mr-1">
           v{version} · {nodes.length} {nodes.length === 1 ? 'NODE' : 'NODES'}
         </span>
+        <button
+          type="button"
+          onClick={onOpenPalette}
+          title="Command Palette (⌘K)"
+          className="btn-ghost px-2.5 py-1 text-[11px] mono tracking-wider uppercase cursor-pointer hidden sm:inline-flex items-center gap-1"
+        >
+          <Command size={11} />
+          <span>K</span>
+        </button>
         <button
           type="button"
           onClick={onOpenAi}

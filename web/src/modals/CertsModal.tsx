@@ -13,10 +13,38 @@ interface CertsModalProps {
 export function CertsModal({ open, nodeId, engine, onClose, toast }: CertsModalProps) {
   const [tab, setTab] = useState<'list' | 'dns'>('list');
   const [provider, setProvider] = useState<'cloudflare' | 'aliyun' | 'dnspod' | 'route53'>('cloudflare');
-  const [apiKey, setApiKey] = useState('');
-  const [apiSec, setApiSec] = useState('');
+  const [dnsStore, setDnsStore] = useState<Record<string, { key: string; sec: string }>>({});
   const [showSec, setShowSec] = useState(false);
   const [certOut, setCertOut] = useState('');
+
+  const apiKey = dnsStore[provider]?.key ?? '';
+  const apiSec = dnsStore[provider]?.sec ?? '';
+
+  useEffect(() => {
+    if (!open) return;
+    api
+      .getState<Record<string, { key: string; sec: string }>>('certs_dns')
+      .then((res) => {
+        if (res.exists && res.value) setDnsStore(res.value);
+      })
+      .catch(() => {});
+  }, [open]);
+
+  const setField = (field: 'key' | 'sec', val: string) => {
+    setDnsStore((prev) => ({
+      ...prev,
+      [provider]: { key: prev[provider]?.key ?? '', sec: prev[provider]?.sec ?? '', [field]: val },
+    }));
+  };
+
+  const saveDns = async () => {
+    try {
+      await api.setState('certs_dns', dnsStore);
+      toast(`DNS API SAVED // ${provider.toUpperCase()}`);
+    } catch {
+      toast('ERR // SAVE FAILED');
+    }
+  };
 
   const scanCerts = async () => {
     if (!nodeId) return;
@@ -104,7 +132,7 @@ export function CertsModal({ open, nodeId, engine, onClose, toast }: CertsModalP
                 <label className="text-[10px] font-bold ink-muted block mb-1">API KEY / TOKEN</label>
                 <input
                   value={apiKey}
-                  onChange={(e) => setApiKey(e.target.value)}
+                  onChange={(e) => setField('key', e.target.value)}
                   placeholder="Enter provider token for DNS-01 wildcard certs"
                   className="w-full px-3 py-2 surface border hairline focus:outline-none focus:border-[var(--accent)]"
                 />
@@ -115,7 +143,7 @@ export function CertsModal({ open, nodeId, engine, onClose, toast }: CertsModalP
                   <input
                     type={showSec ? 'text' : 'password'}
                     value={apiSec}
-                    onChange={(e) => setApiSec(e.target.value)}
+                    onChange={(e) => setField('sec', e.target.value)}
                     className="flex-1 px-3 py-2 surface border hairline focus:outline-none focus:border-[var(--accent)]"
                   />
                   <button
@@ -130,7 +158,7 @@ export function CertsModal({ open, nodeId, engine, onClose, toast }: CertsModalP
               <div className="flex justify-end pt-2 border-t hairline">
                 <button
                   type="button"
-                  onClick={() => toast(`DNS API SAVED // ${provider.toUpperCase()}`)}
+                  onClick={saveDns}
                   className="btn-accent w-28 py-1.5 text-center text-[10px] cursor-pointer"
                 >
                   SAVE
