@@ -122,6 +122,7 @@ export default function App() {
             )}
             {activeTab === 'podman' && (
               <RuntimePage
+                key="podman"
                 runtime="podman"
                 nodeId={currentNodeId}
                 onOpenLogs={(title, fetcher) => setLogModal({ open: true, title, fetcher })}
@@ -130,6 +131,7 @@ export default function App() {
             )}
             {activeTab === 'docker' && (
               <RuntimePage
+                key="docker"
                 runtime="docker"
                 nodeId={currentNodeId}
                 onOpenLogs={(title, fetcher) => setLogModal({ open: true, title, fetcher })}

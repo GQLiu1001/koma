@@ -33,11 +33,23 @@ function detectGuiPort(ports: string): number | null {
   return null;
 }
 
+type RuntimeCacheEntry = {
+  status: 'ready' | 'missing' | 'error';
+  containers: ContainerInfo[];
+  errMsg: string;
+};
+const runtimeCache = new Map<string, RuntimeCacheEntry>();
+
 export function RuntimePage({ runtime, nodeId, onOpenLogs, toast }: RuntimePageProps) {
+  const cacheKey = `${nodeId}:${runtime}`;
+  const cached = nodeId ? runtimeCache.get(cacheKey) : undefined;
+
   const [subTab, setSubTab] = useState<'containers' | 'images' | 'networks' | 'volumes'>('containers');
-  const [status, setStatus] = useState<'idle' | 'loading' | 'ready' | 'missing' | 'error'>('idle');
-  const [errMsg, setErrMsg] = useState('');
-  const [containers, setContainers] = useState<ContainerInfo[]>([]);
+  const [status, setStatus] = useState<'idle' | 'loading' | 'ready' | 'missing' | 'error'>(
+    !nodeId ? 'idle' : cached ? cached.status : 'loading',
+  );
+  const [errMsg, setErrMsg] = useState(cached?.errMsg || '');
+  const [containers, setContainers] = useState<ContainerInfo[]>(cached?.containers || []);
   const [rawTabOut, setRawTabOut] = useState('');
   const [installing, setInstalling] = useState(false);
   const [installLog, setInstallLog] = useState('');
@@ -49,20 +61,33 @@ export function RuntimePage({ runtime, nodeId, onOpenLogs, toast }: RuntimePageP
   const [rPort, setRPort] = useState('127.0.0.1:6379:6379');
   const [rEnv, setREnv] = useState('');
 
-  const loadContainers = async () => {
+  const loadContainers = async (forceSpinner = false) => {
     if (!nodeId) {
       setStatus('idle');
       return;
     }
-    setStatus('loading');
+    const key = `${nodeId}:${runtime}`;
+    const hit = runtimeCache.get(key);
+    if (hit && !forceSpinner) {
+      setStatus(hit.status);
+      setContainers(hit.containers);
+      setErrMsg(hit.errMsg);
+    } else {
+      setStatus('loading');
+    }
     try {
       const list = await api.listContainers(nodeId, runtime);
+      runtimeCache.set(key, { status: 'ready', containers: list, errMsg: '' });
       setContainers(list);
+      setErrMsg('');
       setStatus('ready');
     } catch (e) {
       const msg = String(e);
+      const nextStatus = /not found|no such file/i.test(msg) ? 'missing' : 'error';
+      runtimeCache.set(key, { status: nextStatus, containers: [], errMsg: msg });
       setErrMsg(msg);
-      setStatus(/not found|no such file/i.test(msg) ? 'missing' : 'error');
+      setContainers([]);
+      setStatus(nextStatus);
     }
   };
 
@@ -156,6 +181,23 @@ export function RuntimePage({ runtime, nodeId, onOpenLogs, toast }: RuntimePageP
     );
   }
 
+  if (status === 'idle' || status === 'loading') {
+    return (
+      <section className="page-enter space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-4 border-b-2 strong-border pb-3">
+          <h1 className="text-xl font-extrabold tracking-tight uppercase">{runtime}</h1>
+          <span className="mono text-[11px] font-bold ink-muted inline-flex items-center gap-1.5">
+            <span className="dot-live" />
+            CHECKING
+          </span>
+        </div>
+        <div className="panel-card p-8 max-w-2xl mx-auto mt-4 text-center mono text-xs ink-muted">
+          PROBING {runtime.toUpperCase()} ON {nodeId.toUpperCase()}...
+        </div>
+      </section>
+    );
+  }
+
   if (status === 'missing' || status === 'error') {
     return (
       <section className="page-enter space-y-5">
@@ -176,13 +218,13 @@ export function RuntimePage({ runtime, nodeId, onOpenLogs, toast }: RuntimePageP
               </div>
             </div>
             <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={loadContainers}
-                className="btn-ghost px-3 py-2 text-xs uppercase cursor-pointer"
-              >
-                RETRY
-              </button>
+                <button
+                  type="button"
+                  onClick={() => loadContainers(true)}
+                  className="btn-ghost px-3 py-2 text-xs uppercase cursor-pointer"
+                >
+                  RETRY
+                </button>
               <button
                 type="button"
                 disabled={installing}
@@ -227,7 +269,7 @@ export function RuntimePage({ runtime, nodeId, onOpenLogs, toast }: RuntimePageP
         <div className="flex items-center gap-2 mono text-xs">
           <button
             type="button"
-            onClick={loadContainers}
+            onClick={() => loadContainers(false)}
             className="btn-ghost w-24 py-1.5 text-center text-[11px] uppercase cursor-pointer"
           >
             REFRESH
@@ -304,13 +346,7 @@ export function RuntimePage({ runtime, nodeId, onOpenLogs, toast }: RuntimePageP
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--line)]">
-                {status === 'loading' ? (
-                  <tr>
-                    <td colSpan={5} className="py-8 text-center ink-muted">
-                      LOADING...
-                    </td>
-                  </tr>
-                ) : containers.length === 0 ? (
+                {containers.length === 0 ? (
                   <tr>
                     <td colSpan={5} className="py-8 text-center ink-muted">
                       NO CONTAINERS RUNNING — CLICK + RUN TO LAUNCH ONE
