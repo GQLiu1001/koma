@@ -25,6 +25,7 @@ pub struct AppState {
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(serve_index))
+        .route("/favicon.svg", get(serve_favicon))
         .route("/assets/{*path}", get(serve_asset))
         .route("/api/health", get(api_health))
         .route("/api/nodes", get(api_list_nodes).post(api_upsert_node))
@@ -62,6 +63,17 @@ async fn serve_index() -> Response {
     match WebAssets::get("index.html") {
         Some(content) => Html(String::from_utf8_lossy(content.data.as_ref()).to_string()).into_response(),
         None => (StatusCode::NOT_FOUND, "embedded web/dist/index.html missing").into_response(),
+    }
+}
+
+async fn serve_favicon() -> Response {
+    match WebAssets::get("favicon.svg") {
+        Some(content) => (
+            [(header::CONTENT_TYPE, "image/svg+xml")],
+            content.data.into_owned(),
+        )
+            .into_response(),
+        None => (StatusCode::NOT_FOUND, "favicon missing").into_response(),
     }
 }
 
