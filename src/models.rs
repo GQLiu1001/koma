@@ -174,6 +174,8 @@ pub struct SftpListResp {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SftpReadResp {
     pub path: String,
+    #[serde(default)]
+    pub resolved_path: String,
     pub content: String,
     pub size_bytes: u64,
 }

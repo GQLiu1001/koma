@@ -1,8 +1,8 @@
 import { useRef, useState } from 'react';
 import { ChevronDown, Moon, Pencil, Plus, Search, Shield, Sparkles, Sun, Zap } from 'lucide-react';
 import { api } from '../api/client';
-import { useRunningTasks } from '../api/tasks';
-import type { NodeItem, NodeReachability, TabId } from '../types/koma';
+import { useRunningTasks, type BgTaskState } from '../api/tasks';
+import { nodeHealthKey, type NodeItem, type NodeReachability, type TabId } from '../types/koma';
 import { PortalDropdown } from './PortalDropdown';
 
 interface HeaderProps {
@@ -11,11 +11,12 @@ interface HeaderProps {
   nodes: NodeItem[];
   currentNodeId: string;
   nodeHealth: Record<string, NodeReachability>;
-  onReportNodeHealth: (id: string, state: NodeReachability) => void;
+  onReportNodeHealth: (healthKey: string, state: NodeReachability) => void;
   version: string;
   pendingApprovals: number;
   onSelectNode: (id: string) => void;
   onSelectTab: (tab: TabId) => void;
+  onJumpTask?: (task: BgTaskState) => void;
   onEditNode: (node: NodeItem) => void;
   onRemoveNode: (id: string) => void;
   onOpenAddNode: () => void;
@@ -42,6 +43,7 @@ export function Header({
   pendingApprovals,
   onSelectNode,
   onSelectTab,
+  onJumpTask,
   onEditNode,
   onRemoveNode,
   onOpenAddNode,
@@ -57,24 +59,25 @@ export function Header({
   const runningTasks = useRunningTasks();
   const triggerRef = useRef<HTMLButtonElement>(null);
   const cur = nodes.find((n) => n.id === currentNodeId) || null;
-  const curHealth: NodeReachability | undefined = cur ? nodeHealth[cur.id] : undefined;
+  const curHealth: NodeReachability | undefined = cur ? nodeHealth[nodeHealthKey(cur)] : undefined;
 
-  const pingNode = async (id: string) => {
-    setPingMap((m) => ({ ...m, [id]: '…' }));
+  const pingNode = async (n: NodeItem) => {
+    const hKey = nodeHealthKey(n);
+    setPingMap((m) => ({ ...m, [hKey]: '…' }));
     try {
-      const res = await api.testNode(id);
+      const res = await api.testNode(n.id);
       if (res.ok) {
-        setPingMap((m) => ({ ...m, [id]: `${res.latency_ms}ms` }));
-        onReportNodeHealth(id, 'healthy');
+        setPingMap((m) => ({ ...m, [hKey]: `${res.latency_ms}ms` }));
+        onReportNodeHealth(hKey, 'healthy');
       } else {
-        setPingMap((m) => ({ ...m, [id]: 'Failed' }));
-        onReportNodeHealth(id, 'offline');
-        toast(`SSH unreachable: ${res.error || id}`);
+        setPingMap((m) => ({ ...m, [hKey]: 'Failed' }));
+        onReportNodeHealth(hKey, 'offline');
+        toast(`SSH unreachable: ${res.error || n.id}`);
       }
     } catch {
-      setPingMap((m) => ({ ...m, [id]: 'Failed' }));
-      onReportNodeHealth(id, 'offline');
-      toast(`SSH unreachable: ${id}`);
+      setPingMap((m) => ({ ...m, [hKey]: 'Failed' }));
+      onReportNodeHealth(hKey, 'offline');
+      toast(`SSH unreachable: ${n.id}`);
     }
   };
 
@@ -134,9 +137,10 @@ export function Header({
             ) : (
               nodes.map((n) => {
                 const active = n.id === currentNodeId;
+                const hKey = nodeHealthKey(n);
                 const txt = `${n.user}@${n.host}:${n.port}`;
                 const armed = confirmDel === n.id;
-                const ping = pingMap[n.id];
+                const ping = pingMap[hKey];
                 return (
                   <div
                     key={n.id}
@@ -154,7 +158,7 @@ export function Header({
                       className="flex-1 text-left min-w-0 cursor-pointer"
                     >
                       <div className="flex items-center gap-2">
-                        <span className={`${reachabilityDotClass(nodeHealth[n.id])} shrink-0`} />
+                        <span className={`${reachabilityDotClass(nodeHealth[hKey])} shrink-0`} />
                         <span className="font-semibold truncate" title={n.id}>
                           {n.id}
                         </span>
@@ -173,7 +177,7 @@ export function Header({
                         title="Measure SSH latency"
                         onClick={(e) => {
                           e.stopPropagation();
-                          pingNode(n.id);
+                          pingNode(n);
                         }}
                         className="btn-ghost px-1.5 py-0.5 text-[10px] inline-flex items-center gap-1 cursor-pointer"
                       >
@@ -243,6 +247,10 @@ export function Header({
             type="button"
             onClick={() => {
               const t = runningTasks[0];
+              if (onJumpTask) {
+                onJumpTask(t);
+                return;
+              }
               if (t.nodeId && nodes.some((n) => n.id === t.nodeId)) {
                 onSelectNode(t.nodeId);
               }

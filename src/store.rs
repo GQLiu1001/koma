@@ -341,6 +341,79 @@ impl Store {
         Ok(next_val)
     }
 
+    /// Atomic environment-scoped update inside `ui_state:release_projects` so concurrent releases of
+    /// `production` and `staging` (or concurrent env-var edits) NEVER overwrite each other, and a
+    /// project deleted mid-release is NEVER resurrected (P1-11, P1-12).
+    pub fn patch_release_project_env(
+        &self,
+        proj_id: &str,
+        env_name: &str,
+        project_image: Option<&str>,
+        env_patch: &Value,
+    ) -> Result<(Value, bool)> {
+        let db_key = "ui_state:release_projects";
+        let conn = self.conn.lock().unwrap();
+        let current_raw: Option<String> = conn
+            .query_row("SELECT v FROM settings WHERE k = ?1", params![db_key], |r| r.get(0))
+            .ok();
+        let mut obj = current_raw
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .map(normalize_state_value_to_map)
+            .unwrap_or_default();
+
+        let Some(proj_val) = obj.get_mut(proj_id) else {
+            // Project was deleted while task was in flight -> do NOT resurrect!
+            return Ok((Value::Object(obj), false));
+        };
+
+        if let Some(img) = project_image.filter(|s| !s.trim().is_empty()) {
+            if let Some(p_obj) = proj_val.as_object_mut() {
+                p_obj.insert("image".to_string(), Value::String(img.to_string()));
+            }
+        }
+
+        let mut env_found = false;
+        if let Some(envs_arr) = proj_val.get_mut("envs").and_then(|v| v.as_array_mut()) {
+            for env_item in envs_arr.iter_mut() {
+                if env_item.get("name").and_then(|s| s.as_str()) == Some(env_name) {
+                    if let (Some(target_env), Some(patch_obj)) =
+                        (env_item.as_object_mut(), env_patch.as_object())
+                    {
+                        for (pk, pv) in patch_obj {
+                            if pk == "appendHistory" {
+                                let mut hist = target_env
+                                    .get("history")
+                                    .and_then(|h| h.as_array())
+                                    .cloned()
+                                    .unwrap_or_default();
+                                hist.insert(0, pv.clone());
+                                hist.truncate(6);
+                                target_env.insert("history".to_string(), Value::Array(hist));
+                            } else {
+                                target_env.insert(pk.clone(), pv.clone());
+                            }
+                        }
+                        env_found = true;
+                    }
+                    break;
+                }
+            }
+        }
+
+        if !env_found {
+            return Ok((Value::Object(obj), false));
+        }
+
+        let next_val = Value::Object(obj);
+        let serialized = serde_json::to_string(&next_val)?;
+        conn.execute(
+            "INSERT INTO settings (k, v) VALUES (?1, ?2)
+             ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            params![db_key, serialized],
+        )?;
+        Ok((next_val, true))
+    }
+
     pub fn export_migration_bundle(&self, include_secrets: bool) -> Result<Value> {
         let nodes = self.list_nodes()?;
         let mut states = serde_json::Map::new();
@@ -380,15 +453,33 @@ impl Store {
             .get("secrets_redacted")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+
+        // Snapshot pre-import local node fingerprints so we know if a node ID changed server target (P0-08, P1-22)
+        let mut pre_import_fps = std::collections::HashMap::<String, String>::new();
+        for existing_node in self.list_nodes()? {
+            pre_import_fps.insert(existing_node.id.clone(), existing_node.target_fingerprint());
+        }
+
         let mut imported_nodes = 0usize;
         let mut skipped_nodes = 0usize;
+        let mut conflicting_node_ids = std::collections::HashSet::<String>::new();
+        let mut replaced_different_node_ids = std::collections::HashSet::<String>::new();
+
         if let Some(arr) = bundle.get("nodes").and_then(|v| v.as_array()) {
             for item in arr {
                 if let Ok(n) = serde_json::from_value::<Node>(item.clone()) {
                     if crate::ssh::validate_identifier(&n.id).is_ok() {
-                        if !replace && self.get_node(&n.id)?.is_some() {
-                            skipped_nodes += 1;
-                            continue;
+                        let incoming_fp = n.target_fingerprint();
+                        if let Some(local_fp) = pre_import_fps.get(&n.id) {
+                            if !replace {
+                                skipped_nodes += 1;
+                                if local_fp != &incoming_fp {
+                                    conflicting_node_ids.insert(n.id.clone());
+                                }
+                                continue;
+                            } else if local_fp != &incoming_fp {
+                                replaced_different_node_ids.insert(n.id.clone());
+                            }
                         }
                         self.upsert_node(CreateNodeReq {
                             id: n.id,
@@ -415,7 +506,11 @@ impl Store {
                                 if let Some(existing_raw) = self.get_ui_state(k)? {
                                     if let Ok(existing_val) = serde_json::from_str::<Value>(&existing_raw) {
                                         let existing_map = normalize_state_value_to_map(existing_val);
-                                        preserve_existing_project_secrets(&mut merged, &existing_map);
+                                        preserve_existing_project_secrets(
+                                            &mut merged,
+                                            &existing_map,
+                                            &replaced_different_node_ids,
+                                        );
                                     }
                                 }
                             }
@@ -426,19 +521,84 @@ impl Store {
                                 .and_then(|s| serde_json::from_str::<Value>(&s).ok())
                                 .map(normalize_state_value_to_map)
                                 .unwrap_or_default();
-                            for (sub_k, sub_v) in incoming_map {
-                                local_map.entry(sub_k).or_insert(sub_v);
+                            for (sub_k, mut sub_v) in incoming_map {
+                                if local_map.contains_key(&sub_k) {
+                                    continue;
+                                }
+                                // P1-22: If bundle project targets a node ID whose local server IP differs from the bundle's node IP,
+                                // clear targetNodeId so it never auto-binds to the wrong local server!
+                                if k == "release_projects" {
+                                    if let Some(p_obj) = sub_v.as_object_mut() {
+                                        let t_id = p_obj
+                                            .get("targetNodeId")
+                                            .and_then(|s| s.as_str())
+                                            .unwrap_or("")
+                                            .to_string();
+                                        if !t_id.is_empty() && conflicting_node_ids.contains(&t_id) {
+                                            p_obj.insert("targetNodeId".to_string(), Value::String(String::new()));
+                                        }
+                                    }
+                                }
+                                local_map.insert(sub_k, sub_v);
                             }
                             self.set_ui_state(k, &serde_json::to_string(&Value::Object(local_map))?)?;
                         }
                     }
-                    "guard_alerts" | "guard_backup" | "certs_dns" => {
-                        if secrets_redacted && matches!(k.as_str(), "guard_alerts" | "certs_dns") && !replace {
-                            if self.get_ui_state(k)?.is_some() {
-                                continue;
+                    "guard_alerts" => {
+                        if replace {
+                            let mut to_save = v.clone();
+                            // P1-23: Do not wipe existing local webhook URLs when replacing with a redacted bundle
+                            if secrets_redacted {
+                                let inc_urls_empty = to_save
+                                    .get("urls")
+                                    .and_then(|u| u.as_object())
+                                    .map(|m| m.is_empty())
+                                    .unwrap_or(true);
+                                if inc_urls_empty {
+                                    if let Some(old_raw) = self.get_ui_state(k)? {
+                                        if let Ok(old_val) = serde_json::from_str::<Value>(&old_raw) {
+                                            if let (Some(dst), Some(old_urls)) =
+                                                (to_save.as_object_mut(), old_val.get("urls"))
+                                            {
+                                                dst.insert("urls".to_string(), old_urls.clone());
+                                            }
+                                        }
+                                    }
+                                }
                             }
+                            self.set_ui_state(k, &serde_json::to_string(&to_save)?)?;
+                        } else if !secrets_redacted && self.get_ui_state(k)?.is_none() {
+                            self.set_ui_state(k, &serde_json::to_string(v)?)?;
                         }
-                        if replace || self.get_ui_state(k)?.is_none() {
+                    }
+                    "guard_backup" => {
+                        if replace {
+                            let mut to_save = v.clone();
+                            // P1-23: Preserve existing offsite rclone path if redacted bundle cleared it
+                            if secrets_redacted {
+                                let inc_target = to_save.get("target").and_then(|s| s.as_str()).unwrap_or("local");
+                                let inc_path = to_save.get("path").and_then(|s| s.as_str()).unwrap_or("");
+                                if inc_target != "local" && inc_path.is_empty() {
+                                    if let Some(old_raw) = self.get_ui_state(k)? {
+                                        if let Ok(old_val) = serde_json::from_str::<Value>(&old_raw) {
+                                            if old_val.get("target").and_then(|s| s.as_str()) == Some(inc_target) {
+                                                if let (Some(dst), Some(old_path)) =
+                                                    (to_save.as_object_mut(), old_val.get("path"))
+                                                {
+                                                    dst.insert("path".to_string(), old_path.clone());
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            self.set_ui_state(k, &serde_json::to_string(&to_save)?)?;
+                        } else if self.get_ui_state(k)?.is_none() {
+                            self.set_ui_state(k, &serde_json::to_string(v)?)?;
+                        }
+                    }
+                    "certs_dns" => {
+                        if !secrets_redacted && (replace || self.get_ui_state(k)?.is_none()) {
                             self.set_ui_state(k, &serde_json::to_string(v)?)?;
                         }
                     }
@@ -856,14 +1016,37 @@ fn restore_vars_from_old(inc_env: &mut Value, old_env: &Value) {
     }
 }
 
+fn image_repo_without_tag(img: &str) -> &str {
+    let trimmed = img.trim();
+    let slash = trimmed.rfind('/');
+    let colon = trimmed.rfind(':');
+    match (slash, colon) {
+        (Some(s), Some(c)) if c > s => &trimmed[..c],
+        (None, Some(c)) => &trimmed[..c],
+        _ => trimmed,
+    }
+}
+
 fn preserve_existing_project_secrets(
     incoming: &mut serde_json::Map<String, Value>,
     existing: &serde_json::Map<String, Value>,
+    replaced_different_node_ids: &std::collections::HashSet<String>,
 ) {
     for (proj_id, inc_proj) in incoming.iter_mut() {
         let Some(old_proj) = existing.get(proj_id) else {
             continue;
         };
+        // P0-08: Only restore local secrets if BOTH targetNodeId (and its underlying server IP!) AND image repo match!
+        let inc_node = inc_proj.get("targetNodeId").and_then(|s| s.as_str()).unwrap_or("");
+        let old_node = old_proj.get("targetNodeId").and_then(|s| s.as_str()).unwrap_or("");
+        if inc_node.is_empty() || inc_node != old_node || replaced_different_node_ids.contains(inc_node) {
+            continue;
+        }
+        let inc_repo = image_repo_without_tag(inc_proj.get("image").and_then(|s| s.as_str()).unwrap_or(""));
+        let old_repo = image_repo_without_tag(old_proj.get("image").and_then(|s| s.as_str()).unwrap_or(""));
+        if !inc_repo.is_empty() && !old_repo.is_empty() && inc_repo != old_repo {
+            continue;
+        }
         match (inc_proj.get_mut("envs"), old_proj.get("envs")) {
             (Some(Value::Array(inc_arr)), Some(Value::Array(old_arr))) => {
                 for inc_env in inc_arr.iter_mut() {
@@ -952,6 +1135,8 @@ mod tests {
                 &serde_json::to_string(&json!({
                     "app-a": {
                         "id": "app-a",
+                        "targetNodeId": "edge-1",
+                        "image": "ghcr.io/example/app-a:v1",
                         "envs": [
                             {
                                 "name": "production",
@@ -1025,6 +1210,123 @@ mod tests {
         let merged_val: Value = serde_json::from_str(&merged_raw).unwrap();
         assert!(merged_val.get("app-local").is_some());
         assert!(merged_val.get("app-a").is_some());
+        // P1-22: Because edge-1 pointed to 198.51.100.10 in bundle vs 203.0.113.99 locally, app-a must NOT silently bind to local edge-1!
+        assert_eq!(merged_val["app-a"]["targetNodeId"], "");
+
+        // P0-08: Replace with redacted bundle pointing to a DIFFERENT server must NOT inject local server A secrets into server B!
+        let server_a = Store::open_in_memory().unwrap();
+        server_a
+            .upsert_node(CreateNodeReq {
+                id: "prod".into(),
+                host: "198.51.100.1".into(),
+                port: 22,
+                user: "root".into(),
+                key_path: "~/.ssh/id_ed25519".into(),
+                spec: String::new(),
+                overwrite: false,
+            })
+            .unwrap();
+        server_a
+            .set_ui_state(
+                "release_projects",
+                &serde_json::to_string(&json!({
+                    "api": {
+                        "id": "api",
+                        "targetNodeId": "prod",
+                        "image": "ghcr.io/org/api:v1",
+                        "envs": [{ "name": "production", "vars": [{ "k": "DB_PASS", "v": "server-a-secret", "secret": true }] }]
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        server_a
+            .set_ui_state(
+                "guard_alerts",
+                &serde_json::to_string(&json!({ "urls": { "bark": "https://api.day.app/keepme" }, "rules": { "down": true } }))
+                    .unwrap(),
+            )
+            .unwrap();
+
+        let incoming_from_b = json!({
+            "schema": "koma-bundle-v1",
+            "secrets_redacted": true,
+            "nodes": [{
+                "id": "prod",
+                "host": "203.0.113.222",
+                "port": 22,
+                "user": "root",
+                "key_path": "~/.ssh/id_ed25519",
+                "spec": "",
+                "created_at": "2026-12-27"
+            }],
+            "state": {
+                "release_projects": {
+                    "api": {
+                        "id": "api",
+                        "targetNodeId": "prod",
+                        "image": "ghcr.io/org/api:v2",
+                        "envs": [{ "name": "production", "vars": [{ "k": "DB_PASS", "v": "", "secret": true }] }]
+                    }
+                },
+                "guard_alerts": { "urls": {}, "rules": { "down": false } }
+            }
+        });
+        server_a.import_migration_bundle(&incoming_from_b, true).unwrap();
+        let after_replace: Value =
+            serde_json::from_str(&server_a.get_ui_state("release_projects").unwrap().unwrap()).unwrap();
+        assert_eq!(after_replace["api"]["envs"][0]["vars"][0]["v"], "");
+        // P1-23: Redacted replace preserved existing local alert webhook URLs
+        let alerts_after: Value =
+            serde_json::from_str(&server_a.get_ui_state("guard_alerts").unwrap().unwrap()).unwrap();
+        assert_eq!(alerts_after["urls"]["bark"], "https://api.day.app/keepme");
+    }
+
+    #[test]
+    fn atomic_env_patch_isolates_environments_and_does_not_resurrect_deleted_projects() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .set_ui_state(
+                "release_projects",
+                &serde_json::to_string(&json!({
+                    "shop": {
+                        "id": "shop",
+                        "targetNodeId": "node-1",
+                        "image": "repo/shop:v1",
+                        "envs": [
+                            { "name": "production", "activeSlot": "blue", "vars": [{ "k": "A", "v": "1", "secret": false }] },
+                            { "name": "staging", "activeSlot": null, "vars": [{ "k": "B", "v": "2", "secret": false }] }
+                        ]
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+        let (updated, applied) = store
+            .patch_release_project_env(
+                "shop",
+                "production",
+                Some("repo/shop:v2"),
+                &json!({
+                    "activeSlot": "green",
+                    "deployedImage": "repo/shop:v2",
+                    "appendHistory": { "image": "repo/shop:v2", "slot": "green", "at": "09:30" }
+                }),
+            )
+            .unwrap();
+        assert!(applied);
+        assert_eq!(updated["shop"]["envs"][0]["activeSlot"], "green");
+        assert_eq!(updated["shop"]["envs"][0]["vars"][0]["v"], "1");
+        assert_eq!(updated["shop"]["envs"][1]["vars"][0]["v"], "2");
+
+        // Deleting project then running late env patch must NOT resurrect deleted project (P1-11)
+        store.patch_ui_state_map("release_projects", "shop", None).unwrap();
+        let (after_late, late_applied) = store
+            .patch_release_project_env("shop", "staging", Some("repo/shop:v3"), &json!({ "activeSlot": "blue" }))
+            .unwrap();
+        assert!(!late_applied);
+        assert!(after_late.get("shop").is_none());
     }
 
     #[test]

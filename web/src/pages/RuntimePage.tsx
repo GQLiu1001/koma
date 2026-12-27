@@ -5,7 +5,7 @@ import { clearTask, startStreamingTask, useTask } from '../api/tasks';
 import { Modal } from '../components/Modal';
 import { TermSkeleton } from '../components/TermSkeleton';
 import { ContainerAccessModal, detectManagedKind } from '../modals/ContainerAccessModal';
-import { nodeSignature, type ContainerInfo, type NodeItem } from '../types/koma';
+import { nodeSignature, nodeTargetFingerprint, type ContainerInfo, type NodeItem } from '../types/koma';
 
 interface RuntimePageProps {
   runtime: 'podman' | 'docker';
@@ -312,7 +312,13 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
     if (busyOps[containerLockKey]) return;
     setBusyOps((prev) => ({ ...prev, [containerLockKey]: true, [opKey]: true }));
     try {
-      const res = await api.containerAction(actionNode.id, runtime, name, act);
+      const res = await api.containerAction(
+        actionNode.id,
+        runtime,
+        name,
+        act,
+        nodeTargetFingerprint(actionNode),
+      );
       if (res.exit_code !== 0) {
         toast(`Failed: ${(res.stderr || res.stdout || act).trim().slice(0, 80)}`);
       }
@@ -336,7 +342,7 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
       return;
     }
     try {
-      const { url } = await api.openTunnel(node.id, port, port);
+      const { url } = await api.openTunnel(node.id, port, port, nodeTargetFingerprint(node));
       window.open(url, '_blank');
     } catch (e) {
       toast(`Tunnel failed: ${String(e)}`);
@@ -394,11 +400,12 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
 
   const actComposeFile = async (filePath: string, op: 'up -d' | 'down') => {
     if (!node) return;
-    const dir = filePath.replace(/\/[^/]+$/, '');
+    const dir = filePath.replace(/\/[^/]+$/, '') || '/';
+    const fileName = (filePath.split('/').pop() || 'compose.yaml').replace(/'/g, '');
     const cmd =
       runtime === 'podman'
-        ? `cd '${dir}' && (podman-compose ${op} || podman compose ${op})`
-        : `cd '${dir}' && (docker compose ${op} || docker-compose ${op})`;
+        ? `cd '${dir}' && (podman-compose -f '${fileName}' ${op} || podman compose -f '${fileName}' ${op})`
+        : `cd '${dir}' && (docker compose -f '${fileName}' ${op} || docker-compose -f '${fileName}' ${op})`;
     const res = await api.exec(node.id, cmd);
     if (res.exit_code !== 0) {
       toast(`Failed: ${(res.stderr || res.stdout).trim().slice(0, 70)}`);

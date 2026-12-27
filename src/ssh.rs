@@ -34,16 +34,21 @@ struct TunnelSlot {
 pub struct TunnelManager {
     // key: "{node_id}:{remote_port}"
     active: Mutex<HashMap<String, TunnelSlot>>,
+    // Serializes concurrent tunnel launches so rapid double-clicks or multi-window opens never orphan a child (P1-31)
+    launch_gate: tokio::sync::Mutex<()>,
 }
 
 impl TunnelManager {
     pub fn new() -> Self {
         Self {
             active: Mutex::new(HashMap::new()),
+            launch_gate: tokio::sync::Mutex::new(()),
         }
     }
 
     pub async fn open_tunnel(&self, node: &Node, preferred_local: u16, remote_port: u16) -> Result<String> {
+        verify_ssh_config_alias_target(node)?;
+        let _guard = self.launch_gate.lock().await;
         let key = format!("{}:{}", node.id, remote_port);
         let target_fp = node.target_fingerprint();
 
@@ -117,7 +122,7 @@ impl TunnelManager {
         let scheme = detect_tunnel_scheme(chosen_port, remote_port).await;
 
         let mut map = self.active.lock().unwrap();
-        map.insert(
+        if let Some(mut displaced) = map.insert(
             key,
             TunnelSlot {
                 node_target: target_fp,
@@ -125,7 +130,9 @@ impl TunnelManager {
                 scheme,
                 child,
             },
-        );
+        ) {
+            let _ = displaced.child.start_kill();
+        }
         Ok(format!("{scheme}://127.0.0.1:{chosen_port}"))
     }
 
@@ -253,6 +260,29 @@ fn ssh_config_alias(node: &Node) -> Option<&str> {
     node.spec.strip_prefix("ssh-config:").map(str::trim).filter(|s| !s.is_empty())
 }
 
+/// Ensures an `ssh-config:<alias>` node has not silently drifted in `~/.ssh/config` to a different host/port/user (P1-24).
+pub fn verify_ssh_config_alias_target(node: &Node) -> Result<()> {
+    let Some(alias) = ssh_config_alias(node) else {
+        return Ok(());
+    };
+    let discovered = discover_ssh_config();
+    if let Some(found) = discovered.into_iter().find(|h| h.alias == alias) {
+        if found.host != node.host || found.port != node.port || found.user != node.user {
+            bail!(
+                "~/.ssh/config alias '{}' changed on disk (stored {}@{}:{}, config now points to {}@{}:{}). Update the host in KOMA before connecting.",
+                alias,
+                node.user,
+                node.host,
+                node.port,
+                found.user,
+                found.host,
+                found.port
+            );
+        }
+    }
+    Ok(())
+}
+
 fn ssh_destination(node: &Node) -> String {
     if let Some(alias) = ssh_config_alias(node) {
         alias.to_string()
@@ -262,6 +292,7 @@ fn ssh_destination(node: &Node) -> String {
 }
 
 pub fn ssh_pty_args(node: &Node) -> Result<Vec<String>> {
+    verify_ssh_config_alias_target(node)?;
     let ctl = control_dir().join("%C");
     let mut args = vec![
         "-tt".to_string(),
@@ -305,6 +336,7 @@ fn build_ssh_command(node: &Node) -> Result<Command> {
 }
 
 fn build_ssh_command_opts(node: &Node, multiplex: bool) -> Result<Command> {
+    verify_ssh_config_alias_target(node)?;
     let mut cmd = Command::new("ssh");
     cmd.kill_on_drop(true)
         .arg("-o")
@@ -362,7 +394,12 @@ pub fn build_streaming_ssh_command(node: &Node, remote_cmd: &str) -> Result<Comm
 }
 
 pub async fn exec(node: &Node, remote_cmd: &str) -> Result<SshExecResult> {
-    let timeout = if remote_cmd.contains("apt-get install")
+    let timeout = if remote_cmd.contains("/srv/backups/")
+        || remote_cmd.contains("rclone ")
+        || remote_cmd.contains("tar -czf")
+    {
+        600
+    } else if remote_cmd.contains("apt-get install")
         || remote_cmd.contains("get.docker.com")
         || remote_cmd.contains(" pull ")
         || remote_cmd.contains(" run ")
@@ -591,7 +628,7 @@ fn human_bytes(b: u64) -> String {
 pub async fn read_text_file(node: &Node, remote_path: &str) -> Result<SftpReadResp> {
     let esc = shell_escape(remote_path);
     let check_cmd = format!(
-        "if [ ! -e {esc} ]; then echo 'ERR:NOT_FOUND'; exit 2; fi; if [ -d {esc} ]; then echo 'ERR:IS_DIR'; exit 3; fi; if [ ! -r {esc} ]; then echo 'ERR:NO_READ'; exit 4; fi; wc -c < {esc}"
+        "if [ ! -e {esc} ]; then echo 'ERR:NOT_FOUND'; exit 2; fi; if [ -d {esc} ]; then echo 'ERR:IS_DIR'; exit 3; fi; if [ ! -r {esc} ]; then echo 'ERR:NO_READ'; exit 4; fi; REAL=$(readlink -f {esc} 2>/dev/null || printf '%s' {esc}); printf 'REAL:%s\\nSIZE:%s\\n' \"$REAL\" \"$(wc -c < {esc})\""
     );
     let stat_res = exec(node, &check_cmd).await?;
     if stat_res.exit_code != 0 {
@@ -605,7 +642,17 @@ pub async fn read_text_file(node: &Node, remote_path: &str) -> Result<SftpReadRe
             }
         );
     }
-    let size_bytes: u64 = stat_res.stdout.trim().parse().unwrap_or(0);
+    let mut resolved_path = remote_path.to_string();
+    let mut size_bytes: u64 = 0;
+    for line in stat_res.stdout.lines() {
+        if let Some(rp) = line.strip_prefix("REAL:") {
+            if !rp.trim().is_empty() {
+                resolved_path = rp.trim().to_string();
+            }
+        } else if let Some(sz) = line.strip_prefix("SIZE:") {
+            size_bytes = sz.trim().parse().unwrap_or(0);
+        }
+    }
     if size_bytes > MAX_EDIT_FILE_BYTES {
         bail!(
             "File is {} ({} bytes), exceeding 1 MiB online editor limit — download to edit locally so it is never truncated",
@@ -622,23 +669,38 @@ pub async fn read_text_file(node: &Node, remote_path: &str) -> Result<SftpReadRe
         .map_err(|_| anyhow!("File is not valid UTF-8 — download to edit locally"))?;
     Ok(SftpReadResp {
         path: remote_path.to_string(),
+        resolved_path,
         content,
         size_bytes,
     })
 }
 
-pub async fn upload_file(node: &Node, remote_path: &str, bytes: &[u8]) -> Result<()> {
+pub async fn upload_file(
+    node: &Node,
+    remote_path: &str,
+    bytes: &[u8],
+    expected_resolved: Option<&str>,
+) -> Result<()> {
     use std::process::Stdio;
     use tokio::io::AsyncWriteExt;
 
     let nonce: u32 = rand::thread_rng().r#gen();
     let esc_dest = shell_escape(remote_path);
     let expected_len = bytes.len();
+    let verify_resolved_clause = match expected_resolved.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(exp) => {
+            let esc_exp = shell_escape(exp);
+            format!(
+                "if [ \"$REAL_DEST\" != {esc_exp} ]; then echo \"symlink target changed while editing (expected '$REAL_DEST' == {esc_exp}) — reopen file before saving\" >&2; exit 10; fi; "
+            )
+        }
+        None => String::new(),
+    };
 
-    // Atomic upload: resolve symlinks so editing a symlink updates its target instead of breaking the link,
+    // Atomic upload: resolve symlinks, verify target hasn't switched mid-edit (P1-25),
     // write sibling tmp file, verify exact byte count, preserve permissions & ownership, atomic mv -f.
     let remote_script = format!(
-        "set -e; REAL_DEST={esc_dest}; if [ -L {esc_dest} ]; then REAL_DEST=$(readlink -f {esc_dest} 2>/dev/null || printf '%s' {esc_dest}); fi; TMP_FILE=\"${{REAL_DEST}}.koma.tmp.{nonce}\"; trap 'rm -f \"$TMP_FILE\"' EXIT; cat > \"$TMP_FILE\"; actual=$(wc -c < \"$TMP_FILE\"); if [ \"$actual\" -ne {expected_len} ]; then echo \"size mismatch: $actual vs {expected_len}\" >&2; exit 9; fi; if [ -e \"$REAL_DEST\" ]; then chmod --reference=\"$REAL_DEST\" \"$TMP_FILE\" 2>/dev/null || true; chown --reference=\"$REAL_DEST\" \"$TMP_FILE\" 2>/dev/null || true; fi; mv -f \"$TMP_FILE\" \"$REAL_DEST\"; trap - EXIT"
+        "set -e; REAL_DEST={esc_dest}; if [ -L {esc_dest} ]; then REAL_DEST=$(readlink -f {esc_dest} 2>/dev/null || printf '%s' {esc_dest}); fi; {verify_resolved_clause}TMP_FILE=\"${{REAL_DEST}}.koma.tmp.{nonce}\"; trap 'rm -f \"$TMP_FILE\"' EXIT; cat > \"$TMP_FILE\"; actual=$(wc -c < \"$TMP_FILE\"); if [ \"$actual\" -ne {expected_len} ]; then echo \"size mismatch: $actual vs {expected_len}\" >&2; exit 9; fi; if [ -e \"$REAL_DEST\" ]; then chmod --reference=\"$REAL_DEST\" \"$TMP_FILE\" 2>/dev/null || true; chown --reference=\"$REAL_DEST\" \"$TMP_FILE\" 2>/dev/null || true; fi; mv -f \"$TMP_FILE\" \"$REAL_DEST\"; trap - EXIT"
     );
 
     let mut cmd = build_ssh_command(node)?;
@@ -849,7 +911,7 @@ ss -tulnH 2>/dev/null | awk '{{print $5}}' | sort -u | head -n 20
 echo "---DAEMONS---"
 for u in ssh sshd systemd-journald systemd-timesyncd chrony ufw fail2ban caddy nginx podman docker cron; do
   st=$(systemctl is-active "$u" 2>/dev/null || true)
-  if [ "$st" = "active" ] || [ "$st" = "activating" ]; then echo "$u.service ACTIVE"; fi
+  if [ "$st" = "active" ]; then echo "$u.service ACTIVE"; elif [ "$st" = "activating" ] || [ "$st" = "reloading" ]; then echo "$u.service ACTIVATING"; fi
 done"#
     );
 

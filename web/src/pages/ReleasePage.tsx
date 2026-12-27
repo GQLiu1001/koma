@@ -63,6 +63,7 @@ interface VersionOption {
   timeLabel?: string;
   status: 'ready' | 'building' | 'failed';
   inRegistry: boolean;
+  localOnly?: boolean;
   isLatestBuild?: boolean;
 }
 
@@ -89,6 +90,7 @@ function formatShortTime(iso: string): string {
 interface ReleasePageProps {
   nodes: NodeItem[];
   currentNodeId: string;
+  focusTarget?: { projId: string; envName: string; seq: number } | null;
   onSelectNode?: (id: string) => void;
   toast: (msg: string) => void;
 }
@@ -131,6 +133,38 @@ function allocateNextSlotPortPair(
   }
   return candidate;
 }
+
+function hasResourcePrefixCollision(
+  map: Record<string, ProjectCfg>,
+  projId: string,
+  envName: string,
+  ignoreSamePair = false,
+): boolean {
+  const targetPrefix = `${projId}-${envName}`.toLowerCase();
+  for (const p of Object.values(map)) {
+    for (const e of p.envs) {
+      if (ignoreSamePair && p.id === projId && e.name === envName) continue;
+      if (`${p.id}-${e.name}`.toLowerCase() === targetPrefix) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// Unified reverse-proxy detection used identically by BOTH probeLiveTopology and deployToSlot (P1-08)
+const DETECT_ACTIVE_PROXY_SH = [
+  'PROXY="none"',
+  'CADDY_UP=0; NGINX_UP=0',
+  'systemctl is-active --quiet caddy 2>/dev/null && CADDY_UP=1 || true',
+  'if systemctl is-active --quiet nginx 2>/dev/null && [ -d /etc/nginx/conf.d ]; then NGINX_UP=1; fi',
+  'if [ "$CADDY_UP" -eq 1 ] && [ "$NGINX_UP" -eq 1 ]; then',
+  '  OWNER=$(ss -tlnp 2>/dev/null | awk \'$4 ~ /:(80|443)$/ {print $6}\' | head -n1)',
+  '  case "$OWNER" in *nginx*) PROXY="nginx" ;; *) PROXY="caddy" ;; esac',
+  'elif [ "$CADDY_UP" -eq 1 ]; then PROXY="caddy"',
+  'elif [ "$NGINX_UP" -eq 1 ]; then PROXY="nginx"',
+  'fi',
+].join('\n');
 
 type StageId = 'start' | 'health' | 'switch' | 'drain';
 type StageState = 'idle' | 'running' | 'ok' | 'failed';
@@ -223,7 +257,7 @@ function parsePipelineFromLog(
   return { targetSlot, candidateTag, stages, activities };
 }
 
-export function ReleasePage({ nodes, currentNodeId, onSelectNode, toast }: ReleasePageProps) {
+export function ReleasePage({ nodes, currentNodeId, focusTarget, onSelectNode, toast }: ReleasePageProps) {
   const [projMap, setProjMap] = useState<Record<string, ProjectCfg>>(releaseMapCache ?? {});
   const projects = Object.values(projMap);
   const [projId, setProjId] = useState(projects[0]?.id ?? '');
@@ -265,7 +299,17 @@ export function ReleasePage({ nodes, currentNodeId, onSelectNode, toast }: Relea
     blue: { running: false, image: '', httpCode: 0 },
     green: { running: false, image: '', httpCode: 0 },
   });
-  const liveProbeKeyRef = useRef('');
+  const activeViewProbeKeyRef = useRef('');
+
+  useEffect(() => {
+    if (!focusTarget?.projId) return;
+    if (projMap[focusTarget.projId]) {
+      setProjId(focusTarget.projId);
+      if (focusTarget.envName) {
+        setEnvName(focusTarget.envName);
+      }
+    }
+  }, [focusTarget?.seq]);
 
   const syncProjects = () => {
     api
@@ -328,7 +372,8 @@ export function ReleasePage({ nodes, currentNodeId, onSelectNode, toast }: Relea
     activeDiscoverRef.current = reqKey;
     setLoadingVersions(true);
 
-    const registryTags = new Set<string>();
+    const remoteRegistryTags = new Set<string>();
+    const localNodeTags = new Set<string>();
     const safeRepo = repo.replace(/'/g, '');
 
     const sshPromise = targetNode
@@ -337,16 +382,22 @@ export function ReleasePage({ nodes, currentNodeId, onSelectNode, toast }: Relea
             targetNode.id,
             `[ -f "$HOME/.config/containers/auth.json" ] && export REGISTRY_AUTH_FILE="$HOME/.config/containers/auth.json" || true
 if command -v podman >/dev/null 2>&1; then
-  podman search --list-tags --limit 40 '${safeRepo}' 2>/dev/null | awk 'NR>1 && $2 != "" {print $2}'
-  podman images '${safeRepo}' --format '{{.Tag}}' 2>/dev/null
+  podman search --list-tags --limit 40 '${safeRepo}' 2>/dev/null | awk 'NR>1 && $2 != "" {print "REG:" $2}'
+  podman images '${safeRepo}' --format 'LOC:{{.Tag}}' 2>/dev/null
 elif command -v docker >/dev/null 2>&1; then
-  docker images '${safeRepo}' --format '{{.Tag}}' 2>/dev/null
-fi | grep -v '^<none>$' | sort -u`,
+  docker images '${safeRepo}' --format 'LOC:{{.Tag}}' 2>/dev/null
+fi | grep -v ':<none>$' | sort -u`,
           )
           .then((res) => {
             for (const line of res.stdout.split('\n')) {
               const t = line.trim();
-              if (t && !t.includes(' ')) registryTags.add(t);
+              if (t.startsWith('REG:')) {
+                const tag = t.slice(4).trim();
+                if (tag && !tag.includes(' ')) remoteRegistryTags.add(tag);
+              } else if (t.startsWith('LOC:')) {
+                const tag = t.slice(4).trim();
+                if (tag && !tag.includes(' ')) localNodeTags.add(tag);
+              }
             }
           })
           .catch(() => {})
@@ -416,27 +467,32 @@ fi | grep -v '^<none>$' | sort -u`,
       });
     }
 
-    // 2. Successful CI builds: only mark Latest/confirmed when verified in registry (or explicitly labeled unverified if registry listing is unavailable)
+    // 2. Successful CI builds: only mark Latest/confirmed when verified in remoteRegistryTags
     for (const r of ghRuns.filter((x) => !x.building)) {
-      if (registryTags.size > 0 && !registryTags.has(r.sha7)) continue;
-      if (registryTags.size === 0 && !r.likelyImageWorkflow) continue;
-      const inReg = registryTags.has(r.sha7);
+      if (remoteRegistryTags.size > 0 && !remoteRegistryTags.has(r.sha7)) continue;
+      if (remoteRegistryTags.size === 0 && !r.likelyImageWorkflow) continue;
+      const inReg = remoteRegistryTags.has(r.sha7);
+      const onHost = localNodeTags.has(r.sha7);
       addedTags.add(r.sha7);
       merged.push({
         tag: r.sha7,
         fullImage: `${repo}:${r.sha7}`,
         runNumber: r.runNumber,
-        title: inReg ? r.title : `${r.title} (unverified tag)`,
+        title: inReg ? r.title : onHost ? `${r.title} (cached on host)` : `${r.title} (unverified tag)`,
         branch: r.branch,
         timeLabel: r.timeLabel,
         status: 'ready',
         inRegistry: inReg,
+        localOnly: !inReg && onHost,
       });
     }
 
-    // 3. Any extra immutable tags in the registry or project history
+    // 3. Any extra immutable tags in remote registry, local host cache, or project history (natural version sort: v10 > v9)
     const extraTags = new Set<string>();
-    for (const t of registryTags) {
+    for (const t of remoteRegistryTags) {
+      if (t !== 'latest' && !addedTags.has(t)) extraTags.add(t);
+    }
+    for (const t of localNodeTags) {
       if (t !== 'latest' && !addedTags.has(t)) extraTags.add(t);
     }
     for (const h of curEnv?.history || []) {
@@ -452,27 +508,41 @@ fi | grep -v '^<none>$' | sort -u`,
         extraTags.add(parsed.tag);
       }
     }
-    for (const t of Array.from(extraTags).sort().reverse()) {
+    const sortedExtras = Array.from(extraTags).sort((a, b) =>
+      b.localeCompare(a, undefined, { numeric: true, sensitivity: 'base' }),
+    );
+    for (const t of sortedExtras) {
       addedTags.add(t);
+      const inReg = remoteRegistryTags.has(t);
+      const onHost = localNodeTags.has(t);
       merged.push({
         tag: t,
         fullImage: `${repo}:${t}`,
-        title: 'Registry image tag',
+        title: inReg ? 'Registry image tag' : onHost ? 'Local image on host' : 'Historical release tag',
         status: 'ready',
-        inRegistry: registryTags.has(t),
+        inRegistry: inReg,
+        localOnly: !inReg && onHost,
       });
     }
 
     // 4. Floating :latest fallback option at bottom
-    if (registryTags.has('latest') || splitImageRepoAndTag(curProj.image).tag === 'latest' || merged.length === 0) {
+    if (
+      remoteRegistryTags.has('latest') ||
+      localNodeTags.has('latest') ||
+      splitImageRepoAndTag(curProj.image).tag === 'latest' ||
+      merged.length === 0
+    ) {
       const fallbackTag = splitImageRepoAndTag(curProj.image).tag || 'latest';
       if (!addedTags.has(fallbackTag)) {
+        const inReg = remoteRegistryTags.has(fallbackTag);
+        const onHost = localNodeTags.has(fallbackTag);
         merged.push({
           tag: fallbackTag,
           fullImage: `${repo}:${fallbackTag}`,
-          title: fallbackTag === 'latest' ? 'Floating latest tag in registry' : 'Default configured tag',
+          title: fallbackTag === 'latest' ? 'Floating latest tag' : 'Default configured tag',
           status: 'ready',
-          inRegistry: registryTags.has(fallbackTag),
+          inRegistry: inReg,
+          localOnly: !inReg && onHost,
         });
       }
     }
@@ -524,49 +594,63 @@ fi | grep -v '^<none>$' | sort -u`,
     [releaseLog, releasing, releaseTask?.exitCode],
   );
 
-  const probeLiveTopology = async (silent = false) => {
-    if (!curProj || !curEnv || !targetNode) {
-      setLiveTopo({
-        status: 'unreachable',
-        proxyEngine: 'none',
-        routedPort: null,
-        blue: { running: false, image: '', httpCode: 0 },
-        green: { running: false, image: '', httpCode: 0 },
-      });
+  const currentViewProbeKey =
+    targetNode && curProj && curEnv
+      ? `${targetNode.id}|${curProj.id}|${curEnv.name}|${curEnv.bluePort}|${curEnv.greenPort}`
+      : '';
+  activeViewProbeKeyRef.current = currentViewProbeKey;
+
+  const probeLiveTopology = async (
+    silent = false,
+    projSnap: ProjectCfg | null = curProj,
+    envSnap: EnvCfg | null = curEnv,
+    nodeSnap: NodeItem | null = targetNode,
+  ) => {
+    if (!projSnap || !envSnap || !nodeSnap) {
+      if (!currentViewProbeKey) {
+        setLiveTopo({
+          status: 'unreachable',
+          proxyEngine: 'none',
+          routedPort: null,
+          blue: { running: false, image: '', httpCode: 0 },
+          green: { running: false, image: '', httpCode: 0 },
+        });
+      }
       return;
     }
-    const probeKey = `${targetNode.id}|${curProj.id}|${curEnv.name}|${curEnv.bluePort}|${curEnv.greenPort}`;
-    liveProbeKeyRef.current = probeKey;
-    if (!silent) {
+    const probeKey = `${nodeSnap.id}|${projSnap.id}|${envSnap.name}|${envSnap.bluePort}|${envSnap.greenPort}`;
+    if (!silent && activeViewProbeKeyRef.current === probeKey) {
       setLiveTopo((prev) => ({ ...prev, status: 'probing' }));
     }
 
-    const blueC = `${curProj.id}-${curEnv.name}-blue`;
-    const greenC = `${curProj.id}-${curEnv.name}-green`;
-    const caddyConf = `/etc/caddy/conf.d/koma-${curProj.id}-${curEnv.name}.caddy`;
-    const nginxConf = `/etc/nginx/conf.d/koma-${curProj.id}-${curEnv.name}.conf`;
+    const blueC = `${projSnap.id}-${envSnap.name}-blue`;
+    const greenC = `${projSnap.id}-${envSnap.name}-green`;
+    const caddyConf = `/etc/caddy/conf.d/koma-${projSnap.id}-${envSnap.name}.caddy`;
+    const nginxConf = `/etc/nginx/conf.d/koma-${projSnap.id}-${envSnap.name}.conf`;
 
     const cmd = [
       'RT=$(command -v podman >/dev/null 2>&1 && echo podman || (command -v docker >/dev/null 2>&1 && echo docker || echo ""))',
-      'PROXY="none"; RPORT=""',
-      `if systemctl is-active --quiet caddy 2>/dev/null; then PROXY="caddy"; if [ -f '${caddyConf}' ]; then RPORT=$(grep -Eo '127\\.0\\.0\\.1:[0-9]+' '${caddyConf}' 2>/dev/null | head -n1 | cut -d: -f2); fi`,
-      `elif systemctl is-active --quiet nginx 2>/dev/null; then PROXY="nginx"; if [ -f '${nginxConf}' ]; then RPORT=$(grep -Eo '127\\.0\\.0\\.1:[0-9]+' '${nginxConf}' 2>/dev/null | head -n1 | cut -d: -f2); fi; fi`,
+      DETECT_ACTIVE_PROXY_SH,
+      'RPORT=""',
+      `if [ "$PROXY" = "caddy" ] && [ -f '${caddyConf}' ]; then RPORT=$(grep -Eo '127\\.0\\.0\\.1:[0-9]+' '${caddyConf}' 2>/dev/null | head -n1 | cut -d: -f2);`,
+      `elif [ "$PROXY" = "nginx" ] && [ -f '${nginxConf}' ]; then RPORT=$(grep -Eo '127\\.0\\.0\\.1:[0-9]+' '${nginxConf}' 2>/dev/null | head -n1 | cut -d: -f2); fi`,
       'echo "PROXY:$PROXY:$RPORT"',
       'if [ -n "$RT" ]; then',
       `  B_RUN=$($RT inspect -f '{{.State.Running}}' '${blueC}' 2>/dev/null || echo false)`,
       `  B_IMG=$($RT inspect -f '{{.Config.Image}}' '${blueC}' 2>/dev/null || echo "")`,
-      `  B_CODE="000"; if [ "$B_RUN" = "true" ]; then B_CODE=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:${curEnv.bluePort}/" 2>/dev/null || echo 000); fi`,
+      `  B_CODE="000"; if [ "$B_RUN" = "true" ]; then B_CODE=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:${envSnap.bluePort}/" 2>/dev/null || echo 000); fi`,
       '  echo "BLUE:$B_RUN:$B_CODE:$B_IMG"',
       `  G_RUN=$($RT inspect -f '{{.State.Running}}' '${greenC}' 2>/dev/null || echo false)`,
       `  G_IMG=$($RT inspect -f '{{.Config.Image}}' '${greenC}' 2>/dev/null || echo "")`,
-      `  G_CODE="000"; if [ "$G_RUN" = "true" ]; then G_CODE=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:${curEnv.greenPort}/" 2>/dev/null || echo 000); fi`,
+      `  G_CODE="000"; if [ "$G_RUN" = "true" ]; then G_CODE=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:${envSnap.greenPort}/" 2>/dev/null || echo 000); fi`,
       '  echo "GREEN:$G_RUN:$G_CODE:$G_IMG"',
       'fi',
     ].join('\n');
 
     try {
-      const res = await api.exec(targetNode.id, cmd);
-      if (liveProbeKeyRef.current !== probeKey) return;
+      const res = await api.exec(nodeSnap.id, cmd);
+      // P1-07: Never overwrite another project/env's live topology if user switched views while probe was in flight!
+      if (activeViewProbeKeyRef.current !== probeKey) return;
       if (res.exit_code !== 0) {
         setLiveTopo((prev) => ({ ...prev, status: 'unreachable' }));
         return;
@@ -603,20 +687,24 @@ fi | grep -v '^<none>$' | sort -u`,
         green,
       });
     } catch {
-      if (liveProbeKeyRef.current !== probeKey) return;
+      if (activeViewProbeKeyRef.current !== probeKey) return;
       setLiveTopo((prev) => ({ ...prev, status: 'unreachable' }));
     }
   };
 
   useEffect(() => {
     probeLiveTopology(false);
+  }, [currentViewProbeKey]);
+
+  useEffect(() => {
+    if (releasing || !currentViewProbeKey) return;
     const id = window.setInterval(() => {
-      if (document.visibilityState === 'visible' && !releasing) {
+      if (document.visibilityState === 'visible') {
         probeLiveTopology(true);
       }
     }, 15000);
     return () => window.clearInterval(id);
-  }, [curProj?.id, curEnv?.name, curEnv?.bluePort, curEnv?.greenPort, targetNode?.id]);
+  }, [currentViewProbeKey, releasing]);
 
   const createProject = async () => {
     const clean = newProjId.trim().replace(/[^a-zA-Z0-9_-]/g, '');
@@ -626,6 +714,10 @@ fi | grep -v '^<none>$' | sort -u`,
     }
     if (projMap[clean]) {
       toast(`Project '${clean}' already exists`);
+      return;
+    }
+    if (hasResourcePrefixCollision(projMap, clean, 'production')) {
+      toast(`Project name '${clean}' collides with an existing project-environment container prefix`);
       return;
     }
     const basePort = allocateNextSlotPortPair(projMap, currentNodeId);
@@ -663,10 +755,18 @@ fi | grep -v '^<none>$' | sort -u`,
 
   const createEnv = async () => {
     if (!curProj) return;
-    const clean = newEnvName.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
-    if (!clean) return;
+    const rawTrimmed = newEnvName.trim().toLowerCase();
+    if (!/^[a-z0-9_]+$/.test(rawTrimmed)) {
+      toast('Environment name must use lowercase letters, digits, or underscores (no hyphens)');
+      return;
+    }
+    const clean = rawTrimmed;
     if (curProj.envs.some((e) => e.name === clean)) {
       toast(`Environment '${clean}' already exists`);
+      return;
+    }
+    if (hasResourcePrefixCollision(projMap, curProj.id, clean)) {
+      toast(`'${curProj.id}-${clean}' collides with another project/environment resource name`);
       return;
     }
     const p1 = parseInt(newEnvPort, 10) || allocateNextSlotPortPair(projMap, effectiveNodeId, curProj.envs);
@@ -711,10 +811,10 @@ fi | grep -v '^<none>$' | sort -u`,
     const latestProj = releaseMapCache?.[curProj.id] || curProj;
     const latestEnv = latestProj.envs.find((e) => e.name === curEnv.name) || curEnv;
     const nextVars = [...latestEnv.vars.filter((x) => x.k !== k), { k, v: newVarV, secret: newVarSec }];
-    await saveProject({
-      ...latestProj,
-      envs: latestProj.envs.map((e) => (e.name === curEnv.name ? { ...e, vars: nextVars } : e)),
-    });
+    const res = await api.patchReleaseEnv<Record<string, ProjectCfg>>(curProj.id, curEnv.name, { vars: nextVars });
+    const map = normalizeLoaded(res.value);
+    releaseMapCache = map;
+    setProjMap(map);
     setNewVarK('');
     setNewVarV('');
     setNewVarSec(false);
@@ -723,12 +823,12 @@ fi | grep -v '^<none>$' | sort -u`,
   const removeEnvVar = async (key: string) => {
     if (!curProj || !curEnv) return;
     const latestProj = releaseMapCache?.[curProj.id] || curProj;
-    await saveProject({
-      ...latestProj,
-      envs: latestProj.envs.map((e) =>
-        e.name === curEnv.name ? { ...e, vars: e.vars.filter((v) => v.k !== key) } : e,
-      ),
-    });
+    const latestEnv = latestProj.envs.find((e) => e.name === curEnv.name) || curEnv;
+    const nextVars = latestEnv.vars.filter((v) => v.k !== key);
+    const res = await api.patchReleaseEnv<Record<string, ProjectCfg>>(curProj.id, curEnv.name, { vars: nextVars });
+    const map = normalizeLoaded(res.value);
+    releaseMapCache = map;
+    setProjMap(map);
   };
 
   // Strict 4-stage SSH Blue-Green pipeline (supports both fresh 'release' and zero-pull instant 'rollback')
@@ -738,12 +838,18 @@ fi | grep -v '^<none>$' | sort -u`,
       toast('Connect an SSH host before deploying');
       return;
     }
+    if (!canMutateSlots) {
+      toast('Verify live routing topology first so active traffic is never interrupted');
+      return;
+    }
     const prevSlotImg = targetSlot === 'blue' ? curEnv.blueImage : curEnv.greenImage;
     const isRollback = mode === 'rollback';
     const img = (isRollback ? prevSlotImg || curEnv.deployedImage || curProj.image : releaseTag.trim() || curProj.image).replace(
       /'/g,
       '',
     );
+    const chosenVer = versionList.find((v) => v.fullImage === img);
+    const pullPolicy = chosenVer?.localOnly ? '--pull=missing' : '--pull=always';
     const targetPort = targetSlot === 'blue' ? curEnv.bluePort : curEnv.greenPort;
     const oldSlot = targetSlot === 'blue' ? 'green' : 'blue';
     const newContainer = `${curProj.id}-${curEnv.name}-${targetSlot}`;
@@ -770,7 +876,8 @@ fi | grep -v '^<none>$' | sort -u`,
           `echo "__STAGE__:start:running:$(ts)|Rolling back to standby ${targetSlot} slot (:${targetPort})"`,
           `($RT network inspect koma-net >/dev/null 2>&1 || $RT network create koma-net >/dev/null 2>&1 || true)`,
           `EXISTING_IMG=$($RT inspect -f '{{.Config.Image}}' '${newContainer}' 2>/dev/null || echo "")`,
-          `if [ -n "$EXISTING_IMG" ] && ( [ "$EXISTING_IMG" = '${img}' ] || [ "\${EXISTING_IMG##*/}" = '${shortTag(img)}' ] ); then`,
+          // P1-13: Require exact repo:tag match (or canonical docker.io prefix), NEVER basename-only match!
+          `if [ -n "$EXISTING_IMG" ] && ( [ "$EXISTING_IMG" = '${img}' ] || [ "$EXISTING_IMG" = 'docker.io/library/${img}' ] || [ "$EXISTING_IMG" = 'docker.io/${img}' ] ); then`,
           `  if ! $RT start '${newContainer}'; then echo "__STAGE__:start:failed:$(ts)|Failed to wake standby container"; exit 12; fi`,
           `  echo "__STAGE__:start:ok:$(ts)|Woke verified ${targetSlot} container (${shortTag(img)})"`,
           `else`,
@@ -783,7 +890,7 @@ fi | grep -v '^<none>$' | sort -u`,
           `echo "__STAGE__:start:running:$(ts)|Starting ${shortTag(img)} on ${targetSlot} (:${targetPort})"`,
           `($RT network inspect koma-net >/dev/null 2>&1 || $RT network create koma-net >/dev/null 2>&1 || true)`,
           `$RT rm -f '${newContainer}' >/dev/null 2>&1 || true`,
-          `if ! $RT run -d --pull=always --restart=always --network koma-net --name '${newContainer}' ${envFlags} -p 127.0.0.1:${targetPort}:${curProj.containerPort} '${img}'; then echo "__STAGE__:start:failed:$(ts)|Container launch failed"; exit 12; fi`,
+          `if ! $RT run -d ${pullPolicy} --restart=always --network koma-net --name '${newContainer}' ${envFlags} -p 127.0.0.1:${targetPort}:${curProj.containerPort} '${img}'; then echo "__STAGE__:start:failed:$(ts)|Container launch failed"; exit 12; fi`,
           `echo "__STAGE__:start:ok:$(ts)|${shortTag(img)} container started"`,
         ].join('\n');
 
@@ -797,34 +904,44 @@ fi | grep -v '^<none>$' | sort -u`,
       'ts() { date +%H:%M:%S; }',
       'RT=$(command -v podman >/dev/null 2>&1 && echo podman || (command -v docker >/dev/null 2>&1 && echo docker || echo ""))',
       'if [ -z "$RT" ]; then echo "__STAGE__:start:failed:$(ts)|No container runtime (Podman/Docker) installed"; exit 12; fi',
+      // Pre-flight proxy & live-slot lock BEFORE removing or touching any container (P0-01, P0-02, P1-08)
+      DETECT_ACTIVE_PROXY_SH,
+      'if [ "$PROXY" = "none" ]; then echo "__STAGE__:start:failed:$(ts)|No active host reverse proxy (Caddy or Nginx) running — aborting before touching containers"; exit 11; fi',
+      'CUR_RPORT=""',
+      `if [ "$PROXY" = "caddy" ] && [ -f '${caddyConf}' ]; then CUR_RPORT=$(grep -Eo '127\\.0\\.0\\.1:[0-9]+' '${caddyConf}' 2>/dev/null | head -n1 | cut -d: -f2 || true); fi`,
+      `if [ "$PROXY" = "nginx" ] && [ -f '${nginxConf}' ]; then CUR_RPORT=$(grep -Eo '127\\.0\\.0\\.1:[0-9]+' '${nginxConf}' 2>/dev/null | head -n1 | cut -d: -f2 || true); fi`,
+      `if [ "$CUR_RPORT" = "${targetPort}" ]; then echo "__STAGE__:start:failed:$(ts)|Safety lock: ${targetSlot} (:${targetPort}) is currently serving live traffic — refresh topology"; exit 11; fi`,
       startStepScript,
       `echo "__STAGE__:health:running:$(ts)|GET http://127.0.0.1:${targetPort}/ health probe (expect HTTP 2xx/3xx)..."`,
       'OK=0; LAST_CODE="000"',
       `for i in $(seq 1 45); do sleep 1; if ! $RT inspect -f '{{.State.Running}}' '${newContainer}' 2>/dev/null | grep -qx true; then LAST_CODE="exited"; break; fi; CODE=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 3 "http://127.0.0.1:${targetPort}/" 2>/dev/null || echo 000); LAST_CODE="$CODE"; if [ "$CODE" -ge 200 ] 2>/dev/null && [ "$CODE" -lt 400 ] 2>/dev/null; then OK=1; break; fi; done`,
       `if [ "$OK" -ne 1 ]; then echo "__STAGE__:health:failed:$(ts)|Health check failed on :${targetPort} (HTTP $LAST_CODE)"; $RT logs --tail 100 '${newContainer}' >&2 || true; ${failCleanupCmd}; exit 13; fi`,
       `echo "__STAGE__:health:ok:$(ts)|Health check passed (HTTP $LAST_CODE on 127.0.0.1:${targetPort})"`,
-      `echo "__STAGE__:switch:running:$(ts)|Switching proxy traffic -> ${targetSlot} (:${targetPort})"`,
-      // Strict proxy switch: require an active host reverse proxy, roll back config & remove failed candidate if reload fails!
-      `if systemctl is-active --quiet nginx 2>/dev/null && [ -d /etc/nginx/conf.d ]; then
+      `echo "__STAGE__:switch:running:$(ts)|Switching $PROXY traffic -> ${targetSlot} (:${targetPort})"`,
+      // Strict proxy switch + compiled effective upstream verification (P1-08, P1-09)
+      `if [ "$PROXY" = "nginx" ]; then
          cp -f '${nginxConf}' '${nginxConf}.bak' 2>/dev/null || true
          printf 'server { listen 80; server_name %s; location / { proxy_pass http://127.0.0.1:%d; proxy_set_header Host $host; } }\\n' '${safeDomain}' ${targetPort} > '${nginxConf}'
-         if ! (nginx -t && systemctl reload nginx); then
+         if ! (nginx -t && nginx -T 2>/dev/null | grep -Fq '127.0.0.1:${targetPort}' && systemctl reload nginx); then
            if [ -f '${nginxConf}.bak' ]; then mv -f '${nginxConf}.bak' '${nginxConf}'; else rm -f '${nginxConf}'; fi
            ${failCleanupCmd}
-           echo "__STAGE__:switch:failed:$(ts)|Nginx config validation/reload failed (rolled back)"
+           echo "__STAGE__:switch:failed:$(ts)|Nginx validation, include check, or reload failed (rolled back)"
            exit 14
          fi
-       elif systemctl is-active --quiet caddy 2>/dev/null; then
+         rm -f '${nginxConf}.bak'
+       elif [ "$PROXY" = "caddy" ]; then
          mkdir -p /etc/caddy/conf.d
-         grep -q 'import /etc/caddy/conf.d/\\*.caddy' /etc/caddy/Caddyfile 2>/dev/null || printf '\\nimport /etc/caddy/conf.d/*.caddy\\n' >> /etc/caddy/Caddyfile
+         touch /etc/caddy/Caddyfile
+         grep -qF 'import /etc/caddy/conf.d/*.caddy' /etc/caddy/Caddyfile 2>/dev/null || printf '\\nimport /etc/caddy/conf.d/*.caddy\\n' >> /etc/caddy/Caddyfile
          cp -f '${caddyConf}' '${caddyConf}.bak' 2>/dev/null || true
          printf '%s {\\n    reverse_proxy 127.0.0.1:%d\\n}\\n' '${caddySiteLabel}' ${targetPort} > '${caddyConf}'
-         if ! (caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1 && systemctl reload caddy); then
+         if ! (caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1 && caddy adapt --config /etc/caddy/Caddyfile --adapter caddyfile 2>/dev/null | grep -Fq '127.0.0.1:${targetPort}' && systemctl reload caddy); then
            if [ -f '${caddyConf}.bak' ]; then mv -f '${caddyConf}.bak' '${caddyConf}'; else rm -f '${caddyConf}'; fi
            ${failCleanupCmd}
-           echo "__STAGE__:switch:failed:$(ts)|Caddy reload failed (rolled back)"
+           echo "__STAGE__:switch:failed:$(ts)|Caddy validation, include check, or reload failed (rolled back)"
            exit 14
          fi
+         rm -f '${caddyConf}.bak'
        else
          ${failCleanupCmd}
          echo "__STAGE__:switch:failed:$(ts)|No active host reverse proxy (Caddy or Nginx) running — traffic not switched"
@@ -843,7 +960,8 @@ fi | grep -v '^<none>$' | sort -u`,
     await startStreamingTask({
       key: releaseTaskKey,
       tab: 'release',
-      label: `${isRollback ? 'Rollback' : 'Release'} ${projSnapshot.id}`,
+      context: { projId: projSnapshot.id, envName: envSnapshot.name },
+      label: `${isRollback ? 'Rollback' : 'Release'} ${projSnapshot.id} (${envSnapshot.name})`,
       nodeId: nodeSnapshot.id,
       command: script,
       headerLine: `__META__:slot=${targetSlot}:tag=${img}\n`,
@@ -856,53 +974,50 @@ fi | grep -v '^<none>$' | sort -u`,
             at: stamp,
             kind: isRollback ? 'rollback' : 'release',
           };
-          // Re-read freshest project state so concurrent edits to other environments' vars are never overwritten
-          let freshBase = releaseMapCache?.[projSnapshot.id] || projSnapshot;
-          try {
-            const latestState = await api.getState<unknown>('release_projects');
-            if (latestState.exists && latestState.value) {
-              const latestMap = normalizeLoaded(latestState.value);
-              if (latestMap[projSnapshot.id]) freshBase = latestMap[projSnapshot.id];
-            }
-          } catch {
-            // fallback to in-memory cache
-          }
-          const nextProj: ProjectCfg = {
-            ...freshBase,
-            targetNodeId: nodeSnapshot.id,
-            image: isRollback ? freshBase.image : img,
-            envs: freshBase.envs.map((e) => {
-              if (e.name !== envSnapshot.name) return e;
-              const prevHist = e.history || [];
-              return {
-                ...e,
-                activeSlot: targetSlot,
-                deployedImage: img,
-                blueImage: targetSlot === 'blue' ? img : e.blueImage || (e.activeSlot === 'blue' ? e.deployedImage : undefined),
-                greenImage: targetSlot === 'green' ? img : e.greenImage || (e.activeSlot === 'green' ? e.deployedImage : undefined),
-                history: [nextHistoryItem, ...prevHist].slice(0, 6),
-              };
-            }),
+          const envPatch: Record<string, unknown> = {
+            activeSlot: targetSlot,
+            deployedImage: img,
+            ...(targetSlot === 'blue' ? { blueImage: img } : { greenImage: img }),
+            appendHistory: nextHistoryItem,
           };
-          try {
-            await saveProject(nextProj);
-          } catch {
-            toast('Traffic switched on server, but failed to persist local project record — retrying sync');
-            syncProjects();
+          let persistedOk = false;
+          for (let attempt = 0; attempt < 2; attempt += 1) {
+            try {
+              const patchRes = await api.patchReleaseEnv<Record<string, ProjectCfg>>(
+                projSnapshot.id,
+                envSnapshot.name,
+                envPatch,
+                isRollback ? undefined : img,
+              );
+              const map = normalizeLoaded(patchRes.value);
+              releaseMapCache = map;
+              setProjMap(map);
+              persistedOk = true;
+              break;
+            } catch {
+              if (attempt === 0) await new Promise((r) => setTimeout(r, 600));
+            }
           }
           clearProxyCache();
-          probeLiveTopology(true);
-          toast(`${isRollback ? 'Rolled back to' : 'Live on'} ${targetSlot} (:${targetPort})`);
+          await probeLiveTopology(true, projSnapshot, envSnapshot, nodeSnapshot);
+          if (persistedOk) {
+            toast(`${isRollback ? 'Rolled back to' : 'Live on'} ${targetSlot} (:${targetPort})`);
+          } else {
+            toast(`Traffic switched to ${targetSlot} on server, but local history save failed`);
+          }
         } else {
           setRawLogOpen(true);
-          probeLiveTopology(true);
+          await probeLiveTopology(true, projSnapshot, envSnapshot, nodeSnapshot);
           toast(`${isRollback ? 'Rollback' : 'Release'} aborted — live traffic unchanged`);
         }
       },
     });
   };
 
-  // Determine real-time visual traffic routing state from verified server probe + active release pipeline
+  // Strict state precedence (P0-01, P0-02, Section 七 #2):
+  // 1. In-flight task ONLY while `releasing === true`
+  // 2. Live verified server topology (`liveTopo`)
+  // 3. Never let a finished historical task override `liveTopo` or assume `blue` is safe to delete when routing is unverified!
   const liveRoutedSlot: 'blue' | 'green' | null =
     liveTopo.status === 'verified'
       ? liveTopo.routedPort === curEnv?.bluePort
@@ -913,11 +1028,28 @@ fi | grep -v '^<none>$' | sort -u`,
       : null;
 
   const effectiveLiveSlot: 'blue' | 'green' | null =
-    pipeline.stages.switch === 'ok' && pipeline.targetSlot
+    releasing && pipeline.stages.switch === 'ok' && pipeline.targetSlot
       ? pipeline.targetSlot
       : liveTopo.status === 'verified'
         ? liveRoutedSlot
-        : curEnv?.activeSlot ?? null;
+        : null;
+
+  const isInitialEmptyDeploy =
+    liveTopo.status === 'verified' &&
+    liveTopo.proxyEngine !== 'none' &&
+    liveRoutedSlot === null &&
+    !liveTopo.blue.running &&
+    !liveTopo.green.running;
+
+  const isVerifiedSingleLive =
+    liveTopo.status === 'verified' &&
+    liveTopo.proxyEngine !== 'none' &&
+    (liveRoutedSlot === 'blue' || liveRoutedSlot === 'green');
+
+  const canMutateSlots = Boolean(targetNode && !releasing && (isVerifiedSingleLive || isInitialEmptyDeploy));
+
+  const routingAmbiguous =
+    liveTopo.status === 'verified' && !isVerifiedSingleLive && !isInitialEmptyDeploy;
 
   const proxyDrift =
     liveTopo.status === 'verified' &&
@@ -930,15 +1062,15 @@ fi | grep -v '^<none>$' | sort -u`,
       ? curEnv.blueImage
       : curEnv.greenImage
     : undefined;
-  const canInstantRollback = Boolean(effectiveLiveSlot && standbyPrevImage && !releasing && targetNode);
+  const canInstantRollback = Boolean(canMutateSlots && effectiveLiveSlot && standbyPrevImage);
 
   type SlotVisualState = 'probing' | 'live' | 'degraded' | 'stopped' | 'checking' | 'failed' | 'standby';
 
   const getSlotVisualState = (slot: 'blue' | 'green'): SlotVisualState => {
     const anyFailed = Object.values(pipeline.stages).some((s) => s === 'failed');
     if (pipeline.targetSlot === slot) {
-      if (anyFailed && effectiveLiveSlot !== slot) return 'failed';
       if (releasing && effectiveLiveSlot !== slot) return 'checking';
+      if (!releasing && anyFailed && effectiveLiveSlot !== slot) return 'failed';
     }
     if (liveTopo.status === 'probing' && !releasing) {
       return 'probing';
@@ -949,13 +1081,17 @@ fi | grep -v '^<none>$' | sort -u`,
     const slotProbe = slot === 'blue' ? liveTopo.blue : liveTopo.green;
     const isRoutedHere = effectiveLiveSlot === slot;
     if (isRoutedHere) {
-      if (!slotProbe.running && !(pipeline.stages.switch === 'ok' && pipeline.targetSlot === slot)) {
+      if (!slotProbe.running && !releasing) {
         return 'stopped';
       }
       if (slotProbe.running && (slotProbe.httpCode < 200 || slotProbe.httpCode >= 400)) {
         return 'degraded';
       }
       return 'live';
+    }
+    // If routing is unverified (e.g. external proxy) yet a slot container is running, show its health honestly instead of pretending it's idle standby
+    if (liveRoutedSlot === null && slotProbe.running) {
+      return slotProbe.httpCode >= 200 && slotProbe.httpCode < 400 ? 'degraded' : 'stopped';
     }
     return 'standby';
   };
@@ -1343,13 +1479,24 @@ fi | grep -v '^<none>$' | sort -u`,
                     </button>
                     <button
                       type="button"
-                      disabled={releasing || !targetNode}
+                      disabled={!canMutateSlots}
                       onClick={() => deployToSlot(nextCandidateSlot, 'release')}
+                      title={
+                        !targetNode
+                          ? 'Connect an SSH host first'
+                          : liveTopo.status === 'probing'
+                            ? 'Verifying live topology on server…'
+                            : routingAmbiguous
+                              ? 'Live routing cannot be verified — resolve proxy state before deploying'
+                              : undefined
+                      }
                       className="btn-accent h-9 px-4 text-xs inline-flex items-center cursor-pointer disabled:opacity-45"
                     >
                       {releasing
                         ? `Running · ${releaseTask?.elapsedSec ?? 0}s`
-                        : `Release to ${nextCandidateSlot === 'blue' ? 'Blue' : 'Green'}`}
+                        : liveTopo.status === 'probing'
+                          ? 'Verifying…'
+                          : `Release to ${nextCandidateSlot === 'blue' ? 'Blue' : 'Green'}`}
                     </button>
                   </div>
                 </div>
@@ -1385,15 +1532,28 @@ fi | grep -v '^<none>$' | sort -u`,
             </div>
           )}
 
-          {proxyDrift && (
+          {(proxyDrift || routingAmbiguous) && (
             <div className="panel-card px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs border-[var(--accent)] bg-accent-soft">
               <span>
-                Live reverse proxy drift detected on <b className="mono">{targetNode?.id}</b>:{' '}
-                {liveTopo.proxyEngine === 'none'
-                  ? 'neither Caddy nor Nginx is currently active.'
-                  : liveRoutedSlot
-                    ? `${liveTopo.proxyEngine} is routing to ${liveRoutedSlot} (:${liveTopo.routedPort}), while last recorded slot was ${curEnv.activeSlot}.`
-                    : `${liveTopo.proxyEngine} has no active route file for ${curEnv.domain}.`}
+                {liveTopo.proxyEngine === 'none' ? (
+                  <>
+                    No active host reverse proxy (Caddy or Nginx) detected on <b className="mono">{targetNode?.id}</b>.
+                    Start Caddy or Nginx before running Blue-Green traffic switches.
+                  </>
+                ) : routingAmbiguous ? (
+                  <>
+                    Routing unverified on <b className="mono">{targetNode?.id}</b>: running container(s) detected,
+                    but {liveTopo.proxyEngine} has no matching upstream route for <b className="mono">{curEnv.domain}</b>.
+                    Destructive slot replacement is locked to protect active containers.
+                  </>
+                ) : (
+                  <>
+                    Live reverse proxy drift detected on <b className="mono">{targetNode?.id}</b>:{' '}
+                    {liveRoutedSlot
+                      ? `${liveTopo.proxyEngine} is routing to ${liveRoutedSlot} (:${liveTopo.routedPort}), while last recorded slot was ${curEnv.activeSlot}.`
+                      : `${liveTopo.proxyEngine} has no active route file for ${curEnv.domain}.`}
+                  </>
+                )}
               </span>
               <button
                 type="button"
@@ -1572,7 +1732,7 @@ fi | grep -v '^<none>$' | sort -u`,
                     const st = getSlotVisualState(slot);
                     const liveProbe = slot === 'blue' ? liveTopo.blue : liveTopo.green;
                     const slotImg =
-                      pipeline.targetSlot === slot && pipeline.candidateTag
+                      releasing && pipeline.targetSlot === slot && pipeline.candidateTag
                         ? pipeline.candidateTag
                         : liveProbe.image ||
                           (slot === 'blue' ? curEnv.blueImage : curEnv.greenImage) ||
@@ -1605,7 +1765,9 @@ fi | grep -v '^<none>$' | sort -u`,
                           : st === 'checking'
                             ? 'Checking…'
                             : st === 'degraded'
-                              ? `Unhealthy (HTTP ${liveProbe.httpCode || 'ERR'})`
+                              ? liveRoutedSlot === null && liveProbe.running
+                                ? 'Running · Route Unknown'
+                                : `Unhealthy (HTTP ${liveProbe.httpCode || 'ERR'})`
                               : st === 'stopped'
                                 ? 'Container Stopped'
                                 : st === 'failed'
@@ -1658,7 +1820,7 @@ fi | grep -v '^<none>$' | sort -u`,
                           {statusText}
                         </text>
 
-                        {st === 'standby' && !releasing && targetNode && (() => {
+                        {st === 'standby' && canMutateSlots && (() => {
                           const hasSavedSlotBuild = Boolean(
                             slot === 'blue' ? curEnv.blueImage : curEnv.greenImage,
                           );

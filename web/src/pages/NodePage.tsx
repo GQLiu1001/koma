@@ -3,7 +3,9 @@ import { Lock, ChevronRight, Pause, Play, RefreshCw } from 'lucide-react';
 import { api } from '../api/client';
 import type { GuardTab } from '../modals/GuardModal';
 import {
+  nodeHealthKey,
   nodeSignature,
+  nodeTargetFingerprint,
   type DaemonRow,
   type NodeItem,
   type NodeReachability,
@@ -26,6 +28,7 @@ type MetricKey = 'cpu' | 'memory' | 'network' | 'disk';
 
 interface TelemetrySample {
   id: number;
+  tsMs: number;
   timeLabel: string;
   cpu: number;
   cpuUsr: number;
@@ -188,7 +191,7 @@ export function NodePage({
   const [samples, setSamples] = useState<TelemetrySample[]>(initial?.samples ?? []);
   const [activeMetric, setActiveMetric] = useState<MetricKey>('cpu');
   const [hoverSampleId, setHoverSampleId] = useState<number | null>(null);
-  const [pinnedSampleId, setPinnedSampleId] = useState<number | null>(null);
+  const [pinnedSample, setPinnedSample] = useState<TelemetrySample | null>(null);
   const [expandedPid, setExpandedPid] = useState<string | null>(null);
   const [live, setLive] = useState(true);
   const [busyDaemon, setBusyDaemon] = useState<string | null>(null);
@@ -199,7 +202,7 @@ export function NodePage({
     setTel(initial?.tel ?? null);
     setSamples(initial?.samples ?? []);
     setHoverSampleId(null);
-    setPinnedSampleId(null);
+    setPinnedSample(null);
     setExpandedPid(null);
     setArmedRestartDaemon(null);
   }
@@ -215,7 +218,9 @@ export function NodePage({
 
   const poll = async (silent = false) => {
     if (!node || inFlightRef.current) return;
-    const reqNodeId = node.id;
+    const reqNode = node;
+    const reqNodeId = reqNode.id;
+    const reqHealthKey = nodeHealthKey(reqNode);
     const reqSig = sig;
     inFlightRef.current = true;
     try {
@@ -224,7 +229,7 @@ export function NodePage({
       if (activeSigRef.current !== reqSig) return;
       failStreakRef.current = 0;
       setTel(t);
-      onReportNodeHealth?.(reqNodeId, t.live ? 'healthy' : 'offline');
+      onReportNodeHealth?.(reqHealthKey, t.live ? 'healthy' : 'offline');
       if (t.live) {
         const memPct = t.mem_total_mb ? Math.round((t.mem_used_mb / t.mem_total_mb) * 100) : 0;
         let rx = 0;
@@ -240,6 +245,7 @@ export function NodePage({
 
         const snap: TelemetrySample = {
           id: nextSampleSeq++,
+          tsMs: now,
           timeLabel: nowTimeLabel(),
           cpu: Math.round(t.cpu_pct * 10) / 10,
           cpuUsr: t.cpu_usr,
@@ -268,14 +274,22 @@ export function NodePage({
           nodeCache.set(reqSig, { tel: t, samples: next, lastNet: nextLastNet });
           return next;
         });
+      } else {
+        // P1-01: Always persist offline telemetry into nodeCache so revisiting NodePage never restores stale healthy state
+        const prevCache = nodeCache.get(reqSig);
+        nodeCache.set(reqSig, {
+          tel: t,
+          samples: prevCache?.samples ?? [],
+          lastNet: prevCache?.lastNet ?? null,
+        });
       }
     } catch (err) {
       if (activeSigRef.current !== reqSig) return;
       failStreakRef.current += 1;
       if (!silent || failStreakRef.current >= 2) {
-        onReportNodeHealth?.(reqNodeId, 'offline');
-        setTel((prev) =>
-          prev
+        onReportNodeHealth?.(reqHealthKey, 'offline');
+        setTel((prev) => {
+          const offlineTel: NodeTelemetry = prev
             ? { ...prev, live: false, error: `Telemetry request failed (${String(err)})` }
             : {
                 node_id: reqNodeId,
@@ -304,8 +318,15 @@ export function NodePage({
                 ports: [],
                 daemons: [],
                 error: String(err),
-              },
-        );
+              };
+          const prevCache = nodeCache.get(reqSig);
+          nodeCache.set(reqSig, {
+            tel: offlineTel,
+            samples: prevCache?.samples ?? [],
+            lastNet: prevCache?.lastNet ?? null,
+          });
+          return offlineTel;
+        });
       }
       if (!silent) toast('Telemetry refresh failed');
     } finally {
@@ -317,7 +338,7 @@ export function NodePage({
     inFlightRef.current = false;
     failStreakRef.current = 0;
     setHoverSampleId(null);
-    setPinnedSampleId(null);
+    setPinnedSample(null);
     setExpandedPid(null);
     setArmedRestartDaemon(null);
     if (!node) {
@@ -331,7 +352,7 @@ export function NodePage({
       setTel(cached.tel);
       setSamples(cached.samples);
       lastNetRef.current = cached.lastNet;
-      onReportNodeHealth?.(node.id, cached.tel.live ? 'healthy' : 'offline');
+      onReportNodeHealth?.(nodeHealthKey(node), cached.tel.live ? 'healthy' : 'offline');
       poll(true);
     } else {
       setTel(null);
@@ -363,7 +384,7 @@ export function NodePage({
         mode === 'reload'
           ? `if [ "$(systemctl show -p CanReload --value '${clean}' 2>/dev/null)" = "yes" ]; then systemctl reload '${clean}' && echo "ACTION:Reloaded"; else echo "ERR_NO_RELOAD" >&2; exit 3; fi`
           : `systemctl restart '${clean}' && echo "ACTION:Restarted"`;
-      const res = await api.exec(node.id, cmd);
+      const res = await api.exec(node.id, cmd, nodeTargetFingerprint(node));
       if (res.exit_code === 0) {
         toast(`${mode === 'reload' ? 'Reloaded' : 'Restarted'} ${unit}`);
       } else if (res.stderr.includes('ERR_NO_RELOAD')) {
@@ -383,14 +404,18 @@ export function NodePage({
     return [...nulls, ...samples];
   }, [samples]);
 
-  const activePinnedSample = useMemo(
-    () => (pinnedSampleId !== null ? samples.find((s) => s.id === pinnedSampleId) ?? null : null),
-    [samples, pinnedSampleId],
-  );
+  // P2-01: Hold full TelemetrySample snapshot in pinnedSample so historical lock never expires when 60 samples scroll past!
+  const activePinnedSample = pinnedSample;
   const activeHoverSample = useMemo(
     () => (hoverSampleId !== null ? samples.find((s) => s.id === hoverSampleId) ?? null : null),
     [samples, hoverSampleId],
   );
+  const windowDurationSec = useMemo(() => {
+    if (samples.length >= 2) {
+      return Math.max(3, Math.round((samples[samples.length - 1].tsMs - samples[0].tsMs) / 1000));
+    }
+    return samples.length === 1 ? 3 : 0;
+  }, [samples]);
 
   const inspectedSample: TelemetrySample | null =
     activeHoverSample ?? activePinnedSample ?? samples[samples.length - 1] ?? null;
@@ -655,7 +680,7 @@ export function NodePage({
               {activePinnedSample && !activeHoverSample ? (
                 <button
                   type="button"
-                  onClick={() => setPinnedSampleId(null)}
+                  onClick={() => setPinnedSample(null)}
                   title="Click to unlock timestamp and return to live stream"
                   className="px-2 py-0.5 rounded bg-accent-soft font-semibold tabular-nums inline-flex items-center gap-1.5 cursor-pointer"
                 >
@@ -667,7 +692,9 @@ export function NodePage({
                   Preview · {activeHoverSample.timeLabel} (click to pin)
                 </span>
               ) : (
-                <span className="tabular-nums">{samples.length * 3}s window</span>
+                <span className="tabular-nums">
+                  {windowDurationSec > 0 ? `${windowDurationSec}s window` : 'Live stream'}
+                </span>
               )}
             </div>
           </div>
@@ -757,7 +784,7 @@ export function NodePage({
                         }}
                         onClick={() => {
                           if (!slotSample) return;
-                          setPinnedSampleId((prev) => (prev === slotSample.id ? null : slotSample.id));
+                          setPinnedSample((prev) => (prev?.id === slotSample.id ? null : slotSample));
                         }}
                       />
                     </g>
@@ -861,20 +888,23 @@ export function NodePage({
               )}
             </div>
             <span className="mono text-[11px] ink-muted">
-              {tel?.live ? `${inspectedSample?.procCount ?? tel.proc_count} total` : ''}
+              {tel?.live
+                ? `Top ${displayedProcs.length} · ${inspectedSample?.procCount ?? tel.proc_count} total`
+                : ''}
             </span>
           </div>
 
-          <div className="divide-y divide-[var(--line)] text-xs">
-            <div className="px-4 py-2 grid grid-cols-12 gap-2 text-[11px] font-medium ink-muted surface-alt">
+          <div className="text-xs">
+            <div className="px-4 py-2 grid grid-cols-12 gap-2 text-[11px] font-medium ink-muted surface-alt border-b hairline">
               <div className="col-span-4">Process</div>
               <div className="col-span-2 mono">PID</div>
               <div className="col-span-4">CPU ↓</div>
               <div className="col-span-2 text-right">Memory</div>
             </div>
 
-            {isLoading ? (
-              skelRows.map((i) => (
+            <div className="divide-y divide-[var(--line)] max-h-[364px] overflow-y-auto">
+              {isLoading ? (
+                skelRows.map((i) => (
                 <div key={i} className="px-4 py-2.5 grid grid-cols-12 gap-2 items-center">
                   <div className="col-span-4">
                     <span className="skel h-3.5 w-28" />
@@ -976,6 +1006,7 @@ export function NodePage({
                 );
               })
             )}
+            </div>
           </div>
         </div>
 
@@ -1053,7 +1084,11 @@ export function NodePage({
                   return (
                     <div key={d.name} className="py-2 flex items-center justify-between gap-2 group">
                       <div className="flex items-center gap-2 min-w-0">
-                        <span className="dot-healthy shrink-0" />
+                        <span
+                          className={`${
+                            d.status === 'ACTIVATING' ? 'dot-warn' : 'dot-healthy'
+                          } shrink-0`}
+                        />
                         <span className="mono text-[11px] font-medium truncate" title={d.name}>
                           {d.name.replace(/\.service$/, '')}
                         </span>

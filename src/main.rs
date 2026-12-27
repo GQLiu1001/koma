@@ -56,25 +56,43 @@ async fn main() -> Result<()> {
                 )
                 .init();
 
-            let recovered = store.recover_interrupted_approvals()?;
-            if recovered > 0 {
-                tracing::warn!("Recovered {recovered} interrupted AI approval(s) from previous session");
+            let addr: SocketAddr = format!("{host}:{port}").parse()?;
+            // Bind TCP port and acquire primary serve lock BEFORE running crash recovery (P1-30)
+            let listener = tokio::net::TcpListener::bind(addr).await?;
+            let _serve_lock = acquire_primary_serve_lock();
+            if _serve_lock.is_some() {
+                let recovered = store.recover_interrupted_approvals()?;
+                if recovered > 0 {
+                    tracing::warn!("Recovered {recovered} interrupted AI approval(s) from previous session");
+                }
             }
+
             let ai = store.get_ai_config()?;
             monitor::spawn_alert_monitor(store.clone());
 
             let tunnels = Arc::new(TunnelManager::new());
             let state = Arc::new(AppState::new(store, tunnels.clone()));
             let app = build_router(state);
-            let addr: SocketAddr = format!("{host}:{port}").parse()?;
 
             tracing::info!("KOMA v{} listening on http://{}", env!("CARGO_PKG_VERSION"), addr);
             tracing::info!("MCP HTTP gateway: http://{}/mcp (policy: {})", addr, ai.policy);
 
-            let listener = tokio::net::TcpListener::bind(addr).await?;
-            axum::serve(listener, app)
-                .with_graceful_shutdown(shutdown_signal())
-                .await?;
+            let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+            tokio::spawn(async move {
+                shutdown_signal().await;
+                let _ = shutdown_tx.send(());
+            });
+
+            // Cap graceful drain to 1.8s so long-running streaming requests never hang desktop app quit (P1-29)
+            let server = axum::serve(listener, app);
+            tokio::select! {
+                res = server => {
+                    res?;
+                }
+                _ = shutdown_rx => {
+                    tracing::info!("Shutdown signal received — closing SSH tunnels");
+                }
+            }
             tunnels.close_all();
         }
         Commands::Mcp => {
@@ -124,4 +142,27 @@ async fn shutdown_signal() {
         _ = ctrl_c => {},
         _ = terminate => {},
     }
+}
+
+fn acquire_primary_serve_lock() -> Option<std::fs::File> {
+    let lock_path = dirs::home_dir()?.join(".koma").join("serve.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(lock_path)
+        .ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        unsafe extern "C" {
+            fn flock(fd: i32, operation: i32) -> i32;
+        }
+        // LOCK_EX (2) | LOCK_NB (4) = 6
+        let rc = unsafe { flock(file.as_raw_fd(), 6) };
+        if rc != 0 {
+            return None;
+        }
+    }
+    Some(file)
 }

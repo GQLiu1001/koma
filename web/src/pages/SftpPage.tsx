@@ -45,16 +45,19 @@ export function SftpPage({ node, toast }: SftpPageProps) {
   const [armedDelKey, setArmedDelKey] = useState<string | null>(null);
 
   const [editFile, setEditFile] = useState<{
+    opNode: NodeItem;
     nodeId: string;
     nodeSig: string;
     nodeTarget: string;
     nodeLabel: string;
     path: string;
+    resolvedPath?: string;
     content: string;
     loading?: boolean;
   } | null>(null);
   const [createModal, setCreateModal] = useState<{
     kind: 'file' | 'dir';
+    opNode: NodeItem;
     nodeId: string;
     nodeSig: string;
     nodeTarget: string;
@@ -64,6 +67,7 @@ export function SftpPage({ node, toast }: SftpPageProps) {
   const [newName, setNewName] = useState('');
   const [renameTarget, setRenameTarget] = useState<{
     name: string;
+    opNode: NodeItem;
     nodeId: string;
     nodeSig: string;
     nodeTarget: string;
@@ -85,10 +89,12 @@ export function SftpPage({ node, toast }: SftpPageProps) {
   const joinPath = (base: string, name: string) =>
     base === '/' ? `/${name}` : `${base.replace(/\/$/, '')}/${name}`;
 
-  const loadDir = async (dir = cwd, silent = false) => {
-    if (!node) return;
-    const reqSig = sig;
-    const reqNodeId = node.id;
+  const loadDir = async (dir = cwd, silent = false, targetNode: NodeItem | null = node) => {
+    if (!targetNode) return;
+    const reqSig = nodeSignature(targetNode);
+    // P0-09: Guard BEFORE mutating cwd/pathInput/entries so late post-mutation reloads from Host A never overwrite Host B!
+    if (activeSigRef.current !== reqSig) return;
+    const reqNodeId = targetNode.id;
     const reqId = ++reqIdRef.current;
 
     const clean = dir.replace(/\/+/g, '/').replace(/\/$/, '') || '/';
@@ -164,6 +170,7 @@ export function SftpPage({ node, toast }: SftpPageProps) {
     const full = joinPath(cwd, name);
     const label = `${reqNode.id} (${reqTarget})`;
     setEditFile({
+      opNode: reqNode,
       nodeId: reqNode.id,
       nodeSig: reqSig,
       nodeTarget: reqTarget,
@@ -178,11 +185,13 @@ export function SftpPage({ node, toast }: SftpPageProps) {
       setEditFile((cur) =>
         cur && cur.nodeSig === reqSig && cur.path === full
           ? {
+              opNode: reqNode,
               nodeId: reqNode.id,
               nodeSig: reqSig,
               nodeTarget: reqTarget,
               nodeLabel: label,
               path: res.path,
+              resolvedPath: res.resolved_path || res.path,
               content: res.content,
               loading: false,
             }
@@ -203,12 +212,21 @@ export function SftpPage({ node, toast }: SftpPageProps) {
     }
     setSavingFile(true);
     const blob = new File([editFile.content], 'edit', { type: 'text/plain' });
+    const savedOpNode = editFile.opNode;
+    const savedDir = editFile.path.replace(/\/[^/]+$/, '') || '/';
     try {
-      await api.uploadFile(editFile.nodeId, editFile.path, blob, editFile.nodeTarget);
+      await api.uploadFile(
+        editFile.nodeId,
+        editFile.path,
+        blob,
+        editFile.nodeTarget,
+        editFile.resolvedPath,
+      );
       toast(`SAVED // ${editFile.nodeId}:${editFile.path}`);
-      const savedForCurrent = editFile.nodeSig === sig;
       setEditFile(null);
-      if (savedForCurrent) loadDir(cwd, true);
+      if (activeSigRef.current === editFile.nodeSig) {
+        loadDir(savedDir, true, savedOpNode);
+      }
     } catch (e) {
       toast(`ERR // ${String(e)}`);
     } finally {
@@ -218,9 +236,10 @@ export function SftpPage({ node, toast }: SftpPageProps) {
 
   const uploadFiles = async (files: FileList | File[]) => {
     if (!node || !files.length) return;
-    const targetNodeId = node.id;
+    const opNode = node;
+    const targetNodeId = opNode.id;
     const targetSig = sig;
-    const targetFp = nodeTargetFingerprint(node);
+    const targetFp = nodeTargetFingerprint(opNode);
     const targetCwd = cwd;
     setUploading(true);
     let ok = 0;
@@ -232,7 +251,7 @@ export function SftpPage({ node, toast }: SftpPageProps) {
       }
       toast(`UPLOADED ${ok} FILE(S) → ${targetNodeId}:${targetCwd}`);
       if (activeSigRef.current === targetSig) {
-        await loadDir(targetCwd, true);
+        await loadDir(targetCwd, true, opNode);
       }
     } catch (e) {
       toast(`ERR // UPLOAD FAILED: ${String(e)}`);
@@ -257,6 +276,7 @@ export function SftpPage({ node, toast }: SftpPageProps) {
       setCreateModal(null);
       return;
     }
+    const opNode = createModal.opNode;
     const full = joinPath(createModal.cwd, clean);
     const cmd = createModal.kind === 'dir' ? `mkdir -p ${shellQuote(full)}` : `touch ${shellQuote(full)}`;
     const res = await api.exec(createModal.nodeId, cmd, createModal.nodeTarget);
@@ -264,7 +284,7 @@ export function SftpPage({ node, toast }: SftpPageProps) {
     const targetCwd = createModal.cwd;
     setCreateModal(null);
     setNewName('');
-    loadDir(targetCwd, true);
+    loadDir(targetCwd, true, opNode);
   };
 
   const handleRename = async () => {
@@ -278,28 +298,31 @@ export function SftpPage({ node, toast }: SftpPageProps) {
       setRenameTarget(null);
       return;
     }
+    const opNode = renameTarget.opNode;
     const src = joinPath(renameTarget.cwd, renameTarget.name);
     const dst = joinPath(renameTarget.cwd, clean);
     const res = await api.exec(renameTarget.nodeId, `mv -- ${shellQuote(src)} ${shellQuote(dst)}`, renameTarget.nodeTarget);
     toast(res.exit_code === 0 ? `RENAMED // ${clean}` : `ERR // ${res.stderr.trim() || 'FAILED'}`);
     const targetCwd = renameTarget.cwd;
     setRenameTarget(null);
-    loadDir(targetCwd, true);
+    loadDir(targetCwd, true, opNode);
   };
 
   const handleDelete = async (entry: SftpEntry) => {
     if (!node) return;
-    const delKey = `${sig}:${cwd}:${entry.name}`;
+    const opNode = node;
+    const opCwd = cwd;
+    const delKey = `${sig}:${opCwd}:${entry.name}`;
     if (armedDelKey !== delKey) {
       setArmedDelKey(delKey);
       window.setTimeout(() => setArmedDelKey((cur) => (cur === delKey ? null : cur)), 3200);
       return;
     }
     setArmedDelKey(null);
-    const full = joinPath(cwd, entry.name);
-    const res = await api.exec(node.id, `rm -rf -- ${shellQuote(full)}`, nodeTargetFingerprint(node));
+    const full = joinPath(opCwd, entry.name);
+    const res = await api.exec(opNode.id, `rm -rf -- ${shellQuote(full)}`, nodeTargetFingerprint(opNode));
     toast(res.exit_code === 0 ? `DELETED // ${entry.name}` : `ERR // ${res.stderr.trim() || 'FAILED'}`);
-    loadDir(cwd, true);
+    loadDir(opCwd, true, opNode);
   };
 
   const segments = cwd.split('/').filter(Boolean);
@@ -413,6 +436,7 @@ export function SftpPage({ node, toast }: SftpPageProps) {
               setNewName('');
               setCreateModal({
                 kind: 'file',
+                opNode: node,
                 nodeId: node.id,
                 nodeSig: sig,
                 nodeTarget: fp,
@@ -433,6 +457,7 @@ export function SftpPage({ node, toast }: SftpPageProps) {
               setNewName('');
               setCreateModal({
                 kind: 'dir',
+                opNode: node,
                 nodeId: node.id,
                 nodeSig: sig,
                 nodeTarget: fp,
@@ -573,7 +598,11 @@ export function SftpPage({ node, toast }: SftpPageProps) {
                               EDIT
                             </button>
                             <a
-                              href={api.downloadUrl(nodeId, joinPath(cwd, e.name))}
+                              href={api.downloadUrl(
+                                nodeId,
+                                joinPath(cwd, e.name),
+                                node ? nodeTargetFingerprint(node) : undefined,
+                              )}
                               download={e.name}
                               title="Download file"
                               className="btn-ghost w-7 py-0.5 inline-flex items-center justify-center cursor-pointer"
@@ -589,6 +618,7 @@ export function SftpPage({ node, toast }: SftpPageProps) {
                             const fp = nodeTargetFingerprint(node);
                             setRenameTarget({
                               name: e.name,
+                              opNode: node,
                               nodeId: node.id,
                               nodeSig: sig,
                               nodeTarget: fp,

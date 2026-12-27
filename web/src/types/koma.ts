@@ -32,6 +32,11 @@ export function nodeTargetFingerprint(n: NodeItem | null | undefined): string {
   return `${n.user}@${n.host}:${n.port}`;
 }
 
+export function nodeHealthKey(n: NodeItem | null | undefined): string {
+  if (!n) return '';
+  return `${n.id}|${n.user}@${n.host}:${n.port}`;
+}
+
 export interface SshConfigHost {
   alias: string;
   host: string;
@@ -118,6 +123,7 @@ export interface SftpListResp {
 
 export interface SftpReadResp {
   path: string;
+  resolved_path?: string;
   content: string;
   size_bytes: number;
 }

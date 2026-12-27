@@ -84,19 +84,27 @@ export function DeployPage({ node, onSwitchTab, toast }: DeployPageProps) {
   const [mem, setMem] = useState(PRESETS[0].mem);
   const [mount, setMount] = useState(PRESETS[0].mount);
   const [cmd, setCmd] = useState(PRESETS[0].cmd);
-  const [existingContainers, setExistingContainers] = useState<string[]>([]);
+  const [existingByRt, setExistingByRt] = useState<{ podman: string[]; docker: string[] }>({
+    podman: [],
+    docker: [],
+  });
   const [armedReplaceKey, setArmedReplaceKey] = useState<string | null>(null);
   const deployTaskKey = `deploy:${sig}`;
   const deployTask = useTask(deployTaskKey);
-  const [lastVerifyStatus, setLastVerifyStatus] = useState<'Idle' | 'Live' | 'Exited' | 'Failed'>('Idle');
+  const [verifyStatusBySig, setVerifyStatusBySig] = useState<
+    Record<string, 'Idle' | 'Live' | 'Exited' | 'Failed'>
+  >({});
+  const lastVerifyStatus = verifyStatusBySig[sig] ?? 'Idle';
   const status = deployTask?.running ? 'Running' : lastVerifyStatus;
   const log = deployTask?.log || '$ ready';
+  const activeSigRef = { current: sig };
 
   useEffect(() => {
+    activeSigRef.current = sig;
     setArmedReplaceKey(null);
     if (!node) {
       setDetectedRuntimes(null);
-      setExistingContainers([]);
+      setExistingByRt({ podman: [], docker: [] });
       return;
     }
     const reqSig = sig;
@@ -109,9 +117,10 @@ export function DeployPage({ node, onSwitchTab, toast }: DeployPageProps) {
     api
       .exec(
         node.id,
-        'echo "P:$(command -v podman >/dev/null 2>&1 && echo 1 || echo 0) D:$(command -v docker >/dev/null 2>&1 && echo 1 || echo 0)"; (podman ps -a --format "C:{{.Names}}" 2>/dev/null || docker ps -a --format "C:{{.Names}}" 2>/dev/null || true)',
+        'echo "P:$(command -v podman >/dev/null 2>&1 && echo 1 || echo 0) D:$(command -v docker >/dev/null 2>&1 && echo 1 || echo 0)"; (podman ps -a --format "PC:{{.Names}}" 2>/dev/null || true); (docker ps -a --format "DC:{{.Names}}" 2>/dev/null || true)',
       )
       .then((res) => {
+        if (activeSigRef.current !== reqSig) return;
         const podman = res.stdout.includes('P:1');
         const docker = res.stdout.includes('D:1');
         const info = { podman, docker };
@@ -119,12 +128,18 @@ export function DeployPage({ node, onSwitchTab, toast }: DeployPageProps) {
         setDetectedRuntimes(info);
         if (!podman && docker) setRuntime('docker');
         else if (podman) setRuntime('podman');
-        const names = res.stdout
-          .split('\n')
-          .filter((l) => l.startsWith('C:'))
-          .map((l) => l.slice(2).trim())
-          .filter(Boolean);
-        setExistingContainers(names);
+        const pNames: string[] = [];
+        const dNames: string[] = [];
+        for (const line of res.stdout.split('\n')) {
+          if (line.startsWith('PC:')) {
+            const n = line.slice(3).trim();
+            if (n) pNames.push(n);
+          } else if (line.startsWith('DC:')) {
+            const n = line.slice(3).trim();
+            if (n) dNames.push(n);
+          }
+        }
+        setExistingByRt({ podman: pNames, docker: dNames });
       })
       .catch(() => {});
   }, [sig]);
@@ -147,6 +162,7 @@ export function DeployPage({ node, onSwitchTab, toast }: DeployPageProps) {
   const mountFlag = mount.trim() ? ` -v '${mount.trim().replace(/'/g, '')}'` : '';
   const runCmdBody = `${runtime} run -d --restart=always --network koma-net --name ${cleanName} -m ${mem || '512m'}${mountFlag} -p 127.0.0.1:${portPair} '${safeImage}'${cmd.trim() ? ` ${cmd.trim()}` : ''}`;
   const fullCmd = `(${runtime} image inspect '${safeImage}' >/dev/null 2>&1 || ${runtime} pull '${safeImage}') && (${runtime} network inspect koma-net >/dev/null 2>&1 || ${runtime} network create koma-net >/dev/null 2>&1 || true) && ${runCmdBody}`;
+  const existingContainers = existingByRt[runtime];
   const willReplaceExisting = existingContainers.includes(cleanName);
   const replaceConfirmKey = `${sig}:${runtime}:${cleanName}`;
 
@@ -162,49 +178,64 @@ export function DeployPage({ node, onSwitchTab, toast }: DeployPageProps) {
     }
     setArmedReplaceKey(null);
     const targetNode = node;
+    const reqSig = sig;
+    const reqRt = runtime;
     const hostDir = mount.trim().split(':')[0];
     const prep = hostDir && hostDir.startsWith('/') ? `mkdir -p '${hostDir.replace(/'/g, '')}'` : 'true';
-    const prevBak = `${cleanName}-koma-prev`;
+    const nonce = Math.random().toString(36).slice(2, 8);
+    const prevBak = `${cleanName}-koma-prev-${nonce}`;
 
-    // Pull image BEFORE stopping existing container, and automatically roll back to previous container if new instance fails!
+    // Pull image BEFORE stopping existing container, guard against backup name collision (P0-05),
+    // and observe startup health for 8 seconds before removing backup (P1-16)!
     const verifyScript = [
       'set -e',
       prep,
-      `(${runtime} network inspect koma-net >/dev/null 2>&1 || ${runtime} network create koma-net >/dev/null 2>&1 || true)`,
+      `(${reqRt} network inspect koma-net >/dev/null 2>&1 || ${reqRt} network create koma-net >/dev/null 2>&1 || true)`,
       `echo "Verifying / pulling image ${safeImage}..."`,
-      `${runtime} image inspect '${safeImage}' >/dev/null 2>&1 || ${runtime} pull '${safeImage}'`,
+      `${reqRt} image inspect '${safeImage}' >/dev/null 2>&1 || ${reqRt} pull '${safeImage}'`,
       `HAD_PREV=0`,
-      `if ${runtime} container inspect '${cleanName}' >/dev/null 2>&1; then`,
+      `PREV_UP=0`,
+      `if ${reqRt} container inspect '${cleanName}' >/dev/null 2>&1; then`,
+      `  if ${reqRt} container inspect '${prevBak}' >/dev/null 2>&1; then echo "Backup name collision: ${prevBak}" >&2; exit 14; fi`,
       `  HAD_PREV=1`,
-      `  ${runtime} rm -f '${prevBak}' >/dev/null 2>&1 || true`,
-      `  ${runtime} stop '${cleanName}' >/dev/null 2>&1 || true`,
-      `  ${runtime} rename '${cleanName}' '${prevBak}'`,
+      `  if [ "$(${reqRt} inspect -f '{{.State.Running}}' '${cleanName}' 2>/dev/null)" = "true" ]; then PREV_UP=1; fi`,
+      `  ${reqRt} stop '${cleanName}' >/dev/null 2>&1 || true`,
+      `  ${reqRt} rename '${cleanName}' '${prevBak}'`,
       `fi`,
       `if ! ${runCmdBody}; then`,
       `  if [ "$HAD_PREV" -eq 1 ]; then`,
       `    echo "Launch failed — restoring previous '${cleanName}' container..."`,
-      `    ${runtime} rm -f '${cleanName}' >/dev/null 2>&1 || true`,
-      `    ${runtime} rename '${prevBak}' '${cleanName}' && ${runtime} start '${cleanName}' || true`,
+      `    ${reqRt} rm -f '${cleanName}' >/dev/null 2>&1 || true`,
+      `    ${reqRt} rename '${prevBak}' '${cleanName}' >/dev/null 2>&1 || true`,
+      `    if [ "$PREV_UP" -eq 1 ]; then ${reqRt} start '${cleanName}' >/dev/null 2>&1 || true; fi`,
       `  fi`,
       `  exit 15`,
       `fi`,
-      'sleep 1.5',
-      `STATE=$(${runtime} inspect -f '{{.State.Running}} {{.State.ExitCode}}' '${cleanName}' 2>&1 || echo "false 1")`,
+      `SURVIVED=1`,
+      `STATE="false 1"`,
+      `for _w in 1 2 3 4 5 6 7 8; do`,
+      `  sleep 1`,
+      `  STATE=$(${reqRt} inspect -f '{{.State.Running}} {{.State.ExitCode}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' '${cleanName}' 2>&1 || echo "false 1 none")`,
+      `  case "$STATE" in`,
+      `    "true "*" unhealthy"|"false "*)`,
+      `      SURVIVED=0`,
+      `      break`,
+      `      ;;`,
+      `  esac`,
+      `done`,
       'echo "INSPECT:$STATE"',
-      `${runtime} logs --tail 80 '${cleanName}' 2>&1 || true`,
-      'case "$STATE" in',
-      '  true*)',
-      `    if [ "$HAD_PREV" -eq 1 ]; then ${runtime} rm -f '${prevBak}' >/dev/null 2>&1 || true; fi`,
-      '    ;;',
-      '  *)',
-      `    if [ "$HAD_PREV" -eq 1 ]; then`,
-      `      echo "New container exited immediately — restoring previous '${cleanName}' container..."`,
-      `      ${runtime} rm -f '${cleanName}' >/dev/null 2>&1 || true`,
-      `      ${runtime} rename '${prevBak}' '${cleanName}' && ${runtime} start '${cleanName}' || true`,
-      `    fi`,
-      '    exit 16',
-      '    ;;',
-      'esac',
+      `${reqRt} logs --tail 80 '${cleanName}' 2>&1 || true`,
+      'if [ "$SURVIVED" -eq 1 ]; then',
+      `  if [ "$HAD_PREV" -eq 1 ]; then ${reqRt} rm -f '${prevBak}' >/dev/null 2>&1 || true; fi`,
+      'else',
+      `  if [ "$HAD_PREV" -eq 1 ]; then`,
+      `    echo "New container exited or became unhealthy during 8s startup window — restoring previous '${cleanName}' container..."`,
+      `    ${reqRt} rm -f '${cleanName}' >/dev/null 2>&1 || true`,
+      `    ${reqRt} rename '${prevBak}' '${cleanName}' >/dev/null 2>&1 || true`,
+      `    if [ "$PREV_UP" -eq 1 ]; then ${reqRt} start '${cleanName}' >/dev/null 2>&1 || true; fi`,
+      `  fi`,
+      '  exit 16',
+      'fi',
     ].join('\n');
 
     await startStreamingTask({
@@ -213,21 +244,27 @@ export function DeployPage({ node, onSwitchTab, toast }: DeployPageProps) {
       label: `Deploy ${cleanName} · ${targetNode.id}`,
       nodeId: targetNode.id,
       command: verifyScript,
-      headerLine: `$ ${fullCmd}\nStreaming deploy & container health verification on ${targetNode.id}…\n\n`,
+      headerLine: `$ ${fullCmd}\nStreaming deploy & 8s container health verification on ${targetNode.id}…\n\n`,
       onFinish: (res) => {
         if (res.exit_code !== 0) {
-          setLastVerifyStatus(res.exit_code === 16 ? 'Exited' : 'Failed');
+          setVerifyStatusBySig((prev) => ({
+            ...prev,
+            [reqSig]: res.exit_code === 16 ? 'Exited' : 'Failed',
+          }));
           toast(
             willReplaceExisting
-              ? `Deploy failed — previous '${cleanName}' container preserved`
+              ? `Deploy failed — previous '${cleanName}' container preserved on ${targetNode.id}`
               : 'Deploy command failed',
           );
         } else if (res.output.includes('INSPECT:true ')) {
-          setLastVerifyStatus('Live');
-          setExistingContainers((prev) => (prev.includes(cleanName) ? prev : [...prev, cleanName]));
+          setVerifyStatusBySig((prev) => ({ ...prev, [reqSig]: 'Live' }));
+          setExistingByRt((prev) => ({
+            ...prev,
+            [reqRt]: prev[reqRt].includes(cleanName) ? prev[reqRt] : [...prev[reqRt], cleanName],
+          }));
           toast(`${cleanName} is running on ${targetNode.id}`);
         } else {
-          setLastVerifyStatus('Exited');
+          setVerifyStatusBySig((prev) => ({ ...prev, [reqSig]: 'Exited' }));
           toast(`${cleanName} exited after start — check logs`);
         }
       },

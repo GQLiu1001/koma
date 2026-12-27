@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ChevronRight, RefreshCw } from 'lucide-react';
 import { api } from '../api/client';
 import { TermSkeleton } from '../components/TermSkeleton';
-import { nodeSignature, type NodeItem } from '../types/koma';
+import { nodeSignature, nodeTargetFingerprint, type NodeItem } from '../types/koma';
 
 interface ServiceRow {
   unit: string;
@@ -142,7 +142,7 @@ export function ServicesPage({ node, onOpenLogs, toast }: ServicesPageProps) {
     const key = `${sig}:${unit}:${op}`;
     setBusyKey(key);
     try {
-      const res = await api.exec(node.id, `systemctl ${op} '${clean}'`);
+      const res = await api.exec(node.id, `systemctl ${op} '${clean}'`, nodeTargetFingerprint(node));
       if (res.exit_code !== 0) {
         toast(`Failed: ${res.stderr.trim() || `${op} ${unit}`}`);
       }
@@ -156,9 +156,11 @@ export function ServicesPage({ node, onOpenLogs, toast }: ServicesPageProps) {
   };
 
   const q = query.trim().toLowerCase();
+  const isUnitRunningOrTransitioning = (active: string) =>
+    active === 'active' || active === 'activating' || active === 'reloading';
   const filtered = units.filter((u) => {
-    if (filter === 'active' && u.active !== 'active') return false;
-    if (filter === 'inactive' && u.active === 'active') return false;
+    if (filter === 'active' && !isUnitRunningOrTransitioning(u.active)) return false;
+    if (filter === 'inactive' && isUnitRunningOrTransitioning(u.active)) return false;
     if (!q) return true;
     return u.unit.toLowerCase().includes(q) || u.desc.toLowerCase().includes(q);
   });
@@ -169,6 +171,9 @@ export function ServicesPage({ node, onOpenLogs, toast }: ServicesPageProps) {
 
   const renderRow = (u: ServiceRow) => {
     const running = u.active === 'active';
+    const transitioning =
+      u.active === 'activating' || u.active === 'reloading' || u.active === 'deactivating';
+    const canStop = running || u.active === 'activating' || u.active === 'reloading';
     const failed = u.active === 'failed';
     const clean = u.unit.replace(/[^a-zA-Z0-9._@-]/g, '');
     const expanded = expandedUnit === u.unit;
@@ -189,7 +194,13 @@ export function ServicesPage({ node, onOpenLogs, toast }: ServicesPageProps) {
             />
             <span
               className={`${
-                failed ? 'dot-danger' : running ? 'dot-healthy' : 'dot-off'
+                failed
+                  ? 'dot-danger'
+                  : transitioning
+                    ? 'dot-warn'
+                    : running
+                      ? 'dot-healthy'
+                      : 'dot-off'
               } shrink-0`}
             />
             <span className="mono text-xs font-semibold truncate" title={u.unit}>
@@ -241,13 +252,13 @@ export function ServicesPage({ node, onOpenLogs, toast }: ServicesPageProps) {
               </button>
               <button
                 type="button"
-                disabled={busyKey === `${sig}:${u.unit}:${running ? 'stop' : 'start'}`}
-                onClick={() => act(u.unit, running ? 'stop' : 'start')}
+                disabled={busyKey === `${sig}:${u.unit}:${canStop ? 'stop' : 'start'}`}
+                onClick={() => act(u.unit, canStop ? 'stop' : 'start')}
                 className="btn-ghost px-2 py-0.5 text-[11px] cursor-pointer disabled:opacity-50"
               >
-                {busyKey === `${sig}:${u.unit}:${running ? 'stop' : 'start'}`
+                {busyKey === `${sig}:${u.unit}:${canStop ? 'stop' : 'start'}`
                   ? '…'
-                  : running
+                  : canStop
                     ? 'Stop'
                     : 'Start'}
               </button>

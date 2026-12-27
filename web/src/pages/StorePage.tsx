@@ -3,7 +3,7 @@ import { api } from '../api/client';
 import { clearTask, startStreamingTask, useTask } from '../api/tasks';
 import { Modal } from '../components/Modal';
 import { clearRuntimeCache } from './RuntimePage';
-import { nodeSignature, type NodeItem } from '../types/koma';
+import { nodeSignature, nodeTargetFingerprint, type NodeItem } from '../types/koma';
 
 interface Recipe {
   id: string;
@@ -45,6 +45,44 @@ EOF`;
 function wrapContainerCmd(rt: string, inner: string): string {
   const mirrorPrep = rt === 'podman' ? `${PODMAN_MIRROR_SETUP}\n` : '';
   return `${mirrorPrep}(${rt} network inspect koma-net >/dev/null 2>&1 || ${rt} network create koma-net >/dev/null 2>&1 || true) && ${inner}`;
+}
+
+function buildStoreContainerCmd(
+  rt: string,
+  cName: string,
+  dataDir: string,
+  runBodyAfterName: string,
+  reinst: boolean,
+): string {
+  const runCmd = `${rt} run -d --restart=always --label koma.store=1 --network koma-net --name ${cName} ${runBodyAfterName}`;
+  const cleanCred = `rm -f /var/lib/koma/creds/*-${cName}.pass 2>/dev/null || true`;
+  if (!reinst) {
+    return wrapContainerCmd(rt, `mkdir -p ${dataDir} && ${runCmd} && ${cleanCred}`);
+  }
+  const safeSwap = [
+    `mkdir -p ${dataDir}`,
+    `BAK="${cName}-koma-bak-$$"`,
+    `HAD_PREV=0`,
+    `PREV_UP=0`,
+    `if ${rt} container inspect ${cName} >/dev/null 2>&1; then`,
+    `  HAD_PREV=1`,
+    `  if [ "$(${rt} inspect -f '{{.State.Running}}' ${cName} 2>/dev/null)" = "true" ]; then PREV_UP=1; fi`,
+    `  ${rt} stop ${cName} >/dev/null 2>&1 || true`,
+    `  ${rt} rename ${cName} "$BAK"`,
+    `fi`,
+    `if ${runCmd}; then`,
+    `  if [ "$HAD_PREV" -eq 1 ]; then ${rt} rm -f "$BAK" >/dev/null 2>&1 || true; fi`,
+    `  ${cleanCred}`,
+    `else`,
+    `  ${rt} rm -f ${cName} >/dev/null 2>&1 || true`,
+    `  if [ "$HAD_PREV" -eq 1 ]; then`,
+    `    ${rt} rename "$BAK" ${cName} >/dev/null 2>&1 || true`,
+    `    if [ "$PREV_UP" -eq 1 ]; then ${rt} start ${cName} >/dev/null 2>&1 || true; fi`,
+    `  fi`,
+    `  exit 19`,
+    `fi`,
+  ].join('\n');
+  return wrapContainerCmd(rt, `(\n${safeSwap}\n)`);
 }
 
 const RECIPES: Recipe[] = [
@@ -89,9 +127,12 @@ const RECIPES: Recipe[] = [
     containerName: 'mysql8',
     checkCmd: (rt) => `${rt} ps -a --format "{{.Names}}" 2>/dev/null | grep -qx mysql8`,
     buildCmd: (rt, pw, reinst) =>
-      wrapContainerCmd(
+      buildStoreContainerCmd(
         rt,
-        `mkdir -p /srv/data/mysql8 && ${reinst ? `${rt} rm -f mysql8 2>/dev/null || true && ` : ''}${rt} run -d --restart=always --network koma-net --name mysql8 -v /srv/data/mysql8:/var/lib/mysql -p 127.0.0.1:3306:3306 -e 'MYSQL_ROOT_PASSWORD=${sanitizePassword(pw)}' mysql:8.0`,
+        'mysql8',
+        '/srv/data/mysql8',
+        `-v /srv/data/mysql8:/var/lib/mysql -p 127.0.0.1:3306:3306 -e 'MYSQL_ROOT_PASSWORD=${sanitizePassword(pw)}' mysql:8.0`,
+        reinst,
       ),
   },
   {
@@ -104,9 +145,12 @@ const RECIPES: Recipe[] = [
     containerName: 'pg17',
     checkCmd: (rt) => `${rt} ps -a --format "{{.Names}}" 2>/dev/null | grep -qx pg17`,
     buildCmd: (rt, pw, reinst) =>
-      wrapContainerCmd(
+      buildStoreContainerCmd(
         rt,
-        `mkdir -p /srv/data/pg17 && ${reinst ? `${rt} rm -f pg17 2>/dev/null || true && ` : ''}${rt} run -d --restart=always --network koma-net --name pg17 -v /srv/data/pg17:/var/lib/postgresql/data -p 127.0.0.1:5432:5432 -e 'POSTGRES_PASSWORD=${sanitizePassword(pw)}' pgvector/pgvector:pg17`,
+        'pg17',
+        '/srv/data/pg17',
+        `-v /srv/data/pg17:/var/lib/postgresql/data -p 127.0.0.1:5432:5432 -e 'POSTGRES_PASSWORD=${sanitizePassword(pw)}' pgvector/pgvector:pg17`,
+        reinst,
       ),
   },
   {
@@ -119,9 +163,12 @@ const RECIPES: Recipe[] = [
     containerName: 'redis7',
     checkCmd: (rt) => `${rt} ps -a --format "{{.Names}}" 2>/dev/null | grep -qx redis7`,
     buildCmd: (rt, pw, reinst) =>
-      wrapContainerCmd(
+      buildStoreContainerCmd(
         rt,
-        `mkdir -p /srv/data/redis7 && ${reinst ? `${rt} rm -f redis7 2>/dev/null || true && ` : ''}${rt} run -d --restart=always --network koma-net --name redis7 -v /srv/data/redis7:/data -p 127.0.0.1:6379:6379 redis:7.4-alpine --appendonly yes --requirepass '${sanitizePassword(pw)}'`,
+        'redis7',
+        '/srv/data/redis7',
+        `-v /srv/data/redis7:/data -p 127.0.0.1:6379:6379 redis:7.4-alpine --appendonly yes --requirepass '${sanitizePassword(pw)}'`,
+        reinst,
       ),
   },
   {
@@ -134,9 +181,12 @@ const RECIPES: Recipe[] = [
     containerName: 'rabbitmq',
     checkCmd: (rt) => `${rt} ps -a --format "{{.Names}}" 2>/dev/null | grep -qx rabbitmq`,
     buildCmd: (rt, pw, reinst) =>
-      wrapContainerCmd(
+      buildStoreContainerCmd(
         rt,
-        `mkdir -p /srv/data/rabbitmq && ${reinst ? `${rt} rm -f rabbitmq 2>/dev/null || true && ` : ''}${rt} run -d --restart=always --network koma-net --name rabbitmq -v /srv/data/rabbitmq:/var/lib/rabbitmq -p 127.0.0.1:5672:5672 -p 127.0.0.1:15672:15672 -e RABBITMQ_DEFAULT_USER=admin -e 'RABBITMQ_DEFAULT_PASS=${sanitizePassword(pw)}' rabbitmq:4.0-management-alpine`,
+        'rabbitmq',
+        '/srv/data/rabbitmq',
+        `-v /srv/data/rabbitmq:/var/lib/rabbitmq -p 127.0.0.1:5672:5672 -p 127.0.0.1:15672:15672 -e RABBITMQ_DEFAULT_USER=admin -e 'RABBITMQ_DEFAULT_PASS=${sanitizePassword(pw)}' rabbitmq:4.0-management-alpine`,
+        reinst,
       ),
   },
   {
@@ -149,9 +199,12 @@ const RECIPES: Recipe[] = [
     containerName: 'minio',
     checkCmd: (rt) => `${rt} ps -a --format "{{.Names}}" 2>/dev/null | grep -qx minio`,
     buildCmd: (rt, pw, reinst) =>
-      wrapContainerCmd(
+      buildStoreContainerCmd(
         rt,
-        `mkdir -p /srv/data/minio && ${reinst ? `${rt} rm -f minio 2>/dev/null || true && ` : ''}${rt} run -d --restart=always --network koma-net --name minio -v /srv/data/minio:/data -p 127.0.0.1:9000:9000 -p 127.0.0.1:9001:9001 -e MINIO_ROOT_USER=admin -e 'MINIO_ROOT_PASSWORD=${sanitizePassword(pw)}' swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/minio/minio:RELEASE.2025-04-22T22-12-26Z server /data --console-address :9001`,
+        'minio',
+        '/srv/data/minio',
+        `-v /srv/data/minio:/data -p 127.0.0.1:9000:9000 -p 127.0.0.1:9001:9001 -e MINIO_ROOT_USER=admin -e 'MINIO_ROOT_PASSWORD=${sanitizePassword(pw)}' swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/minio/minio:RELEASE.2025-04-22T22-12-26Z server /data --console-address :9001`,
+        reinst,
       ),
   },
   {
@@ -169,7 +222,11 @@ interface StorePageProps {
   toast: (msg: string) => void;
 }
 
-type StoreCacheVal = { map: Record<string, boolean>; rt: 'podman' | 'docker' | null };
+type StoreCacheVal = {
+  map: Record<string, boolean>;
+  unmanagedMap: Record<string, boolean>;
+  rt: 'podman' | 'docker' | null;
+};
 const storeCache = new Map<string, StoreCacheVal>();
 
 export function StorePage({ node, toast }: StorePageProps) {
@@ -180,21 +237,28 @@ export function StorePage({ node, toast }: StorePageProps) {
   const [boundSig, setBoundSig] = useState(sig);
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<'all' | 'available' | 'installed'>('all');
+  const [probing, setProbing] = useState<boolean>(Boolean(nodeId && !cached));
   const [installedMap, setInstalledMap] = useState<Record<string, boolean>>(cached?.map ?? {});
+  const [unmanagedMap, setUnmanagedMap] = useState<Record<string, boolean>>(cached?.unmanagedMap ?? {});
   const [activeRt, setActiveRt] = useState<'podman' | 'docker' | null>(cached?.rt ?? null);
   const [pendingSecret, setPendingSecret] = useState<{
     recipe: Recipe;
     secret: string;
     reinstall: boolean;
+    unmanagedExisting: boolean;
+    confirmedUnmanaged: boolean;
     nodeId: string;
     nodeSig: string;
+    nodeTarget: string;
     nodeHostLabel: string;
     rt: 'podman' | 'docker';
   } | null>(null);
 
   if (boundSig !== sig) {
     setBoundSig(sig);
+    setProbing(Boolean(nodeId && !cached));
     setInstalledMap(cached?.map ?? {});
+    setUnmanagedMap(cached?.unmanagedMap ?? {});
     setActiveRt(cached?.rt ?? null);
     setPendingSecret(null);
   }
@@ -215,15 +279,21 @@ export function StorePage({ node, toast }: StorePageProps) {
 
   const probeInstalled = async () => {
     if (!node) {
+      setProbing(false);
       setInstalledMap({});
+      setUnmanagedMap({});
       setActiveRt(null);
       return;
     }
     const reqSig = sig;
+    if (!storeCache.has(reqSig)) setProbing(true);
     const rtDetect =
       'RT=$(command -v podman >/dev/null 2>&1 && echo podman || (command -v docker >/dev/null 2>&1 && echo docker || echo none)); echo "RT:$RT"';
     const checks = RECIPES.map((r) => {
       const c = r.needsContainerRuntime ? r.checkCmd('$RT') : r.checkCmd('podman');
+      if (r.containerName) {
+        return `if ${c} >/dev/null 2>&1; then echo "OK:${r.id}"; LBL=$($RT inspect -f '{{index .Config.Labels "koma.store"}}' ${r.containerName} 2>/dev/null || true); if [ "$LBL" != "1" ]; then echo "EXT:${r.id}"; fi; fi`;
+      }
       return `(${c} >/dev/null 2>&1 && echo "OK:${r.id}") || true`;
     }).join('; ');
 
@@ -231,18 +301,28 @@ export function StorePage({ node, toast }: StorePageProps) {
       const res = await api.exec(node.id, `${rtDetect}; ${checks}`);
       if (activeSigRef.current !== reqSig) return;
       const next: Record<string, boolean> = {};
+      const nextUnmanaged: Record<string, boolean> = {};
       let detectedRt: 'podman' | 'docker' | null = null;
       for (const line of res.stdout.split('\n')) {
         const t = line.trim();
         if (t === 'RT:podman') detectedRt = 'podman';
         else if (t === 'RT:docker') detectedRt = 'docker';
         else if (t.startsWith('OK:')) next[t.slice(3).trim()] = true;
+        else if (t.startsWith('EXT:')) nextUnmanaged[t.slice(4).trim()] = true;
       }
-      storeCache.set(reqSig, { map: next, rt: detectedRt });
+      storeCache.set(reqSig, { map: next, unmanagedMap: nextUnmanaged, rt: detectedRt });
       setInstalledMap(next);
+      setUnmanagedMap(nextUnmanaged);
       setActiveRt(detectedRt);
     } catch {
-      if (!storeCache.has(reqSig)) setInstalledMap({});
+      if (!storeCache.has(reqSig)) {
+        setInstalledMap({});
+        setUnmanagedMap({});
+      }
+    } finally {
+      if (activeSigRef.current === reqSig) {
+        setProbing(false);
+      }
     }
   };
 
@@ -250,7 +330,9 @@ export function StorePage({ node, toast }: StorePageProps) {
     if (sig && storeCache.has(sig)) {
       const c = storeCache.get(sig)!;
       setInstalledMap(c.map);
+      setUnmanagedMap(c.unmanagedMap);
       setActiveRt(c.rt);
+      setProbing(false);
     }
     probeInstalled();
   }, [sig]);
@@ -261,6 +343,7 @@ export function StorePage({ node, toast }: StorePageProps) {
       if (sig && storeCache.has(sig)) {
         const c = storeCache.get(sig)!;
         setInstalledMap(c.map);
+        setUnmanagedMap(c.unmanagedMap);
         setActiveRt(c.rt);
       }
       probeInstalled();
@@ -271,7 +354,7 @@ export function StorePage({ node, toast }: StorePageProps) {
     r: Recipe,
     secret: string,
     isReinstall: boolean,
-    boundTarget?: { nodeId: string; nodeSig: string; rt: 'podman' | 'docker' },
+    boundTarget?: { nodeId: string; nodeSig: string; nodeTarget?: string; rt: 'podman' | 'docker' },
   ) => {
     if (!node) return;
     if (boundTarget && (node.id !== boundTarget.nodeId || sig !== boundTarget.nodeSig)) {
@@ -285,6 +368,7 @@ export function StorePage({ node, toast }: StorePageProps) {
     }
     const targetNodeId = boundTarget?.nodeId || node.id;
     const reqSig = boundTarget?.nodeSig || sig;
+    const expectedTarget = boundTarget?.nodeTarget || nodeTargetFingerprint(node);
     const rt = boundTarget?.rt || activeRt || 'podman';
     const cmd = r.buildCmd(rt, secret, isReinstall);
     const escapedSecret = sanitizePassword(secret);
@@ -301,16 +385,20 @@ export function StorePage({ node, toast }: StorePageProps) {
       label: `${r.name} · ${targetNodeId}`,
       nodeId: targetNodeId,
       command: cmd,
+      expectedTarget,
       headerLine: `$ ${displayCmd}\nStreaming live install on ${targetNodeId}…\n\n`,
       onFinish: (res) => {
         if (res.exit_code === 0) {
-          const prevCache = storeCache.get(reqSig) || { map: {}, rt };
+          const prevCache = storeCache.get(reqSig) || { map: {}, unmanagedMap: {}, rt };
           const nextRt =
             r.id === 'podman' ? 'podman' : r.id === 'docker' ? 'docker' : prevCache.rt;
           const nextMap = { ...prevCache.map, [r.id]: true };
-          storeCache.set(reqSig, { map: nextMap, rt: nextRt });
+          const nextUnmanaged = { ...prevCache.unmanagedMap };
+          delete nextUnmanaged[r.id];
+          storeCache.set(reqSig, { map: nextMap, unmanagedMap: nextUnmanaged, rt: nextRt });
           if (activeSigRef.current === reqSig) {
             setInstalledMap(nextMap);
+            setUnmanagedMap(nextUnmanaged);
             setActiveRt(nextRt);
             probeInstalled();
           }
@@ -333,26 +421,39 @@ export function StorePage({ node, toast }: StorePageProps) {
       return;
     }
     const isReinstall = !!installedMap[r.id];
+    const unmanagedExisting = Boolean(isReinstall && r.containerName && unmanagedMap[r.id]);
     const rt = activeRt || 'podman';
     if (r.needsSecretLabel) {
       setPendingSecret({
         recipe: r,
         secret: generateStrongSecret(18),
         reinstall: isReinstall,
+        unmanagedExisting,
+        confirmedUnmanaged: !unmanagedExisting,
         nodeId: node.id,
         nodeSig: sig,
+        nodeTarget: nodeTargetFingerprint(node),
         nodeHostLabel: `${node.user}@${node.host}:${node.port}`,
         rt,
       });
       return;
     }
-    executeRecipe(r, '', isReinstall, { nodeId: node.id, nodeSig: sig, rt });
+    executeRecipe(r, '', isReinstall, {
+      nodeId: node.id,
+      nodeSig: sig,
+      nodeTarget: nodeTargetFingerprint(node),
+      rt,
+    });
   };
 
+  const showColdSkeleton = Boolean(nodeId && probing && !storeCache.has(sig));
+
   const visible = RECIPES.filter((r) => {
-    const inst = !!installedMap[r.id];
-    if (filter === 'installed' && !inst) return false;
-    if (filter === 'available' && inst) return false;
+    if (!showColdSkeleton) {
+      const inst = !!installedMap[r.id];
+      if (filter === 'installed' && !inst) return false;
+      if (filter === 'available' && inst) return false;
+    }
     if (!query.trim()) return true;
     const q = query.trim().toLowerCase();
     return r.name.toLowerCase().includes(q) || r.tag.toLowerCase().includes(q);
@@ -402,7 +503,11 @@ export function StorePage({ node, toast }: StorePageProps) {
               <div key={r.id} className="panel-card p-4 flex flex-col justify-between gap-3">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2 min-w-0">
-                    <span className={`${inst ? 'dot-healthy' : 'dot-off'} shrink-0`} />
+                    {showColdSkeleton ? (
+                      <span className="skel h-2.5 w-2.5 rounded-full shrink-0" />
+                    ) : (
+                      <span className={`${inst ? 'dot-healthy' : 'dot-off'} shrink-0`} />
+                    )}
                     <span className="font-bold text-sm truncate" title={r.name}>
                       {r.name}
                     </span>
@@ -416,24 +521,33 @@ export function StorePage({ node, toast }: StorePageProps) {
                   $ {previewCmd}
                 </div>
 
-                <div className="flex items-center justify-between pt-1 gap-2">
-                  <span className="text-[11px] ink-muted">
-                    {inst
-                      ? 'Installed'
-                      : missingRt
-                        ? 'Requires Podman / Docker'
-                        : activeRt && r.needsContainerRuntime
-                          ? `via ${activeRt === 'podman' ? 'Podman' : 'Docker'}`
-                          : 'Ready'}
-                  </span>
-                  <button
-                    type="button"
-                    disabled={missingRt}
-                    onClick={() => handleClickRecipe(r)}
-                    className={`${inst ? 'btn-ghost' : 'btn-primary'} px-3 py-1 text-center text-xs cursor-pointer disabled:opacity-40`}
-                  >
-                    {inst ? 'Recreate' : 'Install'}
-                  </button>
+                <div className="flex items-center justify-between pt-1 gap-2 min-h-[28px]">
+                  {showColdSkeleton ? (
+                    <>
+                      <span className="skel h-3.5 w-20 rounded" />
+                      <span className="skel h-7 w-20 rounded-lg" />
+                    </>
+                  ) : (
+                    <>
+                      <span className="text-[11px] ink-muted">
+                        {inst
+                          ? 'Installed'
+                          : missingRt
+                            ? 'Requires Podman / Docker'
+                            : activeRt && r.needsContainerRuntime
+                              ? `via ${activeRt === 'podman' ? 'Podman' : 'Docker'}`
+                              : 'Ready'}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={missingRt}
+                        onClick={() => handleClickRecipe(r)}
+                        className={`${inst ? 'btn-ghost' : 'btn-primary'} px-3 py-1 text-center text-xs cursor-pointer disabled:opacity-40`}
+                      >
+                        {inst ? 'Recreate' : 'Install'}
+                      </button>
+                    </>
+                  )}
                 </div>
               </div>
             );
@@ -503,10 +617,28 @@ export function StorePage({ node, toast }: StorePageProps) {
                 )}
               </div>
               {pendingSecret.reinstall && (
-                <div className="p-2.5 rounded-lg bg-accent-soft border border-[var(--accent)] text-[11px] font-medium">
-                  Recreating on <b className="mono">{pendingSecret.nodeId}</b> will replace container{' '}
-                  <b className="mono">{pendingSecret.recipe.containerName}</b> while keeping{' '}
-                  <span className="mono">/srv/data/{pendingSecret.recipe.containerName}</span>.
+                <div className="p-2.5 rounded-lg bg-accent-soft border border-[var(--accent)] text-[11px] space-y-2">
+                  <div className="font-medium">
+                    Recreating on <b className="mono">{pendingSecret.nodeId}</b> will replace container{' '}
+                    <b className="mono">{pendingSecret.recipe.containerName}</b> while keeping{' '}
+                    <span className="mono">/srv/data/{pendingSecret.recipe.containerName}</span>.
+                  </div>
+                  {pendingSecret.unmanagedExisting && (
+                    <label className="flex items-start gap-2 pt-1 border-t hairline cursor-pointer font-semibold">
+                      <input
+                        type="checkbox"
+                        checked={pendingSecret.confirmedUnmanaged}
+                        onChange={(e) =>
+                          setPendingSecret({ ...pendingSecret, confirmedUnmanaged: e.target.checked })
+                        }
+                        className="mt-0.5"
+                      />
+                      <span>
+                        Existing <code className="mono">{pendingSecret.recipe.containerName}</code> container was
+                        created outside KOMA Store — replace custom flags/mounts with Store defaults
+                      </span>
+                    </label>
+                  )}
                 </div>
               )}
               <div className="flex justify-end gap-2 pt-3 border-t hairline">
@@ -519,11 +651,12 @@ export function StorePage({ node, toast }: StorePageProps) {
                 </button>
                 <button
                   type="button"
-                  disabled={!pwValid}
+                  disabled={!pwValid || !pendingSecret.confirmedUnmanaged}
                   onClick={() =>
                     executeRecipe(pendingSecret.recipe, trimmedPw, pendingSecret.reinstall, {
                       nodeId: pendingSecret.nodeId,
                       nodeSig: pendingSecret.nodeSig,
+                      nodeTarget: pendingSecret.nodeTarget,
                       rt: pendingSecret.rt,
                     })
                   }
@@ -540,7 +673,15 @@ export function StorePage({ node, toast }: StorePageProps) {
       {storeTask && modalClosedManually && (
         <div className="panel-card px-4 py-2.5 flex items-center justify-between text-xs">
           <span className="inline-flex items-center gap-2 font-medium">
-            <span className={storeTask.running ? 'dot-focus' : 'dot-healthy'} />
+            <span
+              className={
+                storeTask.running
+                  ? 'dot-focus'
+                  : storeTask.exitCode === 0
+                    ? 'dot-healthy'
+                    : 'dot-danger'
+              }
+            />
             {storeTask.label} —{' '}
             {storeTask.running ? `Installing · ${storeTask.elapsedSec}s` : `Finished (exit ${storeTask.exitCode})`}
           </span>

@@ -3,7 +3,7 @@ import { RefreshCw, ShieldAlert, ShieldCheck } from 'lucide-react';
 import { api } from '../api/client';
 import { Modal } from '../components/Modal';
 import { TermSkeleton } from '../components/TermSkeleton';
-import { nodeSignature, type AuthLogRow, type NodeItem } from '../types/koma';
+import { nodeSignature, nodeTargetFingerprint, type AuthLogRow, type NodeItem } from '../types/koma';
 
 export type GuardTab = 'fail2ban' | 'auth' | 'firewall' | 'alerts' | 'cron' | 'backup';
 
@@ -24,7 +24,8 @@ interface F2bLogEvent {
 }
 
 interface Fail2BanSnapshot {
-  state: 'active' | 'no_jail' | 'inactive' | 'missing';
+  state: 'active' | 'no_jail' | 'inactive' | 'missing' | 'error';
+  errorMsg?: string;
   maxRetry: number;
   findTimeSec: number;
   curFailed: number;
@@ -42,7 +43,21 @@ function formatWindowDuration(sec: number): string {
   return `${sec}s`;
 }
 
-function parseFail2BanOutput(stdout: string): Fail2BanSnapshot {
+function parseFail2BanOutput(stdout: string, exitCode = 0, stderr = ''): Fail2BanSnapshot {
+  if (exitCode !== 0) {
+    return {
+      state: 'error',
+      errorMsg: (stderr || stdout || `Probe exited with code ${exitCode}`).trim(),
+      maxRetry: 5,
+      findTimeSec: 600,
+      curFailed: 0,
+      totalFailed: 0,
+      curBanned: 0,
+      totalBanned: 0,
+      bannedIps: [],
+      events: [],
+    };
+  }
   const lines = stdout.split('\n');
   const first = (lines[0] || '').trim();
   if (first === 'STATE:MISSING') {
@@ -74,6 +89,20 @@ function parseFail2BanOutput(stdout: string): Fail2BanSnapshot {
   if (first === 'STATE:NO_JAIL') {
     return {
       state: 'no_jail',
+      maxRetry: 5,
+      findTimeSec: 600,
+      curFailed: 0,
+      totalFailed: 0,
+      curBanned: 0,
+      totalBanned: 0,
+      bannedIps: [],
+      events: [],
+    };
+  }
+  if (first !== 'STATE:ACTIVE') {
+    return {
+      state: 'error',
+      errorMsg: (stderr || stdout || 'Unable to verify Fail2Ban status').trim(),
       maxRetry: 5,
       findTimeSec: 600,
       curFailed: 0,
@@ -172,6 +201,7 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
   const [tab, setTab] = useState<GuardTab>(initialTab);
   const [channel, setChannel] = useState('bark');
   const [urls, setUrls] = useState<Record<string, string>>({});
+  const [savedUrls, setSavedUrls] = useState<Record<string, string>>({});
   const [rules, setRules] = useState({ down: true, disk: true, mem: true, sshBan: false });
   const [testingPush, setTestingPush] = useState(false);
 
@@ -211,6 +241,10 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
     setBoundSig(sig);
     setF2b(null);
     setUfwRaw('');
+    setFwPort('');
+    setBanIp('');
+    setNewCronCmd('');
+    setPendingImport(null);
     setAuthLogs([]);
     setCronLines([]);
     setBackupFiles([]);
@@ -240,7 +274,10 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
       )
       .then((res) => {
         if (res.exists && res.value) {
-          if (res.value.urls) setUrls(res.value.urls);
+          if (res.value.urls) {
+            setUrls(res.value.urls);
+            setSavedUrls(res.value.urls);
+          }
           if (res.value.rules) setRules((prev) => ({ ...prev, ...res.value!.rules }));
         }
       })
@@ -305,7 +342,7 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
         ].join('\n');
         const res = await api.exec(reqNodeId, probeCmd);
         if (activeSigRef.current === reqSig) {
-          setF2b(parseFail2BanOutput(res.stdout));
+          setF2b(parseFail2BanOutput(res.stdout, res.exit_code, res.stderr));
           setLoadedTabs((m) => ({ ...m, [tKey]: true }));
         }
       } else if (target === 'firewall') {
@@ -392,7 +429,7 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
   }, [open, tab, sig]);
 
   const handleEnableFail2Ban = async () => {
-    if (!nodeId || enablingF2b) return;
+    if (!node || !nodeId || enablingF2b) return;
     setEnablingF2b(true);
     try {
       const ensureJail = `mkdir -p /etc/fail2ban/jail.d && printf '[sshd]\\nenabled = true\\n' > /etc/fail2ban/jail.d/koma-sshd.local`;
@@ -402,7 +439,7 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
           : f2b?.state === 'inactive'
             ? `${ensureJail} && systemctl enable --now fail2ban && systemctl restart fail2ban`
             : `DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y fail2ban && ${ensureJail} && systemctl enable --now fail2ban && systemctl restart fail2ban`;
-      const res = await api.exec(nodeId, cmd);
+      const res = await api.exec(nodeId, cmd, nodeTargetFingerprint(node));
       if (res.exit_code === 0) {
         toast('Fail2Ban sshd jail active');
         await loadTabData('fail2ban');
@@ -433,9 +470,9 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
   };
 
   const applyUfwRule = async () => {
-    if (!nodeId || !fwPort.trim()) return;
+    if (!node || !nodeId || !fwPort.trim()) return;
     const clean = fwPort.trim().replace(/[^0-9a-zA-Z/]/g, '');
-    const res = await api.exec(nodeId, `ufw ${fwAction} ${clean}`);
+    const res = await api.exec(nodeId, `ufw ${fwAction} ${clean}`, nodeTargetFingerprint(node));
     toast(res.exit_code === 0 ? `UFW ${fwAction}: ${clean}` : `UFW failed: ${res.stderr.trim() || 'error'}`);
     setFwPort('');
     loadTabData('firewall');
@@ -443,11 +480,11 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
 
   const banAddress = async (ip: string) => {
     const clean = ip.trim().replace(/[^0-9a-fA-F:.]/g, '');
-    if (!nodeId || clean.length < 3 || busyIp) return;
+    if (!node || !nodeId || clean.length < 3 || busyIp) return;
     setBusyIp(clean);
     try {
       const cmd = `if systemctl is-active --quiet fail2ban 2>/dev/null && fail2ban-client status sshd >/dev/null 2>&1; then fail2ban-client set sshd banip '${clean}'; else ufw insert 1 deny from '${clean}'; fi`;
-      const res = await api.exec(nodeId, cmd);
+      const res = await api.exec(nodeId, cmd, nodeTargetFingerprint(node));
       if (res.exit_code === 0) {
         toast(`Banned ${clean} on ${nodeId}`);
         setBanIp('');
@@ -464,12 +501,12 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
 
   const unbanAddress = async (ip: string) => {
     const clean = ip.trim().replace(/[^0-9a-fA-F:.]/g, '');
-    if (!nodeId || clean.length < 3 || busyIp) return;
+    if (!node || !nodeId || clean.length < 3 || busyIp) return;
     setBusyIp(clean);
     try {
       // Strictly unban from Fail2Ban sshd jail ONLY — never delete independent UFW rules! (P1-26)
       const cmd = `fail2ban-client set sshd unbanip '${clean}'`;
-      const res = await api.exec(nodeId, cmd);
+      const res = await api.exec(nodeId, cmd, nodeTargetFingerprint(node));
       if (res.exit_code === 0) {
         toast(`Unbanned ${clean} from Fail2Ban sshd jail`);
         await loadTabData(tab);
@@ -482,21 +519,25 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
   };
 
   const addCron = async () => {
-    if (!nodeId || !newCronCmd.trim()) return;
+    if (!node || !nodeId || !newCronCmd.trim()) return;
     const line = `${newCronExpr.trim()} ${newCronCmd.trim()}`;
     const escaped = line.replace(/'/g, `'\\''`);
-    const res = await api.exec(nodeId, `(crontab -l 2>/dev/null; echo '${escaped}') | crontab -`);
+    const res = await api.exec(
+      nodeId,
+      `(crontab -l 2>/dev/null; echo '${escaped}') | crontab -`,
+      nodeTargetFingerprint(node),
+    );
     toast(res.exit_code === 0 ? 'Cron job added' : 'Failed to update crontab');
     setNewCronCmd('');
     loadTabData('cron');
   };
 
   const runPrune = async (cmd: string, label: string) => {
-    if (!nodeId) {
+    if (!node || !nodeId) {
       toast('Connect an SSH host first');
       return;
     }
-    const res = await api.exec(nodeId, cmd);
+    const res = await api.exec(nodeId, cmd, nodeTargetFingerprint(node));
     toast(res.exit_code === 0 ? `Pruned ${label}` : `Prune failed: ${(res.stderr || label).trim().slice(0, 60)}`);
   };
 
@@ -518,7 +559,7 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
         remoteTarget !== 'local'
           ? `\nif command -v rclone >/dev/null 2>&1; then rclone copy "$OUT" '${cleanDest.replace(/'/g, '')}'; else echo "ERR_NO_RCLONE" >&2; exit 8; fi`
           : '';
-      // Never generate a fake empty archive! Verify existing paths and non-empty tar entries before reporting success (P1-25)
+      // Stage into temporary .part archive with EXIT/INT/TERM trap cleanup so interrupted backups never leave corrupt tar.gz files (P1-28)
       const script = [
         'set -e',
         'mkdir -p /srv/backups',
@@ -526,12 +567,16 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
         'for p in /etc/caddy /etc/nginx /srv/compose /srv/data; do [ -e "$p" ] && SRCS="$SRCS $p"; done',
         'if [ -z "$SRCS" ]; then echo "ERR_NO_SOURCES" >&2; exit 6; fi',
         `OUT="/srv/backups/koma-${node.id}-$(date +%Y%m%d-%H%M%S).tar.gz"`,
-        'if ! tar -czf "$OUT" $SRCS; then rm -f "$OUT"; exit 7; fi',
-        'if [ ! -s "$OUT" ] || ! (tar -tzf "$OUT" 2>/dev/null | head -n 1 | grep -q .); then rm -f "$OUT"; echo "ERR_EMPTY_ARCHIVE" >&2; exit 7; fi',
+        'TMP_OUT="${OUT}.part.$$"',
+        'trap \'rm -f "$TMP_OUT"\' EXIT INT TERM',
+        'tar -czf "$TMP_OUT" $SRCS',
+        'if [ ! -s "$TMP_OUT" ] || ! (tar -tzf "$TMP_OUT" 2>/dev/null | head -n 1 | grep -q .); then rm -f "$TMP_OUT"; echo "ERR_EMPTY_ARCHIVE" >&2; exit 7; fi',
+        'mv -f "$TMP_OUT" "$OUT"',
+        'trap - EXIT INT TERM',
         remoteSync,
         'echo "CREATED:$OUT"',
       ].join('\n');
-      const res = await api.exec(node.id, script);
+      const res = await api.exec(node.id, script, nodeTargetFingerprint(node));
       if (res.exit_code === 0) {
         toast(remoteTarget !== 'local' ? `Snapshot created & synced to ${cleanDest}` : 'Snapshot saved in /srv/backups');
         loadTabData('backup');
@@ -650,6 +695,24 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
                 </div>
               ) : isTabLoading && !f2b ? (
                 <TermSkeleton lines={8} className="flex-1 min-h-0" />
+              ) : f2b && f2b.state === 'error' ? (
+                <div className="flex-1 border hairline rounded-xl p-6 flex flex-col items-center justify-center text-center space-y-3">
+                  <ShieldAlert size={22} className="text-danger" />
+                  <div className="space-y-1">
+                    <div className="font-semibold text-sm">Unable to query Fail2Ban status on {nodeId}</div>
+                    <div className="mono text-[11px] ink-muted max-w-md break-all">
+                      {f2b.errorMsg || 'SSH command failed'}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => loadTabData('fail2ban')}
+                    className="btn-primary px-4 py-1.5 inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <RefreshCw size={11} />
+                    <span>Retry</span>
+                  </button>
+                </div>
               ) : f2b && f2b.state !== 'active' ? (
                 <div className="flex-1 border hairline rounded-xl p-6 flex flex-col items-center justify-center text-center space-y-3">
                   <ShieldAlert size={22} className="accent" />
@@ -1050,7 +1113,10 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
                   </button>
                   <button
                     type="button"
-                    onClick={() => persistAlerts(urls, rules, true, curChan.label)}
+                    onClick={() => {
+                      setSavedUrls(urls);
+                      persistAlerts(urls, rules, true, curChan.label);
+                    }}
                     className="btn-accent px-4 py-1.5 text-xs shrink-0 cursor-pointer"
                   >
                     Save
@@ -1076,7 +1142,7 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
                       onClick={() => {
                         const next = { ...rules, [k]: !rules[k] };
                         setRules(next);
-                        persistAlerts(urls, next, false);
+                        persistAlerts(savedUrls, next, false);
                       }}
                       className={`${rules[k] ? 'btn-accent' : 'btn-ghost'} w-14 py-1 text-center text-xs cursor-pointer`}
                     >

@@ -184,10 +184,16 @@ pub fn spawn_alert_monitor(store: Arc<Store>) {
                             continue;
                         }
                     }
-                    last_fired.insert(key, now);
                     let title = format!("KOMA ALERT // {} ({})", node.id.to_uppercase(), kind.to_uppercase());
+                    let mut delivered_any = false;
                     for (ch, url) in &active_targets {
-                        let _ = send_webhook(ch, url, &title, &msg).await;
+                        if send_webhook(ch, url, &title, &msg).await.is_ok() {
+                            delivered_any = true;
+                        }
+                    }
+                    // Only start cooldown after at least one channel delivery succeeds (P1-27)
+                    if delivered_any {
+                        last_fired.insert(key, now);
                     }
                 }
             }

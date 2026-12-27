@@ -242,7 +242,7 @@ export const api = {
     }
     return { exit_code: exitCode, output: full };
   },
-  openTunnel: (id: string, local_port: number, remote_port: number) =>
+  openTunnel: (id: string, local_port: number, remote_port: number, expectedTarget?: string) =>
     jsonFetch<{ url: string }>(
       `/api/nodes/${encodeURIComponent(id)}/tunnel`,
       {
@@ -251,6 +251,7 @@ export const api = {
         body: JSON.stringify({ local_port, remote_port }),
       },
       id,
+      expectedTarget,
     ),
   sftpList: (id: string, remotePath: string) =>
     jsonFetch<SftpListResp>(
@@ -260,7 +261,13 @@ export const api = {
     jsonFetch<SftpReadResp>(
       `/api/nodes/${encodeURIComponent(id)}/sftp/read?path=${encodeURIComponent(remotePath)}`,
     ),
-  uploadFile: async (id: string, remotePath: string, file: File, expectedTarget?: string) => {
+  uploadFile: async (
+    id: string,
+    remotePath: string,
+    file: File,
+    expectedTarget?: string,
+    expectedResolved?: string,
+  ) => {
     let csrf = await ensureCsrfToken(false);
     const makeHeaders = (tok: string) => {
       const h = new Headers();
@@ -268,7 +275,8 @@ export const api = {
       withTargetHeader(h, id, expectedTarget);
       return h;
     };
-    const url = `/api/nodes/${encodeURIComponent(id)}/sftp/upload?path=${encodeURIComponent(remotePath)}`;
+    const resolvedParam = expectedResolved ? `&expected_resolved=${encodeURIComponent(expectedResolved)}` : '';
+    const url = `/api/nodes/${encodeURIComponent(id)}/sftp/upload?path=${encodeURIComponent(remotePath)}${resolvedParam}`;
     let res = await fetch(url, {
       method: 'POST',
       headers: makeHeaders(csrf),
@@ -288,14 +296,18 @@ export const api = {
     if (!res.ok) throw new Error((data as { error?: string }).error || `HTTP ${res.status}`);
     return data as { ok: boolean; bytes: number };
   },
-  downloadUrl: (id: string, remotePath: string) => {
+  downloadUrl: (id: string, remotePath: string, expectedTarget?: string) => {
     const csrf = getSyncCsrfToken();
-    return `/api/nodes/${encodeURIComponent(id)}/sftp/download?path=${encodeURIComponent(remotePath)}&csrf=${encodeURIComponent(csrf)}`;
+    const fp = expectedTarget || knownNodeTargets.get(id) || '';
+    const targetParam = fp ? `&expected_target=${encodeURIComponent(fp)}` : '';
+    return `/api/nodes/${encodeURIComponent(id)}/sftp/download?path=${encodeURIComponent(remotePath)}&csrf=${encodeURIComponent(csrf)}${targetParam}`;
   },
-  ptyWsUrl: async (id: string, cols: number, rows: number) => {
+  ptyWsUrl: async (id: string, cols: number, rows: number, expectedTarget?: string) => {
     const csrf = await ensureCsrfToken();
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    return `${proto}//${window.location.host}/api/nodes/${encodeURIComponent(id)}/pty?cols=${cols}&rows=${rows}&csrf=${encodeURIComponent(csrf)}`;
+    const fp = expectedTarget || knownNodeTargets.get(id) || '';
+    const targetParam = fp ? `&expected_target=${encodeURIComponent(fp)}` : '';
+    return `${proto}//${window.location.host}/api/nodes/${encodeURIComponent(id)}/pty?cols=${cols}&rows=${rows}&csrf=${encodeURIComponent(csrf)}${targetParam}`;
   },
   getState: <T>(key: string) => jsonFetch<{ exists: boolean; value: T | null }>(`/api/state/${encodeURIComponent(key)}`),
   setState: <T>(key: string, value: T) =>
@@ -305,10 +317,26 @@ export const api = {
       body: JSON.stringify(value),
     }),
   patchState: <T>(key: string, field: string, value: unknown) =>
-    jsonFetch<{ ok: boolean; value: T }>(`/api/state/${encodeURIComponent(key)}`, {
+    jsonFetch<{ ok: boolean; applied?: boolean; value: T }>(`/api/state/${encodeURIComponent(key)}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ field, value }),
+    }),
+  patchReleaseEnv: <T>(
+    projId: string,
+    envName: string,
+    envPatch: Record<string, unknown>,
+    projectImage?: string,
+  ) =>
+    jsonFetch<{ ok: boolean; applied: boolean; value: T }>('/api/state/release_projects', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        field: projId,
+        env_name: envName,
+        project_image: projectImage,
+        value: envPatch,
+      }),
     }),
   testAlert: (channel: string, url: string) =>
     jsonFetch<{ ok: boolean }>('/api/alerts/test', {

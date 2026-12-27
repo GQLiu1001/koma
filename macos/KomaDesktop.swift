@@ -52,7 +52,13 @@ final class KomaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
 
         for proc in procs where proc.isRunning {
             proc.terminate()
-            proc.waitUntilExit()
+            let deadline = Date().addingTimeInterval(2.2)
+            while proc.isRunning && Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            if proc.isRunning {
+                Darwin.kill(proc.processIdentifier, SIGKILL)
+            }
         }
     }
 

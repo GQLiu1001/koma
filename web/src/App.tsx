@@ -17,6 +17,7 @@ import { ServicesPage } from './pages/ServicesPage';
 import { SftpPage } from './pages/SftpPage';
 import { ShellPage } from './pages/ShellPage';
 import { StorePage } from './pages/StorePage';
+import type { BgTaskState } from './api/tasks';
 import type { NodeItem, NodeReachability, TabId } from './types/koma';
 
 const SHORTCUT_TABS: Record<string, TabId> = {
@@ -39,6 +40,7 @@ export default function App() {
   const [currentNodeId, setCurrentNodeId] = useState('');
   const [nodeHealth, setNodeHealth] = useState<Record<string, NodeReachability>>({});
   const [shellVisited, setShellVisited] = useState(false);
+  const [releaseFocus, setReleaseFocus] = useState<{ projId: string; envName: string; seq: number } | null>(null);
   const [version, setVersion] = useState('0.1.0');
   const [pendingApprovals, setPendingApprovals] = useState(0);
   const [proxyEngine, setProxyEngine] = useState<ProxyEngine>('caddy');
@@ -67,9 +69,9 @@ export default function App() {
     toastTimer.current = window.setTimeout(() => setToastMsg(''), ms);
   }, []);
 
-  const reportNodeHealth = useCallback((id: string, state: NodeReachability) => {
-    if (!id) return;
-    setNodeHealth((prev) => (prev[id] === state ? prev : { ...prev, [id]: state }));
+  const reportNodeHealth = useCallback((healthKey: string, state: NodeReachability) => {
+    if (!healthKey) return;
+    setNodeHealth((prev) => (prev[healthKey] === state ? prev : { ...prev, [healthKey]: state }));
   }, []);
 
   const refreshMeta = useCallback(async () => {
@@ -172,6 +174,19 @@ export default function App() {
           setCurrentNodeId(id);
         }}
         onSelectTab={handleSelectTab}
+        onJumpTask={(t: BgTaskState) => {
+          if (t.nodeId && nodes.some((n) => n.id === t.nodeId)) {
+            setCurrentNodeId(t.nodeId);
+          }
+          if (t.tab === 'release' && t.context?.projId) {
+            setReleaseFocus({
+              projId: t.context.projId,
+              envName: t.context.envName || '',
+              seq: Date.now(),
+            });
+          }
+          handleSelectTab(t.tab);
+        }}
         onEditNode={(n) => {
           setEditingNode(n);
           setAddNodeOpen(true);
@@ -235,6 +250,7 @@ export default function App() {
               <ReleasePage
                 nodes={nodes}
                 currentNodeId={currentNodeId}
+                focusTarget={releaseFocus}
                 onSelectNode={setCurrentNodeId}
                 toast={toast}
               />
@@ -257,7 +273,12 @@ export default function App() {
             {activeTab === 'store' && <StorePage node={currentNode} toast={toast} />}
             {(shellVisited || activeTab === 'shell') && (
               <div className={activeTab === 'shell' ? 'block' : 'hidden'}>
-                <ShellPage node={currentNode} visible={activeTab === 'shell'} toast={toast} />
+                <ShellPage
+                  node={currentNode}
+                  allNodes={nodes}
+                  visible={activeTab === 'shell'}
+                  toast={toast}
+                />
               </div>
             )}
           </main>

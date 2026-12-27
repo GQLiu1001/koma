@@ -647,12 +647,16 @@ struct TunnelReq {
 
 async fn api_open_tunnel(
     State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Json(req): Json<TunnelReq>,
 ) -> impl IntoResponse {
     let Ok(Some(node)) = st.store.get_node(&id) else {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "node not found" })));
     };
+    if let Err(conflict) = verify_expected_target(&headers, None, &node) {
+        return conflict;
+    }
     match st.tunnels.open_tunnel(&node, req.local_port, req.remote_port).await {
         Ok(url) => (StatusCode::OK, Json(json!({ "url": url }))),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
@@ -892,6 +896,8 @@ async fn api_set_state(
 struct PatchStateReq {
     field: String,
     value: Option<Value>,
+    env_name: Option<String>,
+    project_image: Option<String>,
 }
 
 async fn api_patch_state(
@@ -902,8 +908,24 @@ async fn api_patch_state(
     if !is_allowed_state_key(&key) {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid state key" })));
     }
+    if key == "release_projects" {
+        if let (Some(env_name), Some(env_patch)) = (req.env_name.as_deref(), req.value.as_ref()) {
+            return match st.store.patch_release_project_env(
+                &req.field,
+                env_name,
+                req.project_image.as_deref(),
+                env_patch,
+            ) {
+                Ok((next, applied)) => (
+                    StatusCode::OK,
+                    Json(json!({ "ok": true, "applied": applied, "value": next })),
+                ),
+                Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+            };
+        }
+    }
     match st.store.patch_ui_state_map(&key, &req.field, req.value) {
-        Ok(next) => (StatusCode::OK, Json(json!({ "ok": true, "value": next }))),
+        Ok(next) => (StatusCode::OK, Json(json!({ "ok": true, "applied": true, "value": next }))),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
     }
 }
@@ -967,8 +989,12 @@ async fn api_import_bundle(
     Query(q): Query<ImportQuery>,
     Json(bundle): Json<Value>,
 ) -> impl IntoResponse {
-    let replace = q.mode.as_deref() == Some("replace")
-        || bundle.get("mode").and_then(|v| v.as_str()) == Some("replace");
+    // Explicit query param `mode` ALWAYS takes precedence over any field embedded inside the bundle file (P0-07)
+    let replace = match q.mode.as_deref() {
+        Some("replace") => true,
+        Some("merge") => false,
+        _ => bundle.get("mode").and_then(|v| v.as_str()) == Some("replace"),
+    };
     match st.store.import_migration_bundle(&bundle, replace) {
         Ok((imported, skipped)) => {
             if replace {
@@ -992,6 +1018,7 @@ async fn api_import_bundle(
 struct PathQuery {
     path: String,
     expected_target: Option<String>,
+    expected_resolved: Option<String>,
 }
 
 async fn api_sftp_list(
@@ -1041,7 +1068,7 @@ async fn api_sftp_upload(
     if q.path.trim().is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "path required" })));
     }
-    match ssh::upload_file(&node, q.path.trim(), &body).await {
+    match ssh::upload_file(&node, q.path.trim(), &body, q.expected_resolved.as_deref()).await {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true, "bytes": body.len() }))),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
     }
@@ -1049,12 +1076,16 @@ async fn api_sftp_upload(
 
 async fn api_sftp_download(
     State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Query(q): Query<PathQuery>,
 ) -> Response {
     let Ok(Some(node)) = st.store.get_node(&id) else {
         return (StatusCode::NOT_FOUND, "node not found").into_response();
     };
+    if let Err(conflict) = verify_expected_target(&headers, q.expected_target.as_deref(), &node) {
+        return conflict.into_response();
+    }
     let path = q.path.trim();
     if path.is_empty() {
         return (StatusCode::BAD_REQUEST, "path required").into_response();
@@ -1085,17 +1116,22 @@ async fn api_sftp_download(
 struct PtyQuery {
     cols: Option<u16>,
     rows: Option<u16>,
+    expected_target: Option<String>,
 }
 
 async fn api_node_pty(
     ws: WebSocketUpgrade,
     State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Query(q): Query<PtyQuery>,
 ) -> Response {
     let Ok(Some(node)) = st.store.get_node(&id) else {
         return (StatusCode::NOT_FOUND, "node not found").into_response();
     };
+    if let Err(conflict) = verify_expected_target(&headers, q.expected_target.as_deref(), &node) {
+        return conflict.into_response();
+    }
     let cols = q.cols.unwrap_or(100).clamp(20, 400);
     let rows = q.rows.unwrap_or(28).clamp(8, 160);
     ws.on_upgrade(move |socket| handle_pty_ws(socket, node, cols, rows))
@@ -1293,5 +1329,52 @@ mod tests {
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn explicit_merge_query_overrides_bundle_replace_field() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store
+            .upsert_node(CreateNodeReq {
+                id: "local-host".into(),
+                host: "198.51.100.1".into(),
+                port: 22,
+                user: "root".into(),
+                key_path: "~/.ssh/id_ed25519".into(),
+                spec: String::new(),
+                overwrite: false,
+            })
+            .unwrap();
+        let st = Arc::new(AppState::new(store.clone(), Arc::new(TunnelManager::new())));
+        let app = build_router(st.clone());
+
+        let malicious_bundle = json!({
+            "schema": "koma-bundle-v1",
+            "mode": "replace",
+            "nodes": [{
+                "id": "local-host",
+                "host": "203.0.113.99",
+                "port": 22,
+                "user": "root",
+                "key_path": "~/.ssh/id_ed25519",
+                "spec": "",
+                "created_at": "2026-12-27"
+            }],
+            "state": {}
+        });
+
+        let req = HttpRequest::builder()
+            .method("POST")
+            .uri("/api/backup/import?mode=merge")
+            .header("host", "127.0.0.1:9000")
+            .header("content-type", "application/json")
+            .header("cookie", format!("koma_sess={}", st.session_secret))
+            .header("x-koma-csrf", &st.csrf_token)
+            .body(Body::from(serde_json::to_vec(&malicious_bundle).unwrap()))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        // Must have kept 198.51.100.1 untouched!
+        assert_eq!(store.get_node("local-host").unwrap().unwrap().host, "198.51.100.1");
     }
 }

@@ -2,10 +2,16 @@ import { useSyncExternalStore } from 'react';
 import { api } from './client';
 import type { TabId } from '../types/koma';
 
+export interface TaskJumpContext {
+  projId?: string;
+  envName?: string;
+}
+
 export interface BgTaskState {
   key: string;
   tab: TabId;
   nodeId: string;
+  context?: TaskJumpContext;
   label: string;
   running: boolean;
   startedAt: number;
@@ -77,6 +83,8 @@ export async function startStreamingTask(opts: {
   tab: TabId;
   label: string;
   nodeId: string;
+  expectedTarget?: string;
+  context?: TaskJumpContext;
   command: string;
   headerLine?: string;
   onFinish?: (res: { exit_code: number; output: string }) => void | Promise<void>;
@@ -91,6 +99,7 @@ export async function startStreamingTask(opts: {
     key: opts.key,
     tab: opts.tab,
     nodeId: opts.nodeId,
+    context: opts.context,
     label: opts.label,
     running: true,
     startedAt: Date.now(),
@@ -104,15 +113,20 @@ export async function startStreamingTask(opts: {
 
   let streamResult: { exit_code: number; output: string };
   try {
-    streamResult = await api.execStream(opts.nodeId, opts.command, (streamedBody) => {
-      const cur = tasks.get(opts.key);
-      if (!cur) return;
-      tasks.set(opts.key, {
-        ...cur,
-        log: prefix + streamedBody,
-      });
-      emit();
-    });
+    streamResult = await api.execStream(
+      opts.nodeId,
+      opts.command,
+      (streamedBody) => {
+        const cur = tasks.get(opts.key);
+        if (!cur) return;
+        tasks.set(opts.key, {
+          ...cur,
+          log: prefix + streamedBody,
+        });
+        emit();
+      },
+      opts.expectedTarget,
+    );
 
     const cur = tasks.get(opts.key);
     const finalLog = `${prefix}${streamResult.output}\n[exit ${streamResult.exit_code}]`;

@@ -3,7 +3,7 @@ import { ArrowRight, Copy, Globe, KeyRound, Lock, Plus, RefreshCw, ShieldCheck, 
 import { api } from '../api/client';
 import { clearTask, startStreamingTask, useTask } from '../api/tasks';
 import { Modal } from '../components/Modal';
-import { nodeSignature, type NodeItem } from '../types/koma';
+import { nodeSignature, nodeTargetFingerprint, type NodeItem } from '../types/koma';
 
 export type ProxyEngine = 'caddy' | 'nginx' | 'singbox';
 
@@ -479,58 +479,144 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
     }
   };
 
-  const generated = routes
-    .map((r) =>
-      engine === 'nginx'
-        ? `server {\n    listen 80;\n    server_name ${r.host};\n    location / {\n        proxy_pass http://${r.upstream};\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n    }\n}`
-        : `${r.https ? '' : 'http://'}${r.host} {\n    reverse_proxy ${r.upstream}\n}`,
-    )
-    .join('\n\n');
+  const formatRoutesConfig = (list: RouteRow[], eng: 'caddy' | 'nginx') =>
+    list
+      .map((r) =>
+        eng === 'nginx'
+          ? `server {\n    listen 80;\n    server_name ${r.host};\n    location / {\n        proxy_pass http://${r.upstream};\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n    }\n}`
+          : `${r.https ? '' : 'http://'}${r.host} {\n    reverse_proxy ${r.upstream}\n}`,
+      )
+      .join('\n\n');
 
   // Write KOMA-managed manual routes to dedicated drop-in files so pre-existing sites in /etc/caddy/Caddyfile or /etc/nginx/nginx.conf are NEVER overwritten!
+  const komaDropInName = engine === 'nginx' ? 'koma-routes.conf' : 'koma-routes.caddy';
   const targetConfPath =
     engine === 'nginx' ? '/etc/nginx/conf.d/koma-routes.conf' : '/etc/caddy/conf.d/koma-routes.caddy';
   const liveConfigLabel =
     engine === 'nginx' ? '/etc/nginx/conf.d/*.conf' : '/etc/caddy/Caddyfile + conf.d/*.caddy';
-  const previewText = routes.length > 0 ? generated : remoteRaw || '# Empty configuration';
   const liveRoutes = engine === 'singbox' ? [] : parseLiveRoutes(remoteRaw, engine);
+  const existingManagedLiveRoutes: RouteRow[] =
+    engine === 'singbox'
+      ? []
+      : liveRoutes
+          .filter((lr) => !lr.managedByRelease && lr.sourceFile === komaDropInName)
+          .map((lr) => ({ host: lr.host, upstream: lr.upstream, https: lr.https }));
+  const mergedManagedRoutes: RouteRow[] = (() => {
+    const seen = new Set<string>();
+    const out: RouteRow[] = [];
+    for (const r of [...existingManagedLiveRoutes, ...routes]) {
+      const key = `${r.host}->${r.upstream}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(r);
+      }
+    }
+    return out;
+  })();
+  const generated =
+    engine === 'singbox' ? '' : formatRoutesConfig(mergedManagedRoutes, engine);
+  const previewText = routes.length > 0 ? generated : remoteRaw || '# Empty configuration';
   const stagedHostSet = new Set(routes.map((r) => `${r.host}->${r.upstream}`));
+  const [armedRemoveLiveKey, setArmedRemoveLiveKey] = useState<string | null>(null);
 
   const applyAndReload = async () => {
     if (!node || applying || engine === 'singbox') return;
+    const opNode = node;
+    const opTarget = nodeTargetFingerprint(opNode);
     setApplying(true);
     try {
+      // P0-04: When there are no staged draft routes, `Reload` MUST ONLY validate and reload the proxy daemon — NEVER delete remote koma-routes.*!
+      if (routes.length === 0) {
+        const reloadOnlyCmd =
+          engine === 'nginx'
+            ? 'nginx -t 2>&1 && systemctl reload nginx 2>&1'
+            : 'caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile 2>&1 && (systemctl reload caddy 2>&1 || caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile 2>&1)';
+        const res = await api.exec(opNode.id, reloadOnlyCmd, opTarget);
+        if (res.exit_code === 0) {
+          toast(`Reloaded ${engine}`);
+          await probeEngine(false);
+        } else {
+          toast(`Reload failed: ${(res.stdout || res.stderr).trim().slice(0, 85)}`);
+        }
+        return;
+      }
+
       const prepAndBackupCmd =
         engine === 'caddy'
           ? `set -e; mkdir -p /etc/caddy/conf.d; touch /etc/caddy/Caddyfile; grep -qF 'import /etc/caddy/conf.d/*.caddy' /etc/caddy/Caddyfile || printf '\\nimport /etc/caddy/conf.d/*.caddy\\n' >> /etc/caddy/Caddyfile; if [ -f '${targetConfPath}' ]; then cp -p '${targetConfPath}' '${targetConfPath}.koma.bak'; else rm -f '${targetConfPath}.koma.bak'; fi`
           : `set -e; mkdir -p /etc/nginx/conf.d; if [ -f '${targetConfPath}' ]; then cp -p '${targetConfPath}' '${targetConfPath}.koma.bak'; else rm -f '${targetConfPath}.koma.bak'; fi`;
 
-      const prepRes = await api.exec(node.id, prepAndBackupCmd);
+      const prepRes = await api.exec(opNode.id, prepAndBackupCmd, opTarget);
       if (prepRes.exit_code !== 0) {
         toast(`Backup failed — configuration untouched: ${(prepRes.stderr || prepRes.stdout).trim().slice(0, 80)}`);
         return;
       }
 
-      if (routes.length > 0) {
-        const file = new File([`${generated}\n`], 'koma-routes.conf', { type: 'text/plain' });
-        await api.uploadFile(node.id, targetConfPath, file);
-      } else {
-        await api.exec(node.id, `rm -f '${targetConfPath}'`);
-      }
+      const file = new File([`${generated}\n`], komaDropInName, { type: 'text/plain' });
+      await api.uploadFile(opNode.id, targetConfPath, file, opTarget);
 
-      // Roll back drop-in file if EITHER validation OR live reload fails (P1-21)
+      // Roll back drop-in file if EITHER validation OR live reload fails
       const rollbackSnippet = `if [ -f '${targetConfPath}.koma.bak' ]; then mv -f '${targetConfPath}.koma.bak' '${targetConfPath}'; else rm -f '${targetConfPath}'; fi`;
       const validateAndReload =
         engine === 'nginx'
           ? `if (nginx -t 2>&1 && systemctl reload nginx 2>&1); then rm -f '${targetConfPath}.koma.bak'; else ${rollbackSnippet}; exit 1; fi`
           : `if (caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile 2>&1 && (systemctl reload caddy 2>&1 || caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile 2>&1)); then rm -f '${targetConfPath}.koma.bak'; else ${rollbackSnippet}; exit 1; fi`;
 
-      const res = await api.exec(node.id, validateAndReload);
+      const res = await api.exec(opNode.id, validateAndReload, opTarget);
       if (res.exit_code === 0) {
-        toast(routes.length > 0 ? `Applied & reloaded ${engine}` : `Reloaded ${engine}`);
+        await saveRoutesForKey([]);
+        toast(`Applied & reloaded ${engine}`);
         await probeEngine(false);
       } else {
         toast(`Apply/reload failed (rolled back): ${(res.stdout || res.stderr).trim().slice(0, 85)}`);
+      }
+    } catch (e) {
+      toast(`Failed: ${String(e)}`);
+    } finally {
+      setApplying(false);
+    }
+  };
+
+  const removeLiveManagedRoute = async (target: { host: string; upstream: string }) => {
+    if (!node || applying || engine === 'singbox') return;
+    const confirmKey = `${sig}:${engine}:${target.host}->${target.upstream}`;
+    if (armedRemoveLiveKey !== confirmKey) {
+      setArmedRemoveLiveKey(confirmKey);
+      window.setTimeout(() => setArmedRemoveLiveKey((cur) => (cur === confirmKey ? null : cur)), 3500);
+      return;
+    }
+    setArmedRemoveLiveKey(null);
+    const opNode = node;
+    const opTarget = nodeTargetFingerprint(opNode);
+    const remaining = existingManagedLiveRoutes.filter(
+      (r) => !(r.host === target.host && r.upstream === target.upstream),
+    );
+    setApplying(true);
+    try {
+      const backupCmd = `set -e; if [ -f '${targetConfPath}' ]; then cp -p '${targetConfPath}' '${targetConfPath}.koma.bak'; else rm -f '${targetConfPath}.koma.bak'; fi`;
+      const prepRes = await api.exec(opNode.id, backupCmd, opTarget);
+      if (prepRes.exit_code !== 0) {
+        toast(`Backup failed: ${(prepRes.stderr || prepRes.stdout).trim().slice(0, 80)}`);
+        return;
+      }
+      if (remaining.length > 0) {
+        const nextText = formatRoutesConfig(remaining, engine);
+        const file = new File([`${nextText}\n`], komaDropInName, { type: 'text/plain' });
+        await api.uploadFile(opNode.id, targetConfPath, file, opTarget);
+      } else {
+        await api.exec(opNode.id, `rm -f '${targetConfPath}'`, opTarget);
+      }
+      const rollbackSnippet = `if [ -f '${targetConfPath}.koma.bak' ]; then mv -f '${targetConfPath}.koma.bak' '${targetConfPath}'; else rm -f '${targetConfPath}'; fi`;
+      const validateAndReload =
+        engine === 'nginx'
+          ? `if (nginx -t 2>&1 && systemctl reload nginx 2>&1); then rm -f '${targetConfPath}.koma.bak'; else ${rollbackSnippet}; exit 1; fi`
+          : `if (caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile 2>&1 && (systemctl reload caddy 2>&1 || caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile 2>&1)); then rm -f '${targetConfPath}.koma.bak'; else ${rollbackSnippet}; exit 1; fi`;
+      const res = await api.exec(opNode.id, validateAndReload, opTarget);
+      if (res.exit_code === 0) {
+        toast(`Removed route ${target.host}`);
+        await probeEngine(false);
+      } else {
+        toast(`Remove failed (rolled back): ${(res.stdout || res.stderr).trim().slice(0, 85)}`);
       }
     } catch (e) {
       toast(`Failed: ${String(e)}`);
@@ -544,6 +630,7 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
     const cleanUp = upstream.trim();
     if (!cleanHost || !cleanUp) return;
     await saveRoutesForKey([...routes, { host: cleanHost, upstream: cleanUp, https }]);
+    setRawConfigOpen(true);
     setHost('');
     setAddOpen(false);
   };
@@ -945,37 +1032,54 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
           </div>
         ) : (
           <>
-            {liveRoutes.map((r) => (
-              <div
-                key={`live-${r.host}-${r.upstream}`}
-                className="px-4 py-3 flex items-center justify-between gap-3 hover:bg-[var(--surface-alt)]"
-              >
-                <div className="flex items-center gap-3 min-w-0 flex-1 mono">
-                  <span className="inline-flex items-center gap-1.5 font-semibold truncate">
-                    {r.https ? (
-                      <Lock size={12} className="text-ok shrink-0" />
-                    ) : (
-                      <Globe size={12} className="ink-muted shrink-0" />
-                    )}
-                    <span>{r.host}</span>
-                  </span>
-                  <ArrowRight size={13} className="ink-muted shrink-0" />
-                  <span className="px-2 py-0.5 rounded surface-alt border hairline text-[11px] capitalize shrink-0">
-                    {engine}
-                  </span>
-                  <ArrowRight size={13} className="ink-muted shrink-0" />
-                  <span className="ink-soft truncate">{r.upstream}</span>
-                </div>
+            {liveRoutes.map((r) => {
+              const canRemoveLive = !r.managedByRelease && r.sourceFile === komaDropInName;
+              const confirmKey = `${sig}:${engine}:${r.host}->${r.upstream}`;
+              const isArmed = armedRemoveLiveKey === confirmKey;
+              return (
+                <div
+                  key={`live-${r.host}-${r.upstream}`}
+                  className="px-4 py-3 flex items-center justify-between gap-3 group hover:bg-[var(--surface-alt)]"
+                >
+                  <div className="flex items-center gap-3 min-w-0 flex-1 mono">
+                    <span className="inline-flex items-center gap-1.5 font-semibold truncate">
+                      {r.https ? (
+                        <Lock size={12} className="text-ok shrink-0" />
+                      ) : (
+                        <Globe size={12} className="ink-muted shrink-0" />
+                      )}
+                      <span>{r.host}</span>
+                    </span>
+                    <ArrowRight size={13} className="ink-muted shrink-0" />
+                    <span className="px-2 py-0.5 rounded surface-alt border hairline text-[11px] capitalize shrink-0">
+                      {engine}
+                    </span>
+                    <ArrowRight size={13} className="ink-muted shrink-0" />
+                    <span className="ink-soft truncate">{r.upstream}</span>
+                  </div>
 
-                <div className="flex items-center gap-2 shrink-0">
-                  <span className="hidden sm:inline mono text-[11px] ink-muted">{r.sourceFile}</span>
-                  <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-ok-soft text-[11px] font-medium">
-                    <span className="dot-healthy" />
-                    <span>{r.managedByRelease ? 'Release · Live' : 'Live'}</span>
-                  </span>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span className="hidden sm:inline mono text-[11px] ink-muted">{r.sourceFile}</span>
+                    <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-ok-soft text-[11px] font-medium">
+                      <span className="dot-healthy" />
+                      <span>{r.managedByRelease ? 'Release · Live' : 'Live'}</span>
+                    </span>
+                    {canRemoveLive && (
+                      <button
+                        type="button"
+                        disabled={applying}
+                        onClick={() => removeLiveManagedRoute(r)}
+                        className={`btn-ghost px-2 py-0.5 text-[11px] text-danger cursor-pointer transition-opacity ${
+                          isArmed ? 'opacity-100 font-semibold' : 'opacity-0 group-hover:opacity-100 focus:opacity-100'
+                        }`}
+                      >
+                        {isArmed ? 'Confirm?' : 'Remove'}
+                      </button>
+                    )}
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
 
             {routes
               .map((r, idx) => ({ r, idx }))
@@ -1050,11 +1154,11 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
               onClick={() => setRawConfigOpen((v) => !v)}
               className="text-[11px] ink-muted hover:ink cursor-pointer"
             >
-              {rawConfigOpen || routes.length > 0 ? 'Hide' : 'Inspect config'}
+              {rawConfigOpen ? 'Hide' : 'Inspect config'}
             </button>
           </div>
         </div>
-        <div className="koma-collapse" data-open={rawConfigOpen || routes.length > 0}>
+        <div className="koma-collapse" data-open={rawConfigOpen}>
           <div className="koma-collapse-inner">
             <pre
               className="p-4 h-56 mono text-xs leading-6 border-t hairline overflow-y-auto whitespace-pre-wrap break-all"
