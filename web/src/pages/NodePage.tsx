@@ -610,9 +610,9 @@ export function NodePage({
     : -1;
 
   return (
-    <section className="page-enter space-y-5">
+    <section className="page-enter md:flex-1 md:min-h-0 md:flex md:flex-col gap-3.5 space-y-4 md:space-y-0">
       {/* Host Identity Header */}
-      <div className="flex flex-wrap items-center justify-between gap-4 border-b hairline pb-3 min-h-[48px]">
+      <div className="shrink-0 flex flex-wrap items-center justify-between gap-4 border-b hairline pb-2.5 min-h-[40px]">
         <div className="flex items-center gap-3 min-w-0">
           {isLoading ? (
             <span className="skel h-5 w-64" />
@@ -650,26 +650,26 @@ export function NodePage({
       </div>
 
       {/* Unified Interactive Hero Dashboard Card */}
-      <div className="panel-card overflow-hidden">
-        <div className="p-5 pb-3 space-y-3">
+      <div className="shrink-0 panel-card overflow-hidden">
+        <div className="px-5 pt-4 pb-2.5 space-y-2">
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0 flex-1">
               <div className="h-4 leading-4 text-xs font-medium ink-muted">{heroTitle}</div>
               {isLoading ? (
                 <div className="mt-1 space-y-1.5">
-                  <span className="skel block h-9 w-28" />
+                  <span className="skel block h-8 w-28" />
                   <span className="skel block h-4 w-56" />
                 </div>
               ) : (
                 <>
                   <div
-                    className={`mono h-9 leading-9 flex items-center text-3xl font-extrabold tracking-tight tabular-nums mt-0.5 ${
+                    className={`mono h-8 leading-8 flex items-center text-2xl sm:text-[28px] font-extrabold tracking-tight tabular-nums mt-0.5 ${
                       !tel.live ? 'text-danger' : currentValueHot ? 'accent' : ''
                     }`}
                   >
                     {heroBigValue}
                   </div>
-                  <div className="mono h-4 leading-4 text-[11px] ink-muted mt-1 truncate tabular-nums">
+                  <div className="mono h-4 leading-4 text-[11px] ink-muted mt-0.5 truncate tabular-nums">
                     {heroSubText}
                   </div>
                 </>
@@ -701,10 +701,10 @@ export function NodePage({
 
           {/* Interactive 60-Slot Time-Scrubbable & Click-to-Pin SVG Chart */}
           {isLoading ? (
-            <div className="skel block w-full h-44 rounded-lg" />
+            <div className="skel block w-full h-32 xl:h-36 rounded-lg" />
           ) : (
             <div className="relative select-none" onMouseLeave={() => setHoverSampleId(null)}>
-              <svg className="w-full h-44 block" viewBox={`0 0 ${svgW} ${svgH}`}>
+              <svg className="w-full h-32 xl:h-36 block" viewBox={`0 0 ${svgW} ${svgH}`}>
                 {[0, 25, 50, 75, 100].map((tick) => {
                   const y = padT + plotH - (tick / 100) * plotH;
                   const lbl =
@@ -838,7 +838,7 @@ export function NodePage({
                 type="button"
                 aria-pressed={isActive}
                 onClick={() => setActiveMetric(m.key)}
-                className={`relative h-[74px] px-4 py-3 flex flex-col justify-between text-left transition-colors cursor-pointer ${
+                className={`relative h-[64px] px-4 py-2.5 flex flex-col justify-between text-left transition-colors cursor-pointer ${
                   isActive ? 'bg-[var(--surface-alt)]' : 'hover:bg-[var(--surface-alt)]'
                 }`}
               >
@@ -875,10 +875,10 @@ export function NodePage({
         </div>
       </div>
 
-      {/* Bottom Grid: Time-Linked Processes (8 cols) + Ports & Daemons (4 cols) */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-        <div className="lg:col-span-8 panel-card flex flex-col">
-          <div className="px-4 h-11 border-b hairline flex items-center justify-between">
+      {/* Bottom Grid: Viewport-Fitted Time-Linked Processes (8 cols) + Ports & Daemons (4 cols) */}
+      <div className="md:flex-1 md:min-h-0 grid grid-cols-1 md:grid-cols-12 md:grid-rows-1 gap-4">
+        <div className="md:col-span-8 panel-card flex flex-col min-h-0">
+          <div className="shrink-0 px-4 h-10 border-b hairline flex items-center justify-between">
             <div className="flex items-center gap-2">
               <span className="text-sm font-semibold">Processes</span>
               {isInspectingHistory && inspectedSample && (
@@ -894,17 +894,16 @@ export function NodePage({
             </span>
           </div>
 
-          <div className="text-xs">
-            <div className="px-4 py-2 grid grid-cols-12 gap-2 text-[11px] font-medium ink-muted surface-alt border-b hairline">
-              <div className="col-span-4">Process</div>
-              <div className="col-span-2 mono">PID</div>
-              <div className="col-span-4">CPU ↓</div>
-              <div className="col-span-2 text-right">Memory</div>
-            </div>
+          <div className="shrink-0 px-4 py-2 grid grid-cols-12 gap-2 text-[11px] font-medium ink-muted surface-alt border-b hairline">
+            <div className="col-span-4">Process</div>
+            <div className="col-span-2 mono">PID</div>
+            <div className="col-span-4">CPU ↓</div>
+            <div className="col-span-2 text-right">Memory</div>
+          </div>
 
-            <div className="divide-y divide-[var(--line)] max-h-[364px] overflow-y-auto">
-              {isLoading ? (
-                skelRows.map((i) => (
+          <div className="flex-1 min-h-0 divide-y divide-[var(--line)] overflow-y-auto text-xs">
+            {isLoading ? (
+              skelRows.map((i) => (
                 <div key={i} className="px-4 py-2.5 grid grid-cols-12 gap-2 items-center">
                   <div className="col-span-4">
                     <span className="skel h-3.5 w-28" />
@@ -1006,14 +1005,13 @@ export function NodePage({
                 );
               })
             )}
-            </div>
           </div>
         </div>
 
-        {/* Side Column: Listening Ports + Active Daemons */}
-        <div className="lg:col-span-4 space-y-4">
-          <div className="panel-card flex flex-col">
-            <div className="px-4 py-2.5 border-b hairline flex items-center justify-between">
+        {/* Side Column: Listening Ports + Active Daemons (evenly filling right column height) */}
+        <div className="md:col-span-4 flex flex-col gap-3.5 min-h-0">
+          <div className="flex-1 min-h-0 panel-card flex flex-col">
+            <div className="shrink-0 px-4 py-2 border-b hairline flex items-center justify-between">
               <span className="text-xs font-semibold">Listening Ports</span>
               <button
                 type="button"
@@ -1023,7 +1021,7 @@ export function NodePage({
                 Firewall →
               </button>
             </div>
-            <div className="divide-y divide-[var(--line)] mono text-xs px-4 max-h-44 overflow-y-auto">
+            <div className="flex-1 min-h-0 divide-y divide-[var(--line)] mono text-xs px-4 overflow-y-auto">
               {isLoading ? (
                 [0, 1, 2].map((i) => (
                   <div key={i} className="py-2 flex justify-between">
@@ -1057,8 +1055,8 @@ export function NodePage({
             </div>
           </div>
 
-          <div className="panel-card flex flex-col">
-            <div className="px-4 py-2.5 border-b hairline flex items-center justify-between">
+          <div className="flex-1 min-h-0 panel-card flex flex-col">
+            <div className="shrink-0 px-4 py-2 border-b hairline flex items-center justify-between">
               <span className="text-xs font-semibold">Daemons</span>
               <button
                 type="button"
@@ -1068,7 +1066,7 @@ export function NodePage({
                 All units →
               </button>
             </div>
-            <div className="divide-y divide-[var(--line)] text-xs px-4 max-h-44 overflow-y-auto">
+            <div className="flex-1 min-h-0 divide-y divide-[var(--line)] text-xs px-4 overflow-y-auto">
               {isLoading ? (
                 [0, 1, 2].map((i) => (
                   <div key={i} className="py-2 flex justify-between">

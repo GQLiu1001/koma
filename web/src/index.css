@@ -138,8 +138,13 @@ body {
 .btn-primary:active, .btn-accent:active, .btn-danger:active, .btn-ghost:active { transform: scale(0.98); }
 
 #workspaceScroll {
-  overflow-y: scroll;
-  scrollbar-gutter: stable;
+  overflow-y: auto;
+}
+
+@media (min-width: 768px) {
+  #workspaceScroll.node-no-outer-scroll {
+    overflow-y: hidden;
+  }
 }
 
 .gui-pill {

@@ -205,8 +205,20 @@ export default function App() {
 
       <div className="flex-1 flex flex-col md:flex-row min-h-0 overflow-hidden">
         <Sidebar activeTab={activeTab} onSelectTab={handleSelectTab} />
-        <div id="workspaceScroll" ref={scrollRef} className="flex-1 overflow-x-hidden min-w-0 min-h-0">
-          <main className="p-4 sm:p-6 lg:p-8 max-w-7xl w-full mx-auto space-y-6 min-w-0">
+        <div
+          id="workspaceScroll"
+          ref={scrollRef}
+          className={`flex-1 overflow-x-hidden min-w-0 min-h-0 ${
+            activeTab === 'node' ? 'node-no-outer-scroll' : ''
+          }`}
+        >
+          <main
+            className={
+              activeTab === 'node'
+                ? 'p-4 sm:px-6 sm:py-4 lg:px-8 lg:py-5 max-w-7xl w-full mx-auto min-w-0 md:h-full md:min-h-0 md:flex md:flex-col'
+                : 'p-4 sm:p-6 lg:p-8 max-w-7xl w-full mx-auto space-y-6 min-w-0'
+            }
+          >
             {activeTab === 'node' && (
               <NodePage
                 booting={booting}
