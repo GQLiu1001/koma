@@ -8,13 +8,13 @@ import { AddNodeModal } from './modals/AddNodeModal';
 import { AiOpsModal } from './modals/AiOpsModal';
 import { CertsModal } from './modals/CertsModal';
 import { GuardModal, type GuardTab } from './modals/GuardModal';
-import { DeployPage } from './pages/DeployPage';
-import { NodePage } from './pages/NodePage';
+import { clearDeployCache, DeployPage } from './pages/DeployPage';
+import { clearNodeCache, NodePage } from './pages/NodePage';
 import { clearProxyCache, ProxyPage, type ProxyEngine } from './pages/ProxyPage';
 import { clearReleaseCache, ReleasePage } from './pages/ReleasePage';
 import { clearRuntimeCache, RuntimePage } from './pages/RuntimePage';
 import { ServicesPage } from './pages/ServicesPage';
-import { SftpPage } from './pages/SftpPage';
+import { clearSftpCache, SftpPage } from './pages/SftpPage';
 import { ShellPage } from './pages/ShellPage';
 import { clearStoreCache, StorePage } from './pages/StorePage';
 import type { BgTaskState } from './api/tasks';
@@ -41,10 +41,16 @@ export default function App() {
   const [nodeHealth, setNodeHealth] = useState<Record<string, NodeReachability>>({});
   const [workspaceEpoch, setWorkspaceEpoch] = useState(0);
   const [shellVisited, setShellVisited] = useState(false);
-  const [releaseFocus, setReleaseFocus] = useState<{ projId: string; envName: string; seq: number } | null>(null);
+  const [releaseFocus, setReleaseFocus] = useState<{
+    nodeId: string;
+    projId: string;
+    envName: string;
+    seq: number;
+  } | null>(null);
   const [version, setVersion] = useState('0.1.0');
   const [pendingApprovals, setPendingApprovals] = useState(0);
-  const [proxyEngine, setProxyEngine] = useState<ProxyEngine>('caddy');
+  const [proxyEngineByNode, setProxyEngineByNode] = useState<Record<string, ProxyEngine>>({});
+  const proxyEngine: ProxyEngine = (currentNodeId && proxyEngineByNode[currentNodeId]) || 'caddy';
   const [obsidian, setObsidian] = useState(() => document.documentElement.classList.contains('obsidian'));
 
   const [addNodeOpen, setAddNodeOpen] = useState(false);
@@ -181,6 +187,7 @@ export default function App() {
           }
           if (t.tab === 'release' && t.context?.projId) {
             setReleaseFocus({
+              nodeId: t.nodeId || currentNodeId,
               projId: t.context.projId,
               envName: t.context.envName || '',
               seq: Date.now(),
@@ -265,7 +272,6 @@ export default function App() {
                 nodes={nodes}
                 currentNodeId={currentNodeId}
                 focusTarget={releaseFocus}
-                onSelectNode={setCurrentNodeId}
                 toast={toast}
               />
             )}
@@ -286,7 +292,8 @@ export default function App() {
                 node={currentNode}
                 engine={proxyEngine}
                 onChangeEngine={(e) => {
-                  setProxyEngine(e);
+                  if (!currentNodeId) return;
+                  setProxyEngineByNode((prev) => ({ ...prev, [currentNodeId]: e }));
                 }}
                 onOpenCerts={() => setCertsOpen(true)}
                 toast={toast}
@@ -355,6 +362,9 @@ export default function App() {
           clearProxyCache();
           clearRuntimeCache();
           clearStoreCache();
+          clearDeployCache();
+          clearNodeCache();
+          clearSftpCache();
           setNodeHealth({});
           setWorkspaceEpoch((n) => n + 1);
           refreshMeta();
@@ -366,7 +376,7 @@ export default function App() {
 
       <CertsModal
         open={certsOpen}
-        nodeId={currentNodeId}
+        node={currentNode}
         engine={proxyEngine === 'nginx' ? 'nginx' : 'caddy'}
         onClose={() => setCertsOpen(false)}
         toast={toast}

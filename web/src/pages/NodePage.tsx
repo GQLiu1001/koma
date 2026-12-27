@@ -62,6 +62,10 @@ const MAX_SAMPLES = 60;
 let nextSampleSeq = 1;
 const nodeCache = new Map<string, NodeCacheEntry>();
 
+export function clearNodeCache() {
+  nodeCache.clear();
+}
+
 const PROCESS_DAEMON_CANDIDATES: Record<string, string[]> = {
   sshd: ['sshd.service', 'ssh.service'],
   'sshd-session': ['sshd.service', 'ssh.service'],
@@ -197,6 +201,15 @@ export function NodePage({
   const [busyDaemon, setBusyDaemon] = useState<string | null>(null);
   const [armedRestartDaemon, setArmedRestartDaemon] = useState<string | null>(null);
 
+  const lastNetRef = useRef<{ sig: string; ts: number; rx: number; tx: number } | null>(
+    initial?.lastNet ?? null,
+  );
+  const inFlightSigsRef = useRef<Set<string>>(new Set());
+  const failStreakRef = useRef(0);
+  const activeSigRef = useRef(sig);
+  activeSigRef.current = sig;
+  const frozenOrderRef = useRef<string[]>([]);
+
   if (boundSig !== sig) {
     setBoundSig(sig);
     setTel(initial?.tel ?? null);
@@ -205,24 +218,16 @@ export function NodePage({
     setPinnedSample(null);
     setExpandedPid(null);
     setArmedRestartDaemon(null);
+    frozenOrderRef.current = [];
   }
 
-  const lastNetRef = useRef<{ sig: string; ts: number; rx: number; tx: number } | null>(
-    initial?.lastNet ?? null,
-  );
-  const inFlightRef = useRef(false);
-  const failStreakRef = useRef(0);
-  const activeSigRef = useRef(sig);
-  activeSigRef.current = sig;
-  const frozenOrderRef = useRef<string[]>([]);
-
   const poll = async (silent = false) => {
-    if (!node || inFlightRef.current) return;
+    if (!node || !sig || inFlightSigsRef.current.has(sig)) return;
     const reqNode = node;
     const reqNodeId = reqNode.id;
     const reqHealthKey = nodeHealthKey(reqNode);
     const reqSig = sig;
-    inFlightRef.current = true;
+    inFlightSigsRef.current.add(reqSig);
     try {
       const now = Date.now();
       const t = await api.telemetry(reqNodeId);
@@ -330,12 +335,12 @@ export function NodePage({
       }
       if (!silent) toast('Telemetry refresh failed');
     } finally {
-      inFlightRef.current = false;
+      inFlightSigsRef.current.delete(reqSig);
     }
   };
 
   useEffect(() => {
-    inFlightRef.current = false;
+    inFlightSigsRef.current.delete(sig);
     failStreakRef.current = 0;
     setHoverSampleId(null);
     setPinnedSample(null);

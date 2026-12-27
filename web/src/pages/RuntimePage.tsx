@@ -92,6 +92,8 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
   const [busyOps, setBusyOps] = useState<Record<string, boolean>>({});
   const [accessContainer, setAccessContainer] = useState<ContainerInfo | null>(null);
 
+  const [armedRmKey, setArmedRmKey] = useState<string | null>(null);
+
   if (boundKey !== cacheKey) {
     setBoundKey(cacheKey);
     setStatus(!nodeId ? 'idle' : cached ? cached.status : 'loading');
@@ -99,13 +101,13 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
     setErrMsg(cached?.errMsg || '');
     setExpandedContainer(null);
     setAccessContainer(null);
+    setArmedRmKey(null);
     setSubTab('containers');
   }
 
   const activeSubKey = `${cacheKey}:${subTab}`;
   const rawTabOut: string | null = rawTabMap[activeSubKey] ?? rawSubTabCache.get(activeSubKey) ?? null;
   const composeDirs: string[] | null = composeMap[activeSubKey] ?? composeSubTabCache.get(activeSubKey) ?? null;
-  const [armedRmKey, setArmedRmKey] = useState<string | null>(null);
 
   const installTaskKey = `rt-install:${cacheKey}`;
   const installTask = useTask(installTaskKey);

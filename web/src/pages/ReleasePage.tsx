@@ -90,9 +90,27 @@ function formatShortTime(iso: string): string {
 interface ReleasePageProps {
   nodes: NodeItem[];
   currentNodeId: string;
-  focusTarget?: { projId: string; envName: string; seq: number } | null;
-  onSelectNode?: (id: string) => void;
+  focusTarget?: { nodeId?: string; projId: string; envName: string; seq: number } | null;
   toast: (msg: string) => void;
+}
+
+function projectStorageKey(nodeId: string, projId: string): string {
+  return nodeId ? `${nodeId}::${projId}` : projId;
+}
+
+function findProjectEntryKey(
+  map: Record<string, ProjectCfg>,
+  nodeId: string,
+  projId: string,
+): string {
+  const scoped = projectStorageKey(nodeId, projId);
+  if (map[scoped]) return scoped;
+  for (const [k, p] of Object.entries(map)) {
+    if (p.id === projId && (p.targetNodeId || '') === (nodeId || '')) {
+      return k;
+    }
+  }
+  return scoped;
 }
 
 interface SlotLiveProbe {
@@ -117,7 +135,7 @@ function allocateNextSlotPortPair(
 ): number {
   const used = new Set<number>();
   for (const p of Object.values(map)) {
-    if (!nodeId || !p.targetNodeId || p.targetNodeId === nodeId) {
+    if (nodeId && p.targetNodeId === nodeId) {
       for (const e of p.envs) {
         used.add(e.bluePort);
         used.add(e.greenPort);
@@ -137,12 +155,15 @@ function allocateNextSlotPortPair(
 
 function hasResourcePrefixCollision(
   map: Record<string, ProjectCfg>,
+  nodeId: string,
   projId: string,
   envName: string,
   ignoreSamePair = false,
 ): boolean {
+  if (!nodeId) return false;
   const targetPrefix = `${projId}-${envName}`.toLowerCase();
   for (const p of Object.values(map)) {
+    if (p.targetNodeId !== nodeId) continue;
     for (const e of p.envs) {
       if (ignoreSamePair && p.id === projId && e.name === envName) continue;
       if (`${p.id}-${e.name}`.toLowerCase() === targetPrefix) {
@@ -172,8 +193,17 @@ type StageState = 'idle' | 'running' | 'ok' | 'failed';
 
 let releaseMapCache: Record<string, ProjectCfg> | null = null;
 
+interface HostReleaseSelection {
+  projId: string;
+  envName: string;
+  releaseTag: string;
+}
+
+const hostSelectionMemory = new Map<string, HostReleaseSelection>();
+
 export function clearReleaseCache() {
   releaseMapCache = null;
+  hostSelectionMemory.clear();
 }
 
 function normalizeLoaded(val: unknown): Record<string, ProjectCfg> {
@@ -183,9 +213,10 @@ function normalizeLoaded(val: unknown): Record<string, ProjectCfg> {
     for (const item of val) {
       if (item && typeof item === 'object' && 'id' in item) {
         const p = item as Partial<ProjectCfg> & { id: string };
-        out[p.id] = {
+        const tNode = p.targetNodeId || '';
+        out[projectStorageKey(tNode, p.id)] = {
           id: p.id,
-          targetNodeId: p.targetNodeId || '',
+          targetNodeId: tNode,
           image: p.image || 'nginx:1.27-alpine',
           containerPort: p.containerPort || 80,
           envs: (p.envs || []).map((e) => ({
@@ -262,11 +293,37 @@ function parsePipelineFromLog(
   return { targetSlot, candidateTag, stages, activities };
 }
 
-export function ReleasePage({ nodes, currentNodeId, focusTarget, onSelectNode, toast }: ReleasePageProps) {
+export function ReleasePage({ nodes, currentNodeId, focusTarget, toast }: ReleasePageProps) {
   const [projMap, setProjMap] = useState<Record<string, ProjectCfg>>(releaseMapCache ?? {});
-  const projects = Object.values(projMap);
-  const [projId, setProjId] = useState(projects[0]?.id ?? '');
-  const [envName, setEnvName] = useState(projects[0]?.envs[0]?.name ?? '');
+  const hostProjects = useMemo(
+    () => (currentNodeId ? Object.values(projMap).filter((p) => p.targetNodeId === currentNodeId) : []),
+    [projMap, currentNodeId],
+  );
+  const unassignedProjects = useMemo(
+    () => (currentNodeId ? Object.values(projMap).filter((p) => !p.targetNodeId) : []),
+    [projMap, currentNodeId],
+  );
+
+  const [selectionByNode, setSelectionByNode] = useState<Record<string, HostReleaseSelection>>(() =>
+    Object.fromEntries(hostSelectionMemory.entries()),
+  );
+  const updateHostSelection = (patch: Partial<HostReleaseSelection>, forNodeId = currentNodeId) => {
+    if (!forNodeId) return;
+    setSelectionByNode((prev) => {
+      const base = prev[forNodeId] || { projId: '', envName: '', releaseTag: '' };
+      const next = { ...base, ...patch };
+      hostSelectionMemory.set(forNodeId, next);
+      return { ...prev, [forNodeId]: next };
+    });
+  };
+
+  const curSel = currentNodeId ? selectionByNode[currentNodeId] : undefined;
+  const curProj = (curSel?.projId ? hostProjects.find((p) => p.id === curSel.projId) : undefined) || hostProjects[0] || null;
+  const curEnv = (curSel?.envName ? curProj?.envs.find((e) => e.name === curSel.envName) : undefined) || curProj?.envs[0] || null;
+  const releaseTag = curSel?.releaseTag || '';
+  const targetNode = nodes.find((n) => n.id === currentNodeId) || null;
+
+  const [boundNodeId, setBoundNodeId] = useState(currentNodeId);
   const [projDrop, setProjDrop] = useState(false);
   const [envDrop, setEnvDrop] = useState(false);
   const projBtnRef = useRef<HTMLButtonElement>(null);
@@ -296,9 +353,8 @@ export function ReleasePage({ nodes, currentNodeId, focusTarget, onSelectNode, t
   const [newVarK, setNewVarK] = useState('');
   const [newVarV, setNewVarV] = useState('');
   const [newVarSec, setNewVarSec] = useState(false);
-  const [releaseTag, setReleaseTag] = useState('');
   const [liveTopo, setLiveTopo] = useState<LiveTopologyState>({
-    status: 'probing',
+    status: curProj ? 'probing' : 'unreachable',
     proxyEngine: 'none',
     routedPort: null,
     blue: { running: false, image: '', httpCode: 0 },
@@ -306,13 +362,42 @@ export function ReleasePage({ nodes, currentNodeId, focusTarget, onSelectNode, t
   });
   const activeViewProbeKeyRef = useRef('');
 
+  // Synchronous Frame-0 host isolation reset when switching top-bar SSH node
+  if (boundNodeId !== currentNodeId) {
+    setBoundNodeId(currentNodeId);
+    setProjDrop(false);
+    setEnvDrop(false);
+    setVerDrop(false);
+    setCustomTagMode(false);
+    setAddProjOpen(false);
+    setAddEnvOpen(false);
+    setEnvDrawerOpen(false);
+    setRawLogOpen(false);
+    setVersionList([]);
+    setLoadingVersions(false);
+    setLiveTopo({
+      status: curProj ? 'probing' : 'unreachable',
+      reason: null,
+      proxyEngine: 'none',
+      routedPort: null,
+      blue: { running: false, image: '', httpCode: 0 },
+      green: { running: false, image: '', httpCode: 0 },
+    });
+  }
+
   useEffect(() => {
     if (!focusTarget?.projId) return;
-    if (projMap[focusTarget.projId]) {
-      setProjId(focusTarget.projId);
-      if (focusTarget.envName) {
-        setEnvName(focusTarget.envName);
-      }
+    const fNode = focusTarget.nodeId || currentNodeId;
+    if (!fNode) return;
+    const key = findProjectEntryKey(projMap, fNode, focusTarget.projId);
+    if (projMap[key]) {
+      updateHostSelection(
+        {
+          projId: focusTarget.projId,
+          ...(focusTarget.envName ? { envName: focusTarget.envName } : {}),
+        },
+        fNode,
+      );
     }
   }, [focusTarget?.seq]);
 
@@ -324,11 +409,6 @@ export function ReleasePage({ nodes, currentNodeId, focusTarget, onSelectNode, t
           const map = normalizeLoaded(res.value);
           releaseMapCache = map;
           setProjMap(map);
-          const list = Object.values(map);
-          if (list.length > 0) {
-            setProjId((cur) => (cur && map[cur] ? cur : list[0].id));
-            setEnvName((cur) => cur || list[0].envs[0]?.name || '');
-          }
         }
       })
       .catch(() => {});
@@ -341,28 +421,56 @@ export function ReleasePage({ nodes, currentNodeId, focusTarget, onSelectNode, t
     return () => window.removeEventListener('focus', onFocus);
   }, []);
 
-  const saveProject = async (proj: ProjectCfg) => {
-    const res = await api.patchState<Record<string, ProjectCfg>>('release_projects', proj.id, proj);
+  const saveProject = async (proj: ProjectCfg, explicitStorageKey?: string) => {
+    const storageKey = explicitStorageKey || findProjectEntryKey(projMap, proj.targetNodeId, proj.id);
+    const res = await api.patchState<Record<string, ProjectCfg>>('release_projects', storageKey, proj);
     const map = normalizeLoaded(res.value);
     releaseMapCache = map;
     setProjMap(map);
   };
 
-  const deleteProject = async (id: string) => {
-    const res = await api.patchState<Record<string, ProjectCfg>>('release_projects', id, null);
+  const deleteProject = async (proj: ProjectCfg) => {
+    const storageKey = findProjectEntryKey(projMap, proj.targetNodeId, proj.id);
+    const res = await api.patchState<Record<string, ProjectCfg>>('release_projects', storageKey, null);
     const map = normalizeLoaded(res.value);
     releaseMapCache = map;
     setProjMap(map);
-    const rem = Object.values(map);
-    setProjId(rem[0]?.id || '');
-    setEnvName(rem[0]?.envs[0]?.name || '');
-    toast(`Deleted project ${id}`);
+    if (proj.targetNodeId) {
+      const rem = Object.values(map).filter((p) => p.targetNodeId === proj.targetNodeId);
+      updateHostSelection(
+        {
+          projId: rem[0]?.id || '',
+          envName: rem[0]?.envs[0]?.name || '',
+          releaseTag: rem[0]?.image || '',
+        },
+        proj.targetNodeId,
+      );
+    }
+    toast(`Deleted project ${proj.id}`);
   };
 
-  const curProj = (projId && projMap[projId]) || projects[0] || null;
-  const curEnv = curProj?.envs.find((e) => e.name === envName) || curProj?.envs[0] || null;
-  const effectiveNodeId = curProj?.targetNodeId || currentNodeId;
-  const targetNode = nodes.find((n) => n.id === effectiveNodeId) || null;
+  const attachUnassignedProject = async (proj: ProjectCfg) => {
+    if (!currentNodeId) return;
+    if (hostProjects.some((p) => p.id === proj.id)) {
+      toast(`Project '${proj.id}' already exists on ${currentNodeId}`);
+      return;
+    }
+    for (const e of proj.envs) {
+      if (hasResourcePrefixCollision(projMap, currentNodeId, proj.id, e.name)) {
+        toast(`'${proj.id}-${e.name}' collides with an existing project on ${currentNodeId}`);
+        return;
+      }
+    }
+    const oldKey = findProjectEntryKey(projMap, '', proj.id);
+    const newKey = projectStorageKey(currentNodeId, proj.id);
+    const assigned: ProjectCfg = { ...proj, targetNodeId: currentNodeId };
+    if (oldKey !== newKey && projMap[oldKey]) {
+      await api.patchState<Record<string, ProjectCfg>>('release_projects', oldKey, null);
+    }
+    await saveProject(assigned, newKey);
+    updateHostSelection({ projId: assigned.id, envName: assigned.envs[0]?.name || '', releaseTag: assigned.image });
+    toast(`Attached ${assigned.id} to ${currentNodeId}`);
+  };
 
   const activeDiscoverRef = useRef('');
 
@@ -373,7 +481,10 @@ export function ReleasePage({ nodes, currentNodeId, focusTarget, onSelectNode, t
     }
     const { repo } = splitImageRepoAndTag(curProj.image);
     if (!repo) return;
-    const reqKey = `${curProj.id}|${repo}|${curProj.githubRepo || ''}|${targetNode?.id || ''}`;
+    const discoverNodeId = targetNode?.id || currentNodeId;
+    const discoverProjId = curProj.id;
+    const discoverEnvName = curEnv?.name || '';
+    const reqKey = `${discoverNodeId}|${discoverProjId}|${repo}|${curProj.githubRepo || ''}`;
     activeDiscoverRef.current = reqKey;
     setLoadingVersions(true);
 
@@ -562,15 +673,32 @@ fi | grep -v ':<none>$' | sort -u`,
     setVersionList(merged);
     setLoadingVersions(false);
 
-    if (autoSelectLatest && firstReady) {
+    if (autoSelectLatest && firstReady && discoverNodeId) {
       const autoPick = firstVerifiedReady?.fullImage || curProj.image;
-      setReleaseTag((prev) => {
-        if (!prev) return autoPick;
-        const parsedPrev = splitImageRepoAndTag(prev);
-        if (parsedPrev.repo !== repo || (parsedPrev.tag === 'latest' && firstVerifiedReady)) {
-          return autoPick;
+      setSelectionByNode((prev) => {
+        const base = prev[discoverNodeId] || {
+          projId: discoverProjId,
+          envName: discoverEnvName,
+          releaseTag: '',
+        };
+        if (base.projId && base.projId !== discoverProjId) return prev;
+        let nextTag = base.releaseTag;
+        if (!nextTag) {
+          nextTag = autoPick;
+        } else {
+          const parsedPrev = splitImageRepoAndTag(nextTag);
+          if (parsedPrev.repo !== repo || (parsedPrev.tag === 'latest' && firstVerifiedReady)) {
+            nextTag = autoPick;
+          }
         }
-        return prev;
+        if (nextTag === base.releaseTag && base.projId === discoverProjId) return prev;
+        const nextSel: HostReleaseSelection = {
+          projId: base.projId || discoverProjId,
+          envName: base.envName || discoverEnvName,
+          releaseTag: nextTag,
+        };
+        hostSelectionMemory.set(discoverNodeId, nextSel);
+        return { ...prev, [discoverNodeId]: nextSel };
       });
     }
   };
@@ -579,7 +707,7 @@ fi | grep -v ':<none>$' | sort -u`,
     setGhRepoDraft(curProj?.githubRepo || '');
     setCustomTagMode(false);
     discoverVersions(true);
-  }, [curProj?.id, curProj?.image, curProj?.githubRepo, targetNode?.id]);
+  }, [currentNodeId, curProj?.id, curProj?.image, curProj?.githubRepo, targetNode?.id]);
 
   const saveGithubRepoLink = async () => {
     if (!curProj) return;
@@ -592,7 +720,7 @@ fi | grep -v ':<none>$' | sort -u`,
     toast(cleanGh ? `Linked GitHub CI: ${cleanGh}` : 'Unlinked GitHub repository');
   };
 
-  const releaseTaskKey = `release:${curProj?.id || '_'}:${curEnv?.name || '_'}`;
+  const releaseTaskKey = `release:${currentNodeId || '_'}:${curProj?.id || '_'}:${curEnv?.name || '_'}`;
   const releaseTask = useTask(releaseTaskKey);
   const releasing = Boolean(releaseTask?.running);
   const releaseLog = releaseTask?.log || '';
@@ -688,17 +816,21 @@ fi | grep -v ':<none>$' | sort -u`,
   }, [currentViewProbeKey, releasing]);
 
   const createProject = async () => {
+    if (!currentNodeId) {
+      toast('Connect an SSH host first');
+      return;
+    }
     const clean = newProjId.trim().replace(/[^a-zA-Z0-9_-]/g, '');
     if (!clean) {
       toast('Enter a valid project name');
       return;
     }
-    if (projMap[clean]) {
-      toast(`Project '${clean}' already exists`);
+    if (hostProjects.some((p) => p.id === clean)) {
+      toast(`Project '${clean}' already exists on ${currentNodeId}`);
       return;
     }
-    if (hasResourcePrefixCollision(projMap, clean, 'production')) {
-      toast(`Project name '${clean}' collides with an existing project-environment container prefix`);
+    if (hasResourcePrefixCollision(projMap, currentNodeId, clean, 'production')) {
+      toast(`Project name '${clean}' collides with an existing project-environment container prefix on ${currentNodeId}`);
       return;
     }
     const basePort = allocateNextSlotPortPair(projMap, currentNodeId);
@@ -722,10 +854,8 @@ fi | grep -v ':<none>$' | sort -u`,
       ],
     };
     try {
-      await saveProject(p);
-      setProjId(p.id);
-      setEnvName('production');
-      setReleaseTag(p.image);
+      await saveProject(p, projectStorageKey(currentNodeId, p.id));
+      updateHostSelection({ projId: p.id, envName: 'production', releaseTag: p.image });
       setNewProjId('');
       setNewProjGhRepo('');
       setAddProjOpen(false);
@@ -735,7 +865,7 @@ fi | grep -v ':<none>$' | sort -u`,
   };
 
   const createEnv = async () => {
-    if (!curProj) return;
+    if (!curProj || !currentNodeId) return;
     const rawTrimmed = newEnvName.trim().toLowerCase();
     if (!/^[a-z0-9_]+$/.test(rawTrimmed)) {
       toast('Environment name must use lowercase letters, digits, or underscores (no hyphens)');
@@ -746,24 +876,22 @@ fi | grep -v ':<none>$' | sort -u`,
       toast(`Environment '${clean}' already exists`);
       return;
     }
-    if (hasResourcePrefixCollision(projMap, curProj.id, clean)) {
-      toast(`'${curProj.id}-${clean}' collides with another project/environment resource name`);
+    if (hasResourcePrefixCollision(projMap, currentNodeId, curProj.id, clean)) {
+      toast(`'${curProj.id}-${clean}' collides with another project/environment resource name on ${currentNodeId}`);
       return;
     }
-    const p1 = parseInt(newEnvPort, 10) || allocateNextSlotPortPair(projMap, effectiveNodeId, curProj.envs);
-    const conflict = Object.values(projMap).some(
-      (p) =>
-        (!p.targetNodeId || p.targetNodeId === effectiveNodeId) &&
-        p.envs.some(
-          (e) =>
-            e.bluePort === p1 ||
-            e.greenPort === p1 ||
-            e.bluePort === p1 + 1 ||
-            e.greenPort === p1 + 1,
-        ),
+    const p1 = parseInt(newEnvPort, 10) || allocateNextSlotPortPair(projMap, currentNodeId, curProj.envs);
+    const conflict = hostProjects.some((p) =>
+      p.envs.some(
+        (e) =>
+          e.bluePort === p1 ||
+          e.greenPort === p1 ||
+          e.bluePort === p1 + 1 ||
+          e.greenPort === p1 + 1,
+      ),
     );
     if (conflict) {
-      toast(`Ports ${p1}/${p1 + 1} are already assigned to another release slot on this host`);
+      toast(`Ports ${p1}/${p1 + 1} are already assigned to another release slot on ${currentNodeId}`);
       return;
     }
     const nextEnv: EnvCfg = {
@@ -776,9 +904,10 @@ fi | grep -v ':<none>$' | sort -u`,
       vars: [{ k: 'APP_ENV', v: clean, secret: false }],
     };
     try {
-      const latestProj = releaseMapCache?.[curProj.id] || curProj;
-      await saveProject({ ...latestProj, envs: [...latestProj.envs, nextEnv] });
-      setEnvName(clean);
+      const storageKey = findProjectEntryKey(releaseMapCache ?? projMap, currentNodeId, curProj.id);
+      const latestProj = releaseMapCache?.[storageKey] || curProj;
+      await saveProject({ ...latestProj, envs: [...latestProj.envs, nextEnv] }, storageKey);
+      updateHostSelection({ projId: curProj.id, envName: clean });
       setAddEnvOpen(false);
     } catch {
       toast('Failed to save environment');
@@ -786,13 +915,20 @@ fi | grep -v ':<none>$' | sort -u`,
   };
 
   const addEnvVar = async () => {
-    if (!curProj || !curEnv) return;
+    if (!curProj || !curEnv || !currentNodeId) return;
     const k = newVarK.trim().replace(/[^a-zA-Z0-9_]/g, '');
     if (!k) return;
-    const latestProj = releaseMapCache?.[curProj.id] || curProj;
+    const storageKey = findProjectEntryKey(releaseMapCache ?? projMap, currentNodeId, curProj.id);
+    const latestProj = releaseMapCache?.[storageKey] || curProj;
     const latestEnv = latestProj.envs.find((e) => e.name === curEnv.name) || curEnv;
     const nextVars = [...latestEnv.vars.filter((x) => x.k !== k), { k, v: newVarV, secret: newVarSec }];
-    const res = await api.patchReleaseEnv<Record<string, ProjectCfg>>(curProj.id, curEnv.name, { vars: nextVars });
+    const res = await api.patchReleaseEnv<Record<string, ProjectCfg>>(
+      curProj.id,
+      curEnv.name,
+      { vars: nextVars },
+      undefined,
+      currentNodeId,
+    );
     const map = normalizeLoaded(res.value);
     releaseMapCache = map;
     setProjMap(map);
@@ -802,11 +938,18 @@ fi | grep -v ':<none>$' | sort -u`,
   };
 
   const removeEnvVar = async (key: string) => {
-    if (!curProj || !curEnv) return;
-    const latestProj = releaseMapCache?.[curProj.id] || curProj;
+    if (!curProj || !curEnv || !currentNodeId) return;
+    const storageKey = findProjectEntryKey(releaseMapCache ?? projMap, currentNodeId, curProj.id);
+    const latestProj = releaseMapCache?.[storageKey] || curProj;
     const latestEnv = latestProj.envs.find((e) => e.name === curEnv.name) || curEnv;
     const nextVars = latestEnv.vars.filter((v) => v.k !== key);
-    const res = await api.patchReleaseEnv<Record<string, ProjectCfg>>(curProj.id, curEnv.name, { vars: nextVars });
+    const res = await api.patchReleaseEnv<Record<string, ProjectCfg>>(
+      curProj.id,
+      curEnv.name,
+      { vars: nextVars },
+      undefined,
+      currentNodeId,
+    );
     const map = normalizeLoaded(res.value);
     releaseMapCache = map;
     setProjMap(map);
@@ -823,8 +966,8 @@ fi | grep -v ':<none>$' | sort -u`,
       toast('Verify live routing topology first so active traffic is never interrupted');
       return;
     }
-    if (hasResourcePrefixCollision(projMap, curProj.id, curEnv.name, true)) {
-      toast(`Resource prefix '${curProj.id}-${curEnv.name}' collides with another project — rename before releasing`);
+    if (hasResourcePrefixCollision(projMap, targetNode.id, curProj.id, curEnv.name, true)) {
+      toast(`Resource prefix '${curProj.id}-${curEnv.name}' collides with another project on ${targetNode.id} — rename before releasing`);
       return;
     }
     const prevSlotImg = targetSlot === 'blue' ? curEnv.blueImage : curEnv.greenImage;
@@ -1023,57 +1166,60 @@ fi | grep -v ':<none>$' | sort -u`,
       <div className="flex flex-wrap items-center justify-between gap-4 border-b hairline pb-3 min-h-[48px]">
         <div className="flex items-center gap-2.5 flex-wrap">
           <h1 className="text-lg font-bold tracking-tight">Release</h1>
-          <span className="ink-muted">/</span>
 
-          <button
-            ref={projBtnRef}
-            type="button"
-            onClick={() => setProjDrop((v) => !v)}
-            className="flex items-center gap-2 px-2.5 py-1 rounded-lg border hairline surface hover:bg-[var(--surface-alt)] text-xs font-semibold cursor-pointer"
-          >
-            <span>{curProj ? curProj.id : 'Select project'}</span>
-            <ChevronDown size={13} className="ink-muted" />
-          </button>
+          {hostProjects.length > 0 && (
+            <>
+              <span className="ink-muted">/</span>
 
-          <PortalDropdown open={projDrop} onClose={() => setProjDrop(false)} triggerRef={projBtnRef} minWidth={220}>
-            {projects.length === 0 ? (
-              <div className="px-3 py-3 text-center text-xs ink-muted">No projects yet</div>
-            ) : (
-              projects.map((p) => (
-                <div
-                  key={p.id}
-                  className="w-full px-2.5 py-1.5 rounded-lg flex items-center justify-between text-xs hover:bg-[var(--surface-alt)]"
-                >
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setProjId(p.id);
-                      setEnvName(p.envs[0]?.name || '');
-                      setReleaseTag(p.image);
-                      setProjDrop(false);
-                    }}
-                    className="flex-1 text-left font-semibold truncate cursor-pointer"
+              <button
+                ref={projBtnRef}
+                type="button"
+                onClick={() => setProjDrop((v) => !v)}
+                className="flex items-center gap-2 px-2.5 py-1 rounded-lg border hairline surface hover:bg-[var(--surface-alt)] text-xs font-semibold cursor-pointer"
+              >
+                <span>{curProj ? curProj.id : 'Select project'}</span>
+                <ChevronDown size={13} className="ink-muted" />
+              </button>
+
+              <PortalDropdown open={projDrop} onClose={() => setProjDrop(false)} triggerRef={projBtnRef} minWidth={220}>
+                {hostProjects.map((p) => (
+                  <div
+                    key={p.id}
+                    className="w-full px-2.5 py-1.5 rounded-lg flex items-center justify-between text-xs hover:bg-[var(--surface-alt)]"
                   >
-                    {p.id}
-                  </button>
-                  <div className="flex items-center gap-1.5">
-                    {p.id === curProj?.id && <span className="text-ok font-bold">✓</span>}
                     <button
                       type="button"
                       onClick={() => {
+                        updateHostSelection({
+                          projId: p.id,
+                          envName: p.envs[0]?.name || '',
+                          releaseTag: p.image,
+                        });
                         setProjDrop(false);
-                        deleteProject(p.id);
                       }}
-                      className="ink-muted hover:ink px-1 cursor-pointer"
-                      title="Delete project"
+                      className="flex-1 text-left font-semibold truncate cursor-pointer"
                     >
-                      ×
+                      {p.id}
                     </button>
+                    <div className="flex items-center gap-1.5">
+                      {p.id === curProj?.id && <span className="text-ok font-bold">✓</span>}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setProjDrop(false);
+                          deleteProject(p);
+                        }}
+                        className="ink-muted hover:ink px-1 cursor-pointer"
+                        title="Delete project"
+                      >
+                        ×
+                      </button>
+                    </div>
                   </div>
-                </div>
-              ))
-            )}
-          </PortalDropdown>
+                ))}
+              </PortalDropdown>
+            </>
+          )}
 
           {curProj && (
             <>
@@ -1094,7 +1240,7 @@ fi | grep -v ':<none>$' | sort -u`,
                     key={e.name}
                     type="button"
                     onClick={() => {
-                      setEnvName(e.name);
+                      updateHostSelection({ projId: curProj.id, envName: e.name });
                       setEnvDrop(false);
                     }}
                     className="w-full text-left px-3 py-2 rounded-lg flex items-center justify-between text-xs hover:bg-[var(--surface-alt)] cursor-pointer"
@@ -1111,7 +1257,7 @@ fi | grep -v ':<none>$' | sort -u`,
                     type="button"
                     onClick={() => {
                       setEnvDrop(false);
-                      setNewEnvPort(String(allocateNextSlotPortPair(projMap, effectiveNodeId, curProj.envs)));
+                      setNewEnvPort(String(allocateNextSlotPortPair(projMap, currentNodeId, curProj.envs)));
                       setAddEnvOpen(true);
                     }}
                     className="w-full text-left px-3 py-1.5 rounded-lg text-xs ink-soft hover:bg-[var(--surface-alt)] cursor-pointer"
@@ -1137,8 +1283,9 @@ fi | grep -v ':<none>$' | sort -u`,
           )}
           <button
             type="button"
+            disabled={!currentNodeId}
             onClick={() => setAddProjOpen(true)}
-            className="btn-ghost px-2.5 py-1.5 text-xs inline-flex items-center gap-1 cursor-pointer"
+            className="btn-ghost px-2.5 py-1.5 text-xs inline-flex items-center gap-1 cursor-pointer disabled:opacity-45"
           >
             <Plus size={13} />
             <span>Project</span>
@@ -1146,21 +1293,50 @@ fi | grep -v ':<none>$' | sort -u`,
         </div>
       </div>
 
+      {unassignedProjects.length > 0 && currentNodeId && (
+        <div className="panel-card px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <span className="ink-soft">
+            Unassigned imported project{unassignedProjects.length > 1 ? 's' : ''}:{' '}
+            <b className="mono ink">{unassignedProjects.map((p) => p.id).join(', ')}</b>
+          </span>
+          <div className="flex items-center gap-2">
+            {unassignedProjects.map((p) => (
+              <button
+                key={p.id}
+                type="button"
+                onClick={() => attachUnassignedProject(p)}
+                className="btn-ghost px-2.5 py-1 text-xs cursor-pointer"
+              >
+                Attach {p.id} to {currentNodeId}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
       {!curProj || !curEnv ? (
         <div className="panel-card topology-canvas p-12 text-center space-y-3">
           <div className="text-sm font-semibold">Zero-downtime Blue-Green Releases</div>
           <div className="text-xs ink-muted max-w-md mx-auto">
-            Create a project to visualize live traffic routing, probe candidate containers before switching upstream, and roll back automatically on failure.
+            {currentNodeId ? (
+              <>
+                No release projects on <b className="mono ink">{currentNodeId}</b> yet. Create a project for this host to visualize live traffic routing, probe candidate containers before switching upstream, and roll back automatically on failure.
+              </>
+            ) : (
+              'Connect an SSH host first, then create a project to visualize live traffic routing and run zero-downtime blue-green switches.'
+            )}
           </div>
-          <div className="pt-2">
-            <button
-              type="button"
-              onClick={() => setAddProjOpen(true)}
-              className="btn-accent px-4 py-2 text-xs cursor-pointer"
-            >
-              Create First Project
-            </button>
-          </div>
+          {currentNodeId && (
+            <div className="pt-2">
+              <button
+                type="button"
+                onClick={() => setAddProjOpen(true)}
+                className="btn-accent px-4 py-2 text-xs cursor-pointer"
+              >
+                Create First Project
+              </button>
+            </div>
+          )}
         </div>
       ) : (
         <div className="space-y-4">
@@ -1182,7 +1358,7 @@ fi | grep -v ':<none>$' | sort -u`,
                           <GitCommit size={14} className="ink-muted shrink-0" />
                           <input
                             value={activeTargetImage}
-                            onChange={(e) => setReleaseTag(e.target.value)}
+                            onChange={(e) => updateHostSelection({ projId: curProj.id, releaseTag: e.target.value })}
                             placeholder="registry.example.com/ns/app:tag"
                             className="w-full bg-transparent mono text-xs font-medium focus:outline-none"
                           />
@@ -1275,7 +1451,7 @@ fi | grep -v ':<none>$' | sort -u`,
                                 type="button"
                                 disabled={disabled}
                                 onClick={() => {
-                                  setReleaseTag(v.fullImage);
+                                  updateHostSelection({ projId: curProj.id, releaseTag: v.fullImage });
                                   setVerDrop(false);
                                 }}
                                 className={`w-full text-left px-2.5 py-2 rounded-lg flex items-center justify-between gap-3 text-xs transition-colors ${
@@ -1358,20 +1534,6 @@ fi | grep -v ':<none>$' | sort -u`,
                   </div>
 
                   <div className="flex items-center gap-2 shrink-0">
-                    <span
-                      className={`px-2 py-1 rounded-md border text-[11px] mono shrink-0 ${
-                        curProj.targetNodeId && curProj.targetNodeId !== currentNodeId
-                          ? 'bg-accent-soft border-[var(--accent)] font-semibold'
-                          : 'surface-alt hairline ink-soft'
-                      }`}
-                      title={
-                        targetNode
-                          ? `Target host: ${targetNode.id} (${targetNode.user}@${targetNode.host}:${targetNode.port})`
-                          : 'Target host missing'
-                      }
-                    >
-                      Host: <b className="ink">{targetNode ? targetNode.id : curProj.targetNodeId || 'None'}</b>
-                    </span>
                     <button
                       type="button"
                       disabled={!canInstantRollback}
@@ -1414,34 +1576,6 @@ fi | grep -v ':<none>$' | sort -u`,
               </div>
             );
           })()}
-
-          {curProj.targetNodeId && curProj.targetNodeId !== currentNodeId && (
-            <div className="panel-card px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs border-[var(--accent)] bg-accent-soft">
-              <span>
-                Project <b>{curProj.id}</b> is bound to host <b className="mono">{curProj.targetNodeId}</b>, while the top bar currently displays <b className="mono">{currentNodeId || 'no host'}</b>.
-              </span>
-              <div className="flex items-center gap-2">
-                {targetNode && onSelectNode && (
-                  <button
-                    type="button"
-                    onClick={() => onSelectNode(targetNode.id)}
-                    className="btn-ghost px-2.5 py-1 text-xs cursor-pointer"
-                  >
-                    View {targetNode.id}
-                  </button>
-                )}
-                {currentNodeId && (
-                  <button
-                    type="button"
-                    onClick={() => saveProject({ ...curProj, targetNodeId: currentNodeId })}
-                    className="btn-primary px-2.5 py-1 text-xs cursor-pointer"
-                  >
-                    Bind to {currentNodeId}
-                  </button>
-                )}
-              </div>
-            </div>
-          )}
 
           {(proxyDrift || routingAmbiguous) && (
             <div className="panel-card px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs border-[var(--accent)] bg-accent-soft">

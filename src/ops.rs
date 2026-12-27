@@ -1013,7 +1013,7 @@ pub fn check_release_prefix_collision(
             continue;
         }
         let other_node = p.get("targetNodeId").and_then(|s| s.as_str()).unwrap_or("");
-        if !other_node.is_empty() && other_node != node_id {
+        if other_node != node_id {
             continue;
         }
         if let Some(envs) = p.get("envs").and_then(|v| v.as_array()) {

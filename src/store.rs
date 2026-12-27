@@ -386,22 +386,46 @@ impl Store {
             .map(normalize_state_value_to_map)
             .unwrap_or_default();
 
-        let Some(proj_val) = obj.get_mut(proj_id) else {
-            // Project was deleted while task was in flight -> do NOT resurrect!
-            return Ok((Value::Object(obj), false));
+        // Support both host-scoped keys (`<nodeId>::<projId>`) and legacy unscoped keys (`<projId>`)
+        // so two different SSH hosts can safely own same-named Release projects without colliding.
+        let resolved_key: Option<String> = if let Some(exp_node) =
+            expected_target_node_id.filter(|s| !s.trim().is_empty())
+        {
+            let scoped = format!("{exp_node}::{proj_id}");
+            if obj.contains_key(&scoped) {
+                Some(scoped)
+            } else if obj
+                .get(proj_id)
+                .and_then(|p| p.get("targetNodeId"))
+                .and_then(|s| s.as_str())
+                == Some(exp_node)
+            {
+                Some(proj_id.to_string())
+            } else {
+                None
+            }
+        } else if obj.contains_key(proj_id) {
+            Some(proj_id.to_string())
+        } else {
+            let matches: Vec<String> = obj
+                .iter()
+                .filter(|(_k, p)| p.get("id").and_then(|s| s.as_str()) == Some(proj_id))
+                .map(|(k, _)| k.clone())
+                .collect();
+            if matches.len() == 1 {
+                matches.into_iter().next()
+            } else {
+                None
+            }
         };
 
-        // P1-07: If the project was rebound to a different targetNodeId while the release was running,
-        // refuse to write Host A's release state/history onto Host B's project!
-        if let Some(exp_node) = expected_target_node_id.filter(|s| !s.trim().is_empty()) {
-            let cur_node = proj_val
-                .get("targetNodeId")
-                .and_then(|s| s.as_str())
-                .unwrap_or("");
-            if cur_node != exp_node {
-                return Ok((Value::Object(obj), false));
-            }
-        }
+        let Some(target_key) = resolved_key else {
+            // Project was deleted or bound to a different host while task was in flight -> do NOT touch!
+            return Ok((Value::Object(obj), false));
+        };
+        let Some(proj_val) = obj.get_mut(&target_key) else {
+            return Ok((Value::Object(obj), false));
+        };
 
         if let Some(img) = project_image.filter(|s| !s.trim().is_empty()) {
             if let Some(p_obj) = proj_val.as_object_mut() {
@@ -570,13 +594,17 @@ impl Store {
                                 .map(normalize_state_value_to_map)
                                 .unwrap_or_default();
                             for (sub_k, mut sub_v) in incoming_map {
-                                if local_map.contains_key(&sub_k) {
-                                    continue;
-                                }
-                                // P1-22: If bundle project targets a node ID whose local server IP differs from the bundle's node IP,
-                                // clear targetNodeId so it never auto-binds to the wrong local server!
                                 if k == "release_projects" {
+                                    // P1-22: If bundle project targets a node ID whose local server IP differs from the bundle's node IP,
+                                    // clear targetNodeId so it never auto-binds to the wrong local server!
+                                    let mut eff_node = String::new();
+                                    let mut eff_id = sub_k.clone();
                                     if let Some(p_obj) = sub_v.as_object_mut() {
+                                        if let Some(pid) = p_obj.get("id").and_then(|s| s.as_str()) {
+                                            if !pid.trim().is_empty() {
+                                                eff_id = pid.to_string();
+                                            }
+                                        }
                                         let t_id = p_obj
                                             .get("targetNodeId")
                                             .and_then(|s| s.as_str())
@@ -584,10 +612,36 @@ impl Store {
                                             .to_string();
                                         if !t_id.is_empty() && conflicting_node_ids.contains(&t_id) {
                                             p_obj.insert("targetNodeId".to_string(), Value::String(String::new()));
+                                        } else {
+                                            eff_node = t_id;
                                         }
                                     }
+                                    // Skip if local store already has this exact (targetNodeId, projId)
+                                    let dup_on_same_host = !eff_node.is_empty()
+                                        && local_map.values().any(|lp| {
+                                            lp.get("id").and_then(|s| s.as_str()) == Some(eff_id.as_str())
+                                                && lp.get("targetNodeId").and_then(|s| s.as_str())
+                                                    == Some(eff_node.as_str())
+                                        });
+                                    if dup_on_same_host {
+                                        continue;
+                                    }
+                                    if local_map.contains_key(&sub_k) {
+                                        if !eff_node.is_empty() {
+                                            let scoped_k = format!("{eff_node}::{eff_id}");
+                                            if !local_map.contains_key(&scoped_k) {
+                                                local_map.insert(scoped_k, sub_v);
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    local_map.insert(sub_k, sub_v);
+                                } else {
+                                    if local_map.contains_key(&sub_k) {
+                                        continue;
+                                    }
+                                    local_map.insert(sub_k, sub_v);
                                 }
-                                local_map.insert(sub_k, sub_v);
                             }
                             self.set_ui_state(k, &serde_json::to_string(&Value::Object(local_map))?)?;
                         }
@@ -1027,6 +1081,17 @@ fn redact_state_secrets(key: &str, val: &mut Value) {
                         }
                     }
                 }
+                if let Some(by_node) = obj.get_mut("byNode").and_then(|v| v.as_object_mut()) {
+                    for (_nid, entry) in by_node.iter_mut() {
+                        if let Some(e_obj) = entry.as_object_mut() {
+                            if e_obj.get("target").and_then(|v| v.as_str()).unwrap_or("local") != "local" {
+                                if e_obj.contains_key("path") {
+                                    e_obj.insert("path".to_string(), Value::String(String::new()));
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         _ => {}
@@ -1080,8 +1145,22 @@ fn preserve_existing_project_secrets(
     existing: &serde_json::Map<String, Value>,
     verified_same_target_fps: &std::collections::HashMap<String, String>,
 ) {
-    for (proj_id, inc_proj) in incoming.iter_mut() {
-        let Some(old_proj) = existing.get(proj_id) else {
+    for (proj_key, inc_proj) in incoming.iter_mut() {
+        let inc_id = inc_proj
+            .get("id")
+            .and_then(|s| s.as_str())
+            .unwrap_or(proj_key.as_str());
+        let inc_node = inc_proj.get("targetNodeId").and_then(|s| s.as_str()).unwrap_or("");
+        let old_proj_opt = existing.get(proj_key).or_else(|| {
+            if inc_node.is_empty() {
+                return None;
+            }
+            existing.values().find(|op| {
+                op.get("id").and_then(|s| s.as_str()) == Some(inc_id)
+                    && op.get("targetNodeId").and_then(|s| s.as_str()) == Some(inc_node)
+            })
+        });
+        let Some(old_proj) = old_proj_opt else {
             continue;
         };
         // P0-07 & P0-08: Only restore local secrets if:
@@ -1466,5 +1545,51 @@ mod tests {
         let audit_after = s1.list_audit(10).unwrap();
         assert_eq!(audit_after[0].status, "INTERRUPTED");
         let _ = std::fs::remove_file(tmp);
+    }
+
+    #[test]
+    fn per_host_release_projects_isolate_same_project_name_across_nodes() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .set_ui_state(
+                "release_projects",
+                &serde_json::to_string(&json!({
+                    "host-a::api": {
+                        "id": "api",
+                        "targetNodeId": "host-a",
+                        "image": "reg.example.com/ns/api:v1",
+                        "envs": [{ "name": "prod", "activeSlot": "blue", "vars": [{ "k": "REGION", "v": "east", "secret": false }] }]
+                    },
+                    "host-b::api": {
+                        "id": "api",
+                        "targetNodeId": "host-b",
+                        "image": "ghcr.io/ns/api:v1",
+                        "envs": [{ "name": "prod", "activeSlot": null, "vars": [{ "k": "REGION", "v": "west", "secret": false }] }]
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+        let (updated, applied) = store
+            .patch_release_project_env(
+                "api",
+                "prod",
+                Some("ghcr.io/ns/api:v2"),
+                Some("host-b"),
+                &json!({ "activeSlot": "green", "deployedImage": "ghcr.io/ns/api:v2" }),
+            )
+            .unwrap();
+        assert!(applied);
+        assert_eq!(updated["host-b::api"]["envs"][0]["activeSlot"], "green");
+        assert_eq!(updated["host-b::api"]["image"], "ghcr.io/ns/api:v2");
+        // Host A's same-named project must remain completely untouched!
+        assert_eq!(updated["host-a::api"]["envs"][0]["activeSlot"], "blue");
+        assert_eq!(updated["host-a::api"]["image"], "reg.example.com/ns/api:v1");
+        assert_eq!(updated["host-a::api"]["envs"][0]["vars"][0]["v"], "east");
+
+        let raw = store.get_ui_state("release_projects").unwrap();
+        crate::ops::check_release_prefix_collision(raw.as_deref(), "host-b", "api", "prod").unwrap();
+        crate::ops::check_release_prefix_collision(raw.as_deref(), "host-a", "api", "prod").unwrap();
     }
 }

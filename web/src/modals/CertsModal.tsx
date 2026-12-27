@@ -1,11 +1,12 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { Modal } from '../components/Modal';
 import { TermSkeleton } from '../components/TermSkeleton';
+import { nodeSignature, type NodeItem } from '../types/koma';
 
 interface CertsModalProps {
   open: boolean;
-  nodeId: string;
+  node: NodeItem | null;
   engine: 'caddy' | 'nginx';
   onClose: () => void;
   toast: (msg: string) => void;
@@ -19,9 +20,11 @@ interface CertScanCacheEntry {
 
 const certScanCache = new Map<string, CertScanCacheEntry>();
 
-export function CertsModal({ open, nodeId, engine, onClose, toast }: CertsModalProps) {
-  const cacheKey = `${nodeId}:${engine}`;
-  const cached = nodeId ? certScanCache.get(cacheKey) : undefined;
+export function CertsModal({ open, node, engine, onClose, toast }: CertsModalProps) {
+  const nodeId = node?.id || '';
+  const sig = nodeSignature(node);
+  const cacheKey = `${sig}:${engine}`;
+  const cached = sig ? certScanCache.get(cacheKey) : undefined;
 
   const [tab, setTab] = useState<'list' | 'dns'>('list');
   const [provider, setProvider] = useState<'cloudflare' | 'aliyun' | 'dnspod' | 'route53'>('cloudflare');
@@ -69,9 +72,13 @@ export function CertsModal({ open, nodeId, engine, onClose, toast }: CertsModalP
     }
   };
 
+  const activeKeyRef = useRef(cacheKey);
+  activeKeyRef.current = cacheKey;
+
   const scanCerts = async (forceSkeleton = false) => {
-    if (!nodeId) return;
-    const reqKey = `${nodeId}:${engine}`;
+    if (!nodeId || !sig) return;
+    const reqNodeId = nodeId;
+    const reqKey = `${sig}:${engine}`;
     const hit = certScanCache.get(reqKey);
     if (hit && !forceSkeleton) {
       setRenewActive(hit.renewActive);
@@ -90,7 +97,7 @@ export function CertsModal({ open, nodeId, engine, onClose, toast }: CertsModalP
         : `if systemctl is-active --quiet certbot.timer 2>/dev/null; then echo "RENEW:ACTIVE:certbot.timer"; elif crontab -l 2>/dev/null | grep -q "acme.sh"; then echo "RENEW:ACTIVE:acme.sh cron"; else echo "RENEW:OFF:No renew timer"; fi; for c in $(find /etc/letsencrypt/live /root/.acme.sh -name "fullchain.pem" -o -name "*.cer" 2>/dev/null); do exp=$(openssl x509 -enddate -noout -in "$c" 2>/dev/null | cut -d= -f2); echo "$c  [expires: $exp]"; done`;
 
     try {
-      const res = await api.exec(nodeId, cmd);
+      const res = await api.exec(reqNodeId, cmd);
       const lines = (res.stdout || '').split('\n').filter(Boolean);
       const first = lines[0] || '';
       let active = false;
@@ -105,21 +112,23 @@ export function CertsModal({ open, nodeId, engine, onClose, toast }: CertsModalP
       const certs = lines.slice(1);
       const out = certs.length > 0 ? certs.join('\n') : 'No certificates found on host.';
       certScanCache.set(reqKey, { renewActive: active, renewLabel: label, certOut: out });
+      if (activeKeyRef.current !== reqKey) return;
       setRenewActive(active);
       setRenewLabel(label);
       setCertOut(out);
     } catch (e) {
+      if (activeKeyRef.current !== reqKey) return;
       setRenewActive(false);
       setRenewLabel('SSH error');
       setCertOut(String(e));
     } finally {
-      setScanning(false);
+      if (activeKeyRef.current === reqKey) setScanning(false);
     }
   };
 
   useEffect(() => {
-    if (open && nodeId && tab === 'list') scanCerts(false);
-  }, [open, nodeId, engine, tab]);
+    if (open && sig && tab === 'list') scanCerts(false);
+  }, [open, sig, engine, tab]);
 
   return (
     <Modal open={open} title="Certificates & DNS" onClose={onClose}>

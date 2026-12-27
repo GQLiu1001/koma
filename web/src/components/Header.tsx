@@ -260,7 +260,13 @@ export function Header({
             className="btn-accent px-2.5 py-1 text-[11px] mono cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap"
           >
             <span className="inline-block w-2 h-2 rounded-full bg-white animate-pulse" />
-            <span>{runningTasks[0].label}</span>
+            <span>
+              {runningTasks[0].nodeId &&
+              runningTasks[0].nodeId !== currentNodeId &&
+              !runningTasks[0].label.includes(runningTasks[0].nodeId)
+                ? `${runningTasks[0].nodeId} · ${runningTasks[0].label}`
+                : runningTasks[0].label}
+            </span>
             <span className="opacity-85">{runningTasks[0].elapsedSec}s</span>
           </button>
         )}

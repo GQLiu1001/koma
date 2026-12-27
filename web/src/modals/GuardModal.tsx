@@ -231,6 +231,11 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
   const [newCronCmd, setNewCronCmd] = useState('');
   const [remoteTarget, setRemoteTarget] = useState<'local' | 'r2' | 's3' | 'oss' | 'cos'>('local');
   const [remotePath, setRemotePath] = useState('/srv/backups');
+  const [backupStateStore, setBackupStateStore] = useState<{
+    target?: 'local' | 'r2' | 's3' | 'oss' | 'cos';
+    path?: string;
+    byNode?: Record<string, { target: 'local' | 'r2' | 's3' | 'oss' | 'cos'; path: string }>;
+  }>({});
   const [backupFiles, setBackupFiles] = useState<string[]>([]);
   const [runningBackup, setRunningBackup] = useState(false);
   const [includeExportSecrets, setIncludeExportSecrets] = useState(false);
@@ -292,15 +297,24 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
       })
       .catch(() => {});
     api
-      .getState<{ target?: 'local' | 'r2' | 's3' | 'oss' | 'cos'; path?: string }>('guard_backup')
+      .getState<{
+        target?: 'local' | 'r2' | 's3' | 'oss' | 'cos';
+        path?: string;
+        byNode?: Record<string, { target: 'local' | 'r2' | 's3' | 'oss' | 'cos'; path: string }>;
+      }>('guard_backup')
       .then((res) => {
         if (res.exists && res.value) {
-          if (res.value.target) setRemoteTarget(res.value.target);
-          if (res.value.path) setRemotePath(res.value.path);
+          setBackupStateStore(res.value);
+          const perNode = nodeId ? res.value.byNode?.[nodeId] : undefined;
+          setRemoteTarget(perNode?.target || res.value.target || 'local');
+          setRemotePath(perNode?.path || res.value.path || '/srv/backups');
+        } else {
+          setRemoteTarget('local');
+          setRemotePath('/srv/backups');
         }
       })
       .catch(() => {});
-  }, [open]);
+  }, [open, nodeId]);
 
   const persistAlerts = async (nextUrls = urls, nextRules = rules, showToast = false, label = '') => {
     try {
@@ -313,8 +327,18 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
 
   const persistBackup = async (target = remoteTarget, path = remotePath) => {
     try {
-      await api.setState('guard_backup', { target, path });
-      toast(`Saved ${target.toUpperCase()} target`);
+      const nextStore = nodeId
+        ? {
+            ...backupStateStore,
+            byNode: {
+              ...(backupStateStore.byNode || {}),
+              [nodeId]: { target, path },
+            },
+          }
+        : { ...backupStateStore, target, path };
+      await api.setState('guard_backup', nextStore);
+      setBackupStateStore(nextStore);
+      toast(`Saved ${target.toUpperCase()} target${nodeId ? ` for ${nodeId}` : ''}`);
       if (target === 'local' && node) {
         loadTabData('backup', resolveLocalBackupDir(target, path));
       }

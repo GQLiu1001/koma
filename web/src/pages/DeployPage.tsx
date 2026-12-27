@@ -67,28 +67,71 @@ interface DeployPageProps {
   toast: (msg: string) => void;
 }
 
-const deployRuntimeCache = new Map<string, { podman: boolean; docker: boolean }>();
+interface DeployDraft {
+  stack: string;
+  name: string;
+  runtime: 'podman' | 'docker';
+  image: string;
+  port: string;
+  mem: string;
+  mount: string;
+  cmd: string;
+}
+
+const deployRuntimeCache = new Map<string, { podman: boolean; docker: boolean; existing: { podman: string[]; docker: string[] } }>();
+const deployDraftCache = new Map<string, DeployDraft>();
+
+export function clearDeployCache() {
+  deployRuntimeCache.clear();
+  deployDraftCache.clear();
+}
 
 export function DeployPage({ node, onSwitchTab, toast }: DeployPageProps) {
   const nodeId = node?.id || '';
   const sig = nodeSignature(node);
   const cachedRt = sig ? deployRuntimeCache.get(sig) ?? null : null;
-  const [stack, setStack] = useState('java');
-  const [name, setName] = useState('app');
+  const cachedDraft = sig ? deployDraftCache.get(sig) : undefined;
+
+  const [boundSig, setBoundSig] = useState(sig);
+  const [stack, setStack] = useState(cachedDraft?.stack ?? 'java');
+  const [name, setName] = useState(cachedDraft?.name ?? 'app');
   const [runtime, setRuntime] = useState<'podman' | 'docker'>(
-    cachedRt ? (!cachedRt.podman && cachedRt.docker ? 'docker' : 'podman') : 'podman',
+    cachedDraft?.runtime ?? (cachedRt ? (!cachedRt.podman && cachedRt.docker ? 'docker' : 'podman') : 'podman'),
   );
-  const [detectedRuntimes, setDetectedRuntimes] = useState<{ podman: boolean; docker: boolean } | null>(cachedRt);
-  const [image, setImage] = useState(PRESETS[0].image);
-  const [port, setPort] = useState(PRESETS[0].port);
-  const [mem, setMem] = useState(PRESETS[0].mem);
-  const [mount, setMount] = useState(PRESETS[0].mount);
-  const [cmd, setCmd] = useState(PRESETS[0].cmd);
-  const [existingByRt, setExistingByRt] = useState<{ podman: string[]; docker: string[] }>({
-    podman: [],
-    docker: [],
-  });
+  const [detectedRuntimes, setDetectedRuntimes] = useState<{ podman: boolean; docker: boolean } | null>(
+    cachedRt ? { podman: cachedRt.podman, docker: cachedRt.docker } : null,
+  );
+  const [image, setImage] = useState(cachedDraft?.image ?? PRESETS[0].image);
+  const [port, setPort] = useState(cachedDraft?.port ?? PRESETS[0].port);
+  const [mem, setMem] = useState(cachedDraft?.mem ?? PRESETS[0].mem);
+  const [mount, setMount] = useState(cachedDraft?.mount ?? PRESETS[0].mount);
+  const [cmd, setCmd] = useState(cachedDraft?.cmd ?? PRESETS[0].cmd);
+  const [existingByRt, setExistingByRt] = useState<{ podman: string[]; docker: string[] }>(
+    cachedRt?.existing ?? { podman: [], docker: [] },
+  );
   const [armedReplaceKey, setArmedReplaceKey] = useState<string | null>(null);
+
+  if (boundSig !== sig) {
+    setBoundSig(sig);
+    setArmedReplaceKey(null);
+    setStack(cachedDraft?.stack ?? 'java');
+    setName(cachedDraft?.name ?? 'app');
+    setRuntime(
+      cachedDraft?.runtime ?? (cachedRt ? (!cachedRt.podman && cachedRt.docker ? 'docker' : 'podman') : 'podman'),
+    );
+    setDetectedRuntimes(cachedRt ? { podman: cachedRt.podman, docker: cachedRt.docker } : null);
+    setImage(cachedDraft?.image ?? PRESETS[0].image);
+    setPort(cachedDraft?.port ?? PRESETS[0].port);
+    setMem(cachedDraft?.mem ?? PRESETS[0].mem);
+    setMount(cachedDraft?.mount ?? PRESETS[0].mount);
+    setCmd(cachedDraft?.cmd ?? PRESETS[0].cmd);
+    setExistingByRt(cachedRt?.existing ?? { podman: [], docker: [] });
+  }
+
+  useEffect(() => {
+    if (!sig) return;
+    deployDraftCache.set(sig, { stack, name, runtime, image, port, mem, mount, cmd });
+  }, [sig, stack, name, runtime, image, port, mem, mount, cmd]);
   const deployTaskKey = `deploy:${sig}`;
   const deployTask = useTask(deployTaskKey);
   const [verifyStatusBySig, setVerifyStatusBySig] = useState<
@@ -111,9 +154,15 @@ export function DeployPage({ node, onSwitchTab, toast }: DeployPageProps) {
     const reqSig = sig;
     const hit = deployRuntimeCache.get(reqSig);
     if (hit) {
-      setDetectedRuntimes(hit);
-      if (!hit.podman && hit.docker) setRuntime('docker');
-      else if (hit.podman) setRuntime('podman');
+      setDetectedRuntimes({ podman: hit.podman, docker: hit.docker });
+      setExistingByRt(hit.existing);
+      if (!deployDraftCache.has(reqSig)) {
+        if (!hit.podman && hit.docker) setRuntime('docker');
+        else if (hit.podman) setRuntime('podman');
+      }
+    } else {
+      setDetectedRuntimes(null);
+      setExistingByRt({ podman: [], docker: [] });
     }
     api
       .exec(
@@ -124,11 +173,6 @@ export function DeployPage({ node, onSwitchTab, toast }: DeployPageProps) {
         if (activeSigRef.current !== reqSig) return;
         const podman = res.stdout.includes('P:1');
         const docker = res.stdout.includes('D:1');
-        const info = { podman, docker };
-        deployRuntimeCache.set(reqSig, info);
-        setDetectedRuntimes(info);
-        if (!podman && docker) setRuntime('docker');
-        else if (podman) setRuntime('podman');
         const pNames: string[] = [];
         const dNames: string[] = [];
         for (const line of res.stdout.split('\n')) {
@@ -140,7 +184,12 @@ export function DeployPage({ node, onSwitchTab, toast }: DeployPageProps) {
             if (n) dNames.push(n);
           }
         }
-        setExistingByRt({ podman: pNames, docker: dNames });
+        const existing = { podman: pNames, docker: dNames };
+        deployRuntimeCache.set(reqSig, { podman, docker, existing });
+        setDetectedRuntimes({ podman, docker });
+        setExistingByRt(existing);
+        if (!podman && docker) setRuntime('docker');
+        else if (podman && !docker) setRuntime('podman');
       })
       .catch(() => {});
   }, [sig]);

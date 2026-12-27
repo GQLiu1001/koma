@@ -12,6 +12,11 @@ interface SftpPageProps {
 const sftpCache = new Map<string, { entries: SftpEntry[]; truncated: boolean }>();
 const sftpCwdCache = new Map<string, string>();
 
+export function clearSftpCache() {
+  sftpCache.clear();
+  sftpCwdCache.clear();
+}
+
 function shellQuote(s: string) {
   return `'${s.replace(/'/g, `'\\''`)}'`;
 }
@@ -30,15 +35,6 @@ export function SftpPage({ node, toast }: SftpPageProps) {
   const [entries, setEntries] = useState<SftpEntry[]>(initialHit?.entries ?? []);
   const [truncated, setTruncated] = useState(initialHit?.truncated ?? false);
   const [loading, setLoading] = useState(Boolean(nodeId && !initialHit));
-
-  if (boundSig !== sig) {
-    setBoundSig(sig);
-    setCwd(initialCwd);
-    setPathInput(initialCwd);
-    setEntries(initialHit?.entries ?? []);
-    setTruncated(initialHit?.truncated ?? false);
-    setLoading(Boolean(nodeId && !initialHit));
-  }
   const [uploading, setUploading] = useState(false);
   const [savingFile, setSavingFile] = useState(false);
   const [dragOver, setDragOver] = useState(false);
@@ -78,7 +74,16 @@ export function SftpPage({ node, toast }: SftpPageProps) {
   } | null>(null);
   const [renameVal, setRenameVal] = useState('');
 
-  if (boundSig !== sig && (createModal || renameTarget)) {
+  if (boundSig !== sig) {
+    setBoundSig(sig);
+    setCwd(initialCwd);
+    setPathInput(initialCwd);
+    setEditingPath(false);
+    setEntries(initialHit?.entries ?? []);
+    setTruncated(initialHit?.truncated ?? false);
+    setLoading(Boolean(nodeId && !initialHit));
+    setArmedDelKey(null);
+    setEditFile(null);
     setCreateModal(null);
     setRenameTarget(null);
   }

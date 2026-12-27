@@ -269,6 +269,7 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
     setRemoteRaw(hit?.raw || '');
     setDropinHash(hit?.dropinHash || 'EMPTY');
     setServerLiveRoutes(hit?.liveRoutes ?? []);
+    setRawConfigOpen(false);
     setConfirmUnmanagedOverwrite(false);
   }
 
