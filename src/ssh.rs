@@ -925,7 +925,8 @@ pub async fn collect_telemetry(node: &Node) -> NodeTelemetry {
     };
 
     let script = format!(
-        r#"echo "OS:$(. /etc/os-release 2>/dev/null && echo "$PRETTY_NAME" || uname -sr)"
+        r#"SELF=$$
+echo "OS:$(. /etc/os-release 2>/dev/null && echo "$PRETTY_NAME" || uname -sr)"
 echo "CORES:$(nproc 2>/dev/null || echo 1)"
 echo "LOAD:$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null || echo '0 0 0')"
 {cpu_snippet}
@@ -933,17 +934,32 @@ echo "MEM:$(awk '/^(MemTotal|MemAvailable|Cached|Buffers):/{{print $1 $2}}' /pro
 echo "NET:$(awk 'NR>2 && $1 !~ /^lo:/ {{rx+=$2; tx+=$10}} END {{printf "%d %d", rx, tx}}' /proc/net/dev 2>/dev/null)"
 echo "DISK:$(df -hP / 2>/dev/null | awk 'NR==2{{print $1, $3, $2, $5}}')"
 echo "INODE:$(df -iP / 2>/dev/null | awk 'NR==2{{print $5}}')"
-echo "COUNTS:$(ps -e --no-headers 2>/dev/null | wc -l) $(ss -tanH 2>/dev/null | wc -l)"
+echo "TCP_COUNT:$(ss -tanH 2>/dev/null | wc -l)"
 echo "UP:$(uptime -p 2>/dev/null || echo 'up')"
 echo "---PROCS---"
-ps -eo pid,comm,pcpu,rss --sort=-%cpu 2>/dev/null | head -n 31 | tail -n +2
+ps -eo pid=,ppid=,etimes=,pcpu=,rss=,comm= --sort=-%cpu 2>/dev/null | awk -v s="$SELF" '
+  $1 != s && $2 != s && !($3 == 0 && ($6 == "ps" || $6 == "awk")) {{
+    cnt++
+    if (shown < 30) {{
+      shown++
+      cmd = $6
+      for (i = 7; i <= NF; i++) cmd = cmd "_" $i
+      print $1, cmd, $4, $5
+    }}
+  }}
+  END {{ print "PROC_COUNT:" (cnt + 0) }}
+'
 echo "---PORTS---"
 ss -tulnH 2>/dev/null | awk '{{print $5}}' | sort -u | head -n 20
 echo "---DAEMONS---"
-for u in ssh sshd systemd-journald systemd-timesyncd chrony ufw fail2ban caddy nginx podman docker cron; do
-  st=$(systemctl is-active "$u" 2>/dev/null || true)
-  if [ "$st" = "active" ]; then echo "$u.service ACTIVE"; elif [ "$st" = "activating" ] || [ "$st" = "reloading" ]; then echo "$u.service ACTIVATING"; fi
-done"#
+if command -v systemctl >/dev/null 2>&1; then
+  UNITS="ssh sshd systemd-journald systemd-timesyncd chrony ufw fail2ban caddy nginx podman docker cron"
+  systemctl is-active $UNITS 2>/dev/null | awk -v u="$UNITS" '
+    BEGIN {{ split(u, names, " ") }}
+    $1 == "active" {{ print names[NR] ".service ACTIVE" }}
+    $1 == "activating" || $1 == "reloading" {{ print names[NR] ".service ACTIVATING" }}
+  ' || true
+fi"#
     );
 
     match exec_with_timeout(node, &script, 15).await {
@@ -996,6 +1012,10 @@ fn parse_telemetry_with_cache(node_id: &str, cache_key: &str, raw: &str) -> Node
             continue;
         }
         if section == "procs" {
+            if let Some(pc) = trimmed.strip_prefix("PROC_COUNT:") {
+                proc_count = pc.trim().parse().unwrap_or(0);
+                continue;
+            }
             let cols: Vec<&str> = trimmed.split_whitespace().collect();
             if cols.len() >= 4 {
                 let rss_mb = cols[3].parse::<u64>().unwrap_or(0) / 1024;
@@ -1084,6 +1104,8 @@ fn parse_telemetry_with_cache(node_id: &str, cache_key: &str, raw: &str) -> Node
                 proc_count = p[0];
                 tcp_count = p[1];
             }
+        } else if let Some(rest) = line.strip_prefix("TCP_COUNT:") {
+            tcp_count = rest.trim().parse().unwrap_or(0);
         } else if let Some(rest) = line.strip_prefix("UP:") {
             uptime = rest.trim().to_string();
         }
