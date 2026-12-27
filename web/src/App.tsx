@@ -10,13 +10,13 @@ import { CertsModal } from './modals/CertsModal';
 import { GuardModal, type GuardTab } from './modals/GuardModal';
 import { DeployPage } from './pages/DeployPage';
 import { NodePage } from './pages/NodePage';
-import { ProxyPage, type ProxyEngine } from './pages/ProxyPage';
-import { ReleasePage } from './pages/ReleasePage';
-import { RuntimePage } from './pages/RuntimePage';
+import { clearProxyCache, ProxyPage, type ProxyEngine } from './pages/ProxyPage';
+import { clearReleaseCache, ReleasePage } from './pages/ReleasePage';
+import { clearRuntimeCache, RuntimePage } from './pages/RuntimePage';
 import { ServicesPage } from './pages/ServicesPage';
 import { SftpPage } from './pages/SftpPage';
 import { ShellPage } from './pages/ShellPage';
-import { StorePage } from './pages/StorePage';
+import { clearStoreCache, StorePage } from './pages/StorePage';
 import type { BgTaskState } from './api/tasks';
 import type { NodeItem, NodeReachability, TabId } from './types/koma';
 
@@ -39,6 +39,7 @@ export default function App() {
   const [nodes, setNodes] = useState<NodeItem[]>([]);
   const [currentNodeId, setCurrentNodeId] = useState('');
   const [nodeHealth, setNodeHealth] = useState<Record<string, NodeReachability>>({});
+  const [workspaceEpoch, setWorkspaceEpoch] = useState(0);
   const [shellVisited, setShellVisited] = useState(false);
   const [releaseFocus, setReleaseFocus] = useState<{ projId: string; envName: string; seq: number } | null>(null);
   const [version, setVersion] = useState('0.1.0');
@@ -242,7 +243,7 @@ export default function App() {
             )}
             {activeTab === 'podman' && (
               <RuntimePage
-                key="podman"
+                key={`podman-${workspaceEpoch}`}
                 runtime="podman"
                 node={currentNode}
                 onOpenLogs={(title, fetcher) => setLogModal({ open: true, title, fetcher })}
@@ -251,7 +252,7 @@ export default function App() {
             )}
             {activeTab === 'docker' && (
               <RuntimePage
-                key="docker"
+                key={`docker-${workspaceEpoch}`}
                 runtime="docker"
                 node={currentNode}
                 onOpenLogs={(title, fetcher) => setLogModal({ open: true, title, fetcher })}
@@ -260,6 +261,7 @@ export default function App() {
             )}
             {activeTab === 'release' && (
               <ReleasePage
+                key={`release-${workspaceEpoch}`}
                 nodes={nodes}
                 currentNodeId={currentNodeId}
                 focusTarget={releaseFocus}
@@ -268,11 +270,19 @@ export default function App() {
               />
             )}
             {activeTab === 'deploy' && (
-              <DeployPage node={currentNode} onSwitchTab={handleSelectTab} toast={toast} />
+              <DeployPage
+                key={`deploy-${workspaceEpoch}`}
+                node={currentNode}
+                onSwitchTab={handleSelectTab}
+                toast={toast}
+              />
             )}
-            {activeTab === 'sftp' && <SftpPage node={currentNode} toast={toast} />}
+            {activeTab === 'sftp' && (
+              <SftpPage key={`sftp-${workspaceEpoch}`} node={currentNode} toast={toast} />
+            )}
             {activeTab === 'proxy' && (
               <ProxyPage
+                key={`proxy-${workspaceEpoch}`}
                 node={currentNode}
                 engine={proxyEngine}
                 onChangeEngine={(e) => {
@@ -282,13 +292,16 @@ export default function App() {
                 toast={toast}
               />
             )}
-            {activeTab === 'store' && <StorePage node={currentNode} toast={toast} />}
+            {activeTab === 'store' && (
+              <StorePage key={`store-${workspaceEpoch}`} node={currentNode} toast={toast} />
+            )}
             {(shellVisited || activeTab === 'shell') && (
               <div className={activeTab === 'shell' ? 'block' : 'hidden'}>
                 <ShellPage
                   node={currentNode}
                   allNodes={nodes}
                   visible={activeTab === 'shell'}
+                  onSelectNode={setCurrentNodeId}
                   toast={toast}
                 />
               </div>
@@ -336,7 +349,16 @@ export default function App() {
         initialTab={guardState.tab}
         node={currentNode}
         onClose={() => setGuardState((s) => ({ ...s, open: false }))}
-        onImported={refreshMeta}
+        onImported={() => {
+          // P0-08: Purge all in-memory page caches & bump workspaceEpoch so mounted Release/Proxy/Store views immediately reload fresh SQLite state!
+          clearReleaseCache();
+          clearProxyCache();
+          clearRuntimeCache();
+          clearStoreCache();
+          setNodeHealth({});
+          setWorkspaceEpoch((n) => n + 1);
+          refreshMeta();
+        }}
         toast={toast}
       />
 

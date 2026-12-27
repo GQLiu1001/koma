@@ -73,6 +73,8 @@ export function SftpPage({ node, toast }: SftpPageProps) {
     nodeTarget: string;
     nodeLabel: string;
     cwd: string;
+    confirmOverwrite: boolean;
+    serverDetectedCollision: boolean;
   } | null>(null);
   const [renameVal, setRenameVal] = useState('');
 
@@ -301,7 +303,21 @@ export function SftpPage({ node, toast }: SftpPageProps) {
     const opNode = renameTarget.opNode;
     const src = joinPath(renameTarget.cwd, renameTarget.name);
     const dst = joinPath(renameTarget.cwd, clean);
-    const res = await api.exec(renameTarget.nodeId, `mv -- ${shellQuote(src)} ${shellQuote(dst)}`, renameTarget.nodeTarget);
+    const localCollision = entries.some((e) => e.name === clean && e.name !== renameTarget.name);
+    if ((localCollision || renameTarget.serverDetectedCollision) && !renameTarget.confirmOverwrite) {
+      toast(`'${clean}' already exists — confirm overwrite first`);
+      return;
+    }
+    // P1-03: Check destination existence on the server unless user explicitly confirmed overwrite!
+    const mvCmd = renameTarget.confirmOverwrite
+      ? `mv -f -- ${shellQuote(src)} ${shellQuote(dst)}`
+      : `if [ -e ${shellQuote(dst)} ] || [ -L ${shellQuote(dst)} ]; then echo 'ERR_DST_EXISTS' >&2; exit 25; fi && mv -- ${shellQuote(src)} ${shellQuote(dst)}`;
+    const res = await api.exec(renameTarget.nodeId, mvCmd, renameTarget.nodeTarget);
+    if (res.exit_code === 25 || res.stderr.includes('ERR_DST_EXISTS')) {
+      setRenameTarget((cur) => (cur ? { ...cur, serverDetectedCollision: true } : cur));
+      toast(`'${clean}' already exists on server — check overwrite confirmation to replace it`);
+      return;
+    }
     toast(res.exit_code === 0 ? `RENAMED // ${clean}` : `ERR // ${res.stderr.trim() || 'FAILED'}`);
     const targetCwd = renameTarget.cwd;
     setRenameTarget(null);
@@ -624,6 +640,8 @@ export function SftpPage({ node, toast }: SftpPageProps) {
                               nodeTarget: fp,
                               nodeLabel: `${node.id} (${fp})`,
                               cwd,
+                              confirmOverwrite: false,
+                              serverDetectedCollision: false,
                             });
                             setRenameVal(e.name);
                           }}
@@ -651,7 +669,9 @@ export function SftpPage({ node, toast }: SftpPageProps) {
       <Modal
         open={!!editFile}
         title={editFile ? `Edit · ${editFile.nodeLabel} · ${editFile.path}` : 'Edit'}
-        onClose={() => setEditFile(null)}
+        onClose={() => {
+          if (!savingFile) setEditFile(null);
+        }}
       >
         {editFile && (
           <div className="flex flex-col flex-1 min-h-0 gap-3 mono text-xs">
@@ -664,8 +684,11 @@ export function SftpPage({ node, toast }: SftpPageProps) {
             ) : (
               <textarea
                 value={editFile.content}
-                onChange={(e) => setEditFile({ ...editFile, content: e.target.value })}
-                className="flex-1 w-full p-3 surface-alt border hairline focus:outline-none focus:border-[var(--accent)] resize-none"
+                readOnly={savingFile}
+                onChange={(e) => {
+                  if (!savingFile) setEditFile({ ...editFile, content: e.target.value });
+                }}
+                className="flex-1 w-full p-3 surface-alt border hairline focus:outline-none focus:border-[var(--accent)] resize-none read-only:opacity-70"
               />
             )}
             <div className="shrink-0 flex items-center justify-between gap-2 pt-2 border-t hairline">
@@ -675,8 +698,9 @@ export function SftpPage({ node, toast }: SftpPageProps) {
               <div className="flex items-center gap-2 shrink-0">
                 <button
                   type="button"
+                  disabled={savingFile}
                   onClick={() => setEditFile(null)}
-                  className="btn-ghost w-20 py-1.5 text-center cursor-pointer"
+                  className="btn-ghost w-20 py-1.5 text-center cursor-pointer disabled:opacity-50"
                 >
                   CANCEL
                 </button>
@@ -738,35 +762,68 @@ export function SftpPage({ node, toast }: SftpPageProps) {
         compact
         onClose={() => setRenameTarget(null)}
       >
-        {renameTarget && (
-          <div className="space-y-4 mono text-xs">
-            <div className="p-2 rounded-lg surface-alt border hairline text-[11px] ink-soft truncate">
-              TARGET: <b>{renameTarget.nodeLabel}</b> · {renameTarget.cwd}
+        {renameTarget && (() => {
+          const cleanCandidate = renameVal.replace(/\//g, '');
+          const collides =
+            Boolean(cleanCandidate.trim() && cleanCandidate !== renameTarget.name && entries.some((e) => e.name === cleanCandidate)) ||
+            renameTarget.serverDetectedCollision;
+          return (
+            <div className="space-y-4 mono text-xs">
+              <div className="p-2 rounded-lg surface-alt border hairline text-[11px] ink-soft truncate">
+                TARGET: <b>{renameTarget.nodeLabel}</b> · {renameTarget.cwd}
+              </div>
+              <div>
+                <label className="text-[10px] font-bold ink-muted block mb-1">NEW NAME</label>
+                <input
+                  autoFocus
+                  value={renameVal}
+                  onChange={(e) => {
+                    setRenameVal(e.target.value);
+                    setRenameTarget({
+                      ...renameTarget,
+                      confirmOverwrite: false,
+                      serverDetectedCollision: false,
+                    });
+                  }}
+                  onKeyDown={(e) => e.key === 'Enter' && handleRename()}
+                  className="w-full px-3 py-2 font-bold surface border hairline focus:outline-none focus:border-[var(--accent)]"
+                />
+              </div>
+              {collides && (
+                <label className="p-2.5 rounded-lg bg-accent-soft border border-[var(--accent)] flex items-start gap-2 text-[11px] font-bold cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={renameTarget.confirmOverwrite}
+                    onChange={(e) =>
+                      setRenameTarget({ ...renameTarget, confirmOverwrite: e.target.checked })
+                    }
+                    className="mt-0.5"
+                  />
+                  <span>
+                    Destination <code>{cleanCandidate}</code> already exists — overwrite existing file
+                  </span>
+                </label>
+              )}
+              <div className="flex justify-end gap-2 pt-3 border-t hairline">
+                <button
+                  type="button"
+                  onClick={() => setRenameTarget(null)}
+                  className="btn-ghost w-20 py-1.5 text-center cursor-pointer"
+                >
+                  CANCEL
+                </button>
+                <button
+                  type="button"
+                  disabled={collides && !renameTarget.confirmOverwrite}
+                  onClick={handleRename}
+                  className="btn-accent w-24 py-1.5 text-center cursor-pointer disabled:opacity-45"
+                >
+                  RENAME
+                </button>
+              </div>
             </div>
-            <div>
-              <label className="text-[10px] font-bold ink-muted block mb-1">NEW NAME</label>
-              <input
-                autoFocus
-                value={renameVal}
-                onChange={(e) => setRenameVal(e.target.value)}
-                onKeyDown={(e) => e.key === 'Enter' && handleRename()}
-                className="w-full px-3 py-2 font-bold surface border hairline focus:outline-none focus:border-[var(--accent)]"
-              />
-            </div>
-            <div className="flex justify-end gap-2 pt-3 border-t hairline">
-              <button
-                type="button"
-                onClick={() => setRenameTarget(null)}
-                className="btn-ghost w-20 py-1.5 text-center cursor-pointer"
-              >
-                CANCEL
-              </button>
-              <button type="button" onClick={handleRename} className="btn-accent w-24 py-1.5 text-center cursor-pointer">
-                RENAME
-              </button>
-            </div>
-          </div>
-        )}
+          );
+        })()}
       </Modal>
     </section>
   );

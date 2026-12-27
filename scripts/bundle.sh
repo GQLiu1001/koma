@@ -26,8 +26,17 @@ fi
 echo "▸ Building React + TypeScript + Tailwind frontend..."
 (cd "$ROOT_DIR/web" && npm run build)
 
-echo "▸ Building Rust release binary (MACOSX_DEPLOYMENT_TARGET=$MIN_MACOS)..."
-MACOSX_DEPLOYMENT_TARGET="$MIN_MACOS" cargo build --release
+PKG_VER="$(awk -F'"' '/^version = / {print $2; exit}' "$ROOT_DIR/Cargo.toml" 2>/dev/null || echo "0.1.0")"
+BASE_COUNT="$(git -C "$ROOT_DIR" rev-list --count HEAD 2>/dev/null || echo "1")"
+if [ -n "$(git -C "$ROOT_DIR" status --porcelain 2>/dev/null || true)" ]; then
+  BUILD_NUM="$((BASE_COUNT + 1))"
+else
+  BUILD_NUM="$BASE_COUNT"
+fi
+export KOMA_BUILD_ID="${PKG_VER}-${BUILD_NUM}"
+
+echo "▸ Building Rust release binary (MACOSX_DEPLOYMENT_TARGET=$MIN_MACOS, KOMA_BUILD_ID=$KOMA_BUILD_ID)..."
+KOMA_BUILD_ID="$KOMA_BUILD_ID" MACOSX_DEPLOYMENT_TARGET="$MIN_MACOS" cargo build --release
 
 rm -rf "$APP_BUNDLE"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR" "$ROOT_DIR/Assets"
@@ -65,9 +74,6 @@ swiftc -O \
   -o "$MACOS_DIR/$APP_NAME"
 chmod +x "$MACOS_DIR/$APP_NAME"
 
-PKG_VER="$(awk -F'"' '/^version = / {print $2; exit}' "$ROOT_DIR/Cargo.toml" 2>/dev/null || echo "0.1.0")"
-BUILD_NUM="$(git -C "$ROOT_DIR" rev-list --count HEAD 2>/dev/null || echo "1")"
-
 cat > "$CONTENTS/Info.plist" << PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -93,6 +99,8 @@ cat > "$CONTENTS/Info.plist" << PLIST
     <string>${PKG_VER}</string>
     <key>CFBundleVersion</key>
     <string>${BUILD_NUM}</string>
+    <key>KomaBuildId</key>
+    <string>${KOMA_BUILD_ID}</string>
     <key>LSMinimumSystemVersion</key>
     <string>${MIN_MACOS}</string>
     <key>NSHighResolutionCapable</key>
@@ -118,6 +126,7 @@ if [ "${1:-}" = "--install" ]; then
   codesign --verify --deep --strict "$STAGE"
 
   pkill -f "$DEST/Contents/MacOS/$APP_NAME" 2>/dev/null || true
+  pkill -f "$DEST/Contents/MacOS/koma-bin" 2>/dev/null || true
   pkill -f "$DEST/Contents/MacOS/koma-bin" 2>/dev/null || true
 
   if [ -d "$DEST" ]; then

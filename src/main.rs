@@ -2,6 +2,7 @@ mod api;
 mod mcp;
 mod models;
 mod monitor;
+mod ops;
 mod ssh;
 mod store;
 
@@ -68,7 +69,10 @@ async fn main() -> Result<()> {
             }
 
             let ai = store.get_ai_config()?;
-            monitor::spawn_alert_monitor(store.clone());
+            // P1-20: Only run background alert monitor in the primary daemon holding `~/.koma/serve.lock`
+            if _serve_lock.is_some() {
+                monitor::spawn_alert_monitor(store.clone());
+            }
 
             let tunnels = Arc::new(TunnelManager::new());
             let state = Arc::new(AppState::new(store, tunnels.clone()));

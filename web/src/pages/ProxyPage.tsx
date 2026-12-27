@@ -117,6 +117,8 @@ type ProxyCacheEntry = {
   raw: string;
   ver: string;
   err: string;
+  dropinHash?: string;
+  liveRoutes?: LiveRouteRow[];
   reality?: RealityMeta | null;
 };
 const proxyCache = new Map<string, ProxyCacheEntry>();
@@ -124,6 +126,7 @@ let persistedRoutesMap: Record<string, RouteRow[]> | null = null;
 
 export function clearProxyCache() {
   proxyCache.clear();
+  persistedRoutesMap = null;
 }
 
 interface LiveRouteRow {
@@ -250,6 +253,8 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
   const [routesMap, setRoutesMap] = useState<Record<string, RouteRow[]>>(persistedRoutesMap ?? {});
   const routes = routesMap[stateKey] ?? [];
   const [remoteRaw, setRemoteRaw] = useState(hit?.raw || '');
+  const [dropinHash, setDropinHash] = useState(hit?.dropinHash || 'EMPTY');
+  const [serverLiveRoutes, setServerLiveRoutes] = useState<LiveRouteRow[]>(hit?.liveRoutes ?? []);
   const [applying, setApplying] = useState(false);
   const [rawConfigOpen, setRawConfigOpen] = useState(false);
   const [confirmUnmanagedOverwrite, setConfirmUnmanagedOverwrite] = useState(false);
@@ -262,6 +267,8 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
     setErrMsg(hit?.err || '');
     setRealityMeta(hit?.reality ?? null);
     setRemoteRaw(hit?.raw || '');
+    setDropinHash(hit?.dropinHash || 'EMPTY');
+    setServerLiveRoutes(hit?.liveRoutes ?? []);
     setConfirmUnmanagedOverwrite(false);
   }
 
@@ -300,10 +307,15 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
 
   useEffect(() => {
     syncRoutesState();
-    const onFocus = () => syncRoutesState();
+    const onFocus = () => {
+      syncRoutesState();
+      if (node && engine !== 'singbox') {
+        probeEngine(false);
+      }
+    };
     window.addEventListener('focus', onFocus);
     return () => window.removeEventListener('focus', onFocus);
-  }, []);
+  }, [cacheKey]);
 
   const saveRoutesForKey = async (nextList: RouteRow[]) => {
     try {
@@ -313,6 +325,42 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
     } catch {
       toast('Failed to save routes');
     }
+  };
+
+  const applyProxySnapshot = (
+    reqCacheKey: string,
+    snap: {
+      installed: boolean;
+      version: string;
+      raw_all: string;
+      dropin_hash: string;
+      live_routes: LiveRouteRow[];
+    },
+  ) => {
+    if (!snap.installed) {
+      proxyCache.set(reqCacheKey, { status: 'missing', raw: '', ver: '', err: '', dropinHash: 'EMPTY', liveRoutes: [] });
+      setVer('');
+      setRemoteRaw('');
+      setDropinHash('EMPTY');
+      setServerLiveRoutes([]);
+      setErrMsg('');
+      setStatus('missing');
+      return;
+    }
+    proxyCache.set(reqCacheKey, {
+      status: 'ready',
+      raw: snap.raw_all,
+      ver: snap.version,
+      err: '',
+      dropinHash: snap.dropin_hash,
+      liveRoutes: snap.live_routes,
+    });
+    setVer(snap.version);
+    setRemoteRaw(snap.raw_all);
+    setDropinHash(snap.dropin_hash);
+    setServerLiveRoutes(snap.live_routes);
+    setErrMsg('');
+    setStatus('ready');
   };
 
   const probeEngine = async (forceSpinner = false) => {
@@ -327,17 +375,30 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
       setRemoteRaw(c.raw);
       setVer(c.ver);
       setErrMsg(c.err);
+      setDropinHash(c.dropinHash || 'EMPTY');
+      setServerLiveRoutes(c.liveRoutes ?? []);
       setRealityMeta(c.reality ?? null);
     } else {
       setStatus('loading');
     }
 
+    if (engine !== 'singbox') {
+      try {
+        const snap = await api.inspectProxyOps(node.id, engine, nodeTargetFingerprint(node));
+        if (activeKeyRef.current !== reqCacheKey) return;
+        applyProxySnapshot(reqCacheKey, snap);
+      } catch (e) {
+        if (activeKeyRef.current !== reqCacheKey) return;
+        const err = String(e);
+        proxyCache.set(reqCacheKey, { status: 'error', raw: '', ver: '', err });
+        setErrMsg(err);
+        setStatus('error');
+      }
+      return;
+    }
+
     const checkCmd =
-      engine === 'singbox'
-        ? 'if command -v sing-box >/dev/null 2>&1 && [ -f /etc/sing-box/koma-client.json ]; then echo "OK:$(sing-box version | head -n1)"; echo "ACTIVE:$(systemctl is-active sing-box 2>/dev/null || echo inactive)"; echo "BBR:$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo cubic)"; cat /etc/sing-box/koma-client.json; elif command -v sing-box >/dev/null 2>&1 && [ -f /etc/sing-box/config.json ]; then echo "UNMANAGED:$(sing-box version | head -n1)"; echo "ACTIVE:$(systemctl is-active sing-box 2>/dev/null || echo inactive)"; else echo "MISSING"; fi'
-        : engine === 'caddy'
-          ? 'if command -v caddy >/dev/null 2>&1; then echo "OK:$(caddy version | head -n1)"; for f in /etc/caddy/Caddyfile /etc/caddy/conf.d/*.caddy; do [ -f "$f" ] && echo "# --- $f ---" && cat "$f"; done; else echo "MISSING"; fi'
-          : 'if command -v nginx >/dev/null 2>&1; then echo "OK:$(nginx -v 2>&1)"; for f in /etc/nginx/conf.d/*.conf /etc/nginx/sites-enabled/*; do [ -f "$f" ] && echo "# --- $f ---" && cat "$f"; done; else echo "MISSING"; fi';
+      'if command -v sing-box >/dev/null 2>&1 && [ -f /etc/sing-box/koma-client.json ]; then echo "OK:$(sing-box version | head -n1)"; echo "ACTIVE:$(systemctl is-active sing-box 2>/dev/null || echo inactive)"; echo "BBR:$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo cubic)"; cat /etc/sing-box/koma-client.json; elif command -v sing-box >/dev/null 2>&1 && [ -f /etc/sing-box/config.json ]; then echo "UNMANAGED:$(sing-box version | head -n1)"; echo "ACTIVE:$(systemctl is-active sing-box 2>/dev/null || echo inactive)"; else echo "MISSING"; fi';
 
     try {
       const res = await api.exec(node.id, checkCmd);
@@ -479,13 +540,17 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
     }
   };
 
+  // P1-10: Preserve explicit upstream schemes (https://...) and Nginx subpaths (127.0.0.1:8080/api/) identically to Rust ops::format_koma_routes
   const formatRoutesConfig = (list: RouteRow[], eng: 'caddy' | 'nginx') =>
     list
-      .map((r) =>
-        eng === 'nginx'
-          ? `server {\n    listen 80;\n    server_name ${r.host};\n    location / {\n        proxy_pass http://${r.upstream};\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n    }\n}`
-          : `${r.https ? '' : 'http://'}${r.host} {\n    reverse_proxy ${r.upstream}\n}`,
-      )
+      .map((r) => {
+        const up = r.upstream.trim();
+        if (eng === 'nginx') {
+          const passTarget = up.startsWith('http://') || up.startsWith('https://') ? up : `http://${up}`;
+          return `server {\n    listen 80;\n    server_name ${r.host};\n    location / {\n        proxy_pass ${passTarget};\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n    }\n}`;
+        }
+        return `${r.https || r.host.startsWith('http://') || r.host.startsWith('https://') ? '' : 'http://'}${r.host} {\n    reverse_proxy ${up}\n}`;
+      })
       .join('\n\n');
 
   // Write KOMA-managed manual routes to dedicated drop-in files so pre-existing sites in /etc/caddy/Caddyfile or /etc/nginx/nginx.conf are NEVER overwritten!
@@ -494,7 +559,12 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
     engine === 'nginx' ? '/etc/nginx/conf.d/koma-routes.conf' : '/etc/caddy/conf.d/koma-routes.caddy';
   const liveConfigLabel =
     engine === 'nginx' ? '/etc/nginx/conf.d/*.conf' : '/etc/caddy/Caddyfile + conf.d/*.caddy';
-  const liveRoutes = engine === 'singbox' ? [] : parseLiveRoutes(remoteRaw, engine);
+  const liveRoutes =
+    engine === 'singbox'
+      ? []
+      : serverLiveRoutes.length > 0 || dropinHash !== ''
+        ? serverLiveRoutes
+        : parseLiveRoutes(remoteRaw, engine);
   const existingManagedLiveRoutes: RouteRow[] =
     engine === 'singbox'
       ? []
@@ -523,53 +593,36 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
     if (!node || applying || engine === 'singbox') return;
     const opNode = node;
     const opTarget = nodeTargetFingerprint(opNode);
+    const reqCacheKey = `${nodeSignature(opNode)}:${engine}`;
+    const hadStaged = routes.length > 0;
     setApplying(true);
     try {
-      // P0-04: When there are no staged draft routes, `Reload` MUST ONLY validate and reload the proxy daemon — NEVER delete remote koma-routes.*!
-      if (routes.length === 0) {
-        const reloadOnlyCmd =
-          engine === 'nginx'
-            ? 'nginx -t 2>&1 && systemctl reload nginx 2>&1'
-            : 'caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile 2>&1 && (systemctl reload caddy 2>&1 || caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile 2>&1)';
-        const res = await api.exec(opNode.id, reloadOnlyCmd, opTarget);
-        if (res.exit_code === 0) {
-          toast(`Reloaded ${engine}`);
-          await probeEngine(false);
-        } else {
-          toast(`Reload failed: ${(res.stdout || res.stderr).trim().slice(0, 85)}`);
+      // P0-03 & P0-04: Delegate to Rust CAS proxy ops endpoint with expected_hash optimistic concurrency lock!
+      const res = await api.applyProxyOps(
+        opNode.id,
+        {
+          engine,
+          expected_hash: dropinHash,
+          staged_routes: routes,
+        },
+        opTarget,
+      );
+      if (res.conflict) {
+        if (res.snapshot && activeKeyRef.current === reqCacheKey) {
+          applyProxySnapshot(reqCacheKey, res.snapshot as Parameters<typeof applyProxySnapshot>[1]);
         }
+        toast(res.error);
         return;
       }
-
-      const prepAndBackupCmd =
-        engine === 'caddy'
-          ? `set -e; mkdir -p /etc/caddy/conf.d; touch /etc/caddy/Caddyfile; grep -qF 'import /etc/caddy/conf.d/*.caddy' /etc/caddy/Caddyfile || printf '\\nimport /etc/caddy/conf.d/*.caddy\\n' >> /etc/caddy/Caddyfile; if [ -f '${targetConfPath}' ]; then cp -p '${targetConfPath}' '${targetConfPath}.koma.bak'; else rm -f '${targetConfPath}.koma.bak'; fi`
-          : `set -e; mkdir -p /etc/nginx/conf.d; if [ -f '${targetConfPath}' ]; then cp -p '${targetConfPath}' '${targetConfPath}.koma.bak'; else rm -f '${targetConfPath}.koma.bak'; fi`;
-
-      const prepRes = await api.exec(opNode.id, prepAndBackupCmd, opTarget);
-      if (prepRes.exit_code !== 0) {
-        toast(`Backup failed — configuration untouched: ${(prepRes.stderr || prepRes.stdout).trim().slice(0, 80)}`);
-        return;
-      }
-
-      const file = new File([`${generated}\n`], komaDropInName, { type: 'text/plain' });
-      await api.uploadFile(opNode.id, targetConfPath, file, opTarget);
-
-      // Roll back drop-in file if EITHER validation OR live reload fails
-      const rollbackSnippet = `if [ -f '${targetConfPath}.koma.bak' ]; then mv -f '${targetConfPath}.koma.bak' '${targetConfPath}'; else rm -f '${targetConfPath}'; fi`;
-      const validateAndReload =
-        engine === 'nginx'
-          ? `if (nginx -t 2>&1 && systemctl reload nginx 2>&1); then rm -f '${targetConfPath}.koma.bak'; else ${rollbackSnippet}; exit 1; fi`
-          : `if (caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile 2>&1 && (systemctl reload caddy 2>&1 || caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile 2>&1)); then rm -f '${targetConfPath}.koma.bak'; else ${rollbackSnippet}; exit 1; fi`;
-
-      const res = await api.exec(opNode.id, validateAndReload, opTarget);
-      if (res.exit_code === 0) {
+      if (hadStaged) {
         await saveRoutesForKey([]);
-        toast(`Applied & reloaded ${engine}`);
-        await probeEngine(false);
-      } else {
-        toast(`Apply/reload failed (rolled back): ${(res.stdout || res.stderr).trim().slice(0, 85)}`);
       }
+      if (res.snapshot && activeKeyRef.current === reqCacheKey) {
+        applyProxySnapshot(reqCacheKey, res.snapshot as Parameters<typeof applyProxySnapshot>[1]);
+      } else {
+        await probeEngine(false);
+      }
+      toast(hadStaged ? `Applied & reloaded ${engine}` : `Reloaded ${engine}`);
     } catch (e) {
       toast(`Failed: ${String(e)}`);
     } finally {
@@ -588,36 +641,33 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
     setArmedRemoveLiveKey(null);
     const opNode = node;
     const opTarget = nodeTargetFingerprint(opNode);
-    const remaining = existingManagedLiveRoutes.filter(
-      (r) => !(r.host === target.host && r.upstream === target.upstream),
-    );
+    const reqCacheKey = `${nodeSignature(opNode)}:${engine}`;
     setApplying(true);
     try {
-      const backupCmd = `set -e; if [ -f '${targetConfPath}' ]; then cp -p '${targetConfPath}' '${targetConfPath}.koma.bak'; else rm -f '${targetConfPath}.koma.bak'; fi`;
-      const prepRes = await api.exec(opNode.id, backupCmd, opTarget);
-      if (prepRes.exit_code !== 0) {
-        toast(`Backup failed: ${(prepRes.stderr || prepRes.stdout).trim().slice(0, 80)}`);
+      // P0-03: Delegate to Rust CAS remove endpoint — aborts if another window added/removed routes since last inspect!
+      const res = await api.removeProxyOps(
+        opNode.id,
+        {
+          engine,
+          expected_hash: dropinHash,
+          host: target.host,
+          upstream: target.upstream,
+        },
+        opTarget,
+      );
+      if (res.conflict) {
+        if (res.snapshot && activeKeyRef.current === reqCacheKey) {
+          applyProxySnapshot(reqCacheKey, res.snapshot as Parameters<typeof applyProxySnapshot>[1]);
+        }
+        toast(res.error);
         return;
       }
-      if (remaining.length > 0) {
-        const nextText = formatRoutesConfig(remaining, engine);
-        const file = new File([`${nextText}\n`], komaDropInName, { type: 'text/plain' });
-        await api.uploadFile(opNode.id, targetConfPath, file, opTarget);
+      if (res.snapshot && activeKeyRef.current === reqCacheKey) {
+        applyProxySnapshot(reqCacheKey, res.snapshot as Parameters<typeof applyProxySnapshot>[1]);
       } else {
-        await api.exec(opNode.id, `rm -f '${targetConfPath}'`, opTarget);
-      }
-      const rollbackSnippet = `if [ -f '${targetConfPath}.koma.bak' ]; then mv -f '${targetConfPath}.koma.bak' '${targetConfPath}'; else rm -f '${targetConfPath}'; fi`;
-      const validateAndReload =
-        engine === 'nginx'
-          ? `if (nginx -t 2>&1 && systemctl reload nginx 2>&1); then rm -f '${targetConfPath}.koma.bak'; else ${rollbackSnippet}; exit 1; fi`
-          : `if (caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile 2>&1 && (systemctl reload caddy 2>&1 || caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile 2>&1)); then rm -f '${targetConfPath}.koma.bak'; else ${rollbackSnippet}; exit 1; fi`;
-      const res = await api.exec(opNode.id, validateAndReload, opTarget);
-      if (res.exit_code === 0) {
-        toast(`Removed route ${target.host}`);
         await probeEngine(false);
-      } else {
-        toast(`Remove failed (rolled back): ${(res.stdout || res.stderr).trim().slice(0, 85)}`);
       }
+      toast(`Removed route ${target.host}`);
     } catch (e) {
       toast(`Failed: ${String(e)}`);
     } finally {

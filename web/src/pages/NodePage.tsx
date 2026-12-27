@@ -377,13 +377,14 @@ export function NodePage({
       return;
     }
     setArmedRestartDaemon(null);
-    const clean = unit.replace(/[^a-zA-Z0-9._@-]/g, '');
+    if (!unit || /[\s\0]/.test(unit)) return;
+    const quoted = `'${unit.replace(/'/g, `'\\''`)}'`;
     setBusyDaemon(unit);
     try {
       const cmd =
         mode === 'reload'
-          ? `if [ "$(systemctl show -p CanReload --value '${clean}' 2>/dev/null)" = "yes" ]; then systemctl reload '${clean}' && echo "ACTION:Reloaded"; else echo "ERR_NO_RELOAD" >&2; exit 3; fi`
-          : `systemctl restart '${clean}' && echo "ACTION:Restarted"`;
+          ? `if [ "$(systemctl show -p CanReload --value ${quoted} 2>/dev/null)" = "yes" ]; then systemctl reload ${quoted} && echo "ACTION:Reloaded"; else echo "ERR_NO_RELOAD" >&2; exit 3; fi`
+          : `systemctl restart ${quoted} && echo "ACTION:Restarted"`;
       const res = await api.exec(node.id, cmd, nodeTargetFingerprint(node));
       if (res.exit_code === 0) {
         toast(`${mode === 'reload' ? 'Reloaded' : 'Restarted'} ${unit}`);

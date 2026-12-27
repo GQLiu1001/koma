@@ -12,6 +12,7 @@ interface ShellPageProps {
   node: NodeItem | null;
   allNodes?: NodeItem[];
   visible?: boolean;
+  onSelectNode?: (id: string) => void;
   toast: (msg: string) => void;
 }
 
@@ -207,7 +208,7 @@ const ShellPane = forwardRef<ShellPaneHandle, ShellPaneProps>(function ShellPane
 
 let nextTabCounter = 1;
 
-export function ShellPage({ node, allNodes, visible = true, toast }: ShellPageProps) {
+export function ShellPage({ node, allNodes, visible = true, onSelectNode, toast }: ShellPageProps) {
   const [sessions, setSessions] = useState<ShellSessionTab[]>([]);
   const [activeTabId, setActiveTabId] = useState<string>('');
   const [connStates, setConnStates] = useState<Record<string, PtyConnState>>({});
@@ -246,14 +247,18 @@ export function ShellPage({ node, allNodes, visible = true, toast }: ShellPagePr
     });
   }, [visible, sig]);
 
-  // Ensure activeTabId always points to a surviving tab if one was closed/pruned
+  // Ensure activeTabId always points to a surviving tab if one was closed/pruned, and sync top-bar host when visible (P1-01)
   useEffect(() => {
     if (sessions.length === 0) {
       if (activeTabId !== '') setActiveTabId('');
       return;
     }
     if (!sessions.some((s) => s.tabId === activeTabId)) {
-      setActiveTabId(sessions[sessions.length - 1].tabId);
+      const fallback = sessions[sessions.length - 1];
+      setActiveTabId(fallback.tabId);
+      if (visible && fallback.node.id !== node?.id) {
+        onSelectNode?.(fallback.node.id);
+      }
     }
   }, [sessions, activeTabId]);
 
@@ -374,7 +379,13 @@ export function ShellPage({ node, allNodes, visible = true, toast }: ShellPagePr
               >
                 <button
                   type="button"
-                  onClick={() => setActiveTabId(s.tabId)}
+                  onClick={() => {
+                    setActiveTabId(s.tabId);
+                    // P1-01: Keep top-bar host selector synchronized with the active terminal tab!
+                    if (s.node.id !== node?.id) {
+                      onSelectNode?.(s.node.id);
+                    }
+                  }}
                   className="inline-flex items-center gap-1.5 cursor-pointer"
                   title={`${s.node.user}@${s.node.host}:${s.node.port}`}
                 >

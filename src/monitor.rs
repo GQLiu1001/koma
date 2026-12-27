@@ -85,6 +85,7 @@ pub fn spawn_alert_monitor(store: Arc<Store>) {
         let mut fail_streak: HashMap<String, u32> = HashMap::new();
         let mut mem_high_streak: HashMap<String, u32> = HashMap::new();
         let mut last_fired: HashMap<String, Instant> = HashMap::new();
+        let mut last_auth_snapshot: HashMap<String, String> = HashMap::new();
         let cooldown = Duration::from_secs(15 * 60);
 
         loop {
@@ -97,9 +98,11 @@ pub fn spawn_alert_monitor(store: Arc<Store>) {
                 continue;
             };
 
+            // P2-02: Trim stored webhook URLs before checking http/https scheme
             let active_targets: Vec<(String, String)> = cfg
                 .urls
                 .into_iter()
+                .map(|(ch, u)| (ch, u.trim().to_string()))
                 .filter(|(ch, u)| ch != "smtp" && (u.starts_with("https://") || u.starts_with("http://")))
                 .collect();
             if active_targets.is_empty() {
@@ -161,13 +164,27 @@ pub fn spawn_alert_monitor(store: Arc<Store>) {
                     }
 
                     if cfg.rules.ssh_ban {
-                        if let Ok(logs) = ssh::collect_auth_logs(&node).await {
-                            let recent_fails = logs.iter().take(10).filter(|l| l.status == "FAILED").count();
-                            if recent_fails >= 5 {
+                        // P2-03: Strictly evaluate failed SSH logins within a real 5-minute window
+                        // and deduplicate identical non-journald tail snapshots so hours-old failures never re-alert!
+                        if let Ok((recent_fails, cursor)) =
+                            ssh::count_recent_failed_ssh_logins(&node, 300).await
+                        {
+                            let is_new_window_activity = match &cursor {
+                                Some(c) if c.contains('\n') => {
+                                    let prev = last_auth_snapshot.get(&node.id);
+                                    prev != Some(c)
+                                }
+                                Some(_) => true,
+                                None => false,
+                            };
+                            if let Some(c) = cursor {
+                                last_auth_snapshot.insert(node.id.clone(), c);
+                            }
+                            if recent_fails >= 5 && is_new_window_activity {
                                 alerts.push((
                                     "ssh_ban",
                                     format!(
-                                        "Node {} observed {} recent failed SSH login attempts",
+                                        "Node {} observed {} failed SSH login attempts within the last 5 minutes",
                                         node.id, recent_fails
                                     ),
                                 ));

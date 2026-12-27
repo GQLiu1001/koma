@@ -85,7 +85,9 @@ export async function startStreamingTask(opts: {
   nodeId: string;
   expectedTarget?: string;
   context?: TaskJumpContext;
-  command: string;
+  command?: string;
+  endpointUrl?: string;
+  payload?: unknown;
   headerLine?: string;
   onFinish?: (res: { exit_code: number; output: string }) => void | Promise<void>;
 }): Promise<{ exit_code: number; output: string }> {
@@ -94,7 +96,7 @@ export async function startStreamingTask(opts: {
     return { exit_code: 0, output: existing.log };
   }
 
-  const prefix = opts.headerLine ?? `$ ${opts.command}\n`;
+  const prefix = opts.headerLine ?? `$ ${opts.command || ''}\n`;
   const initial: BgTaskState = {
     key: opts.key,
     tab: opts.tab,
@@ -113,20 +115,18 @@ export async function startStreamingTask(opts: {
 
   let streamResult: { exit_code: number; output: string };
   try {
-    streamResult = await api.execStream(
-      opts.nodeId,
-      opts.command,
-      (streamedBody) => {
-        const cur = tasks.get(opts.key);
-        if (!cur) return;
-        tasks.set(opts.key, {
-          ...cur,
-          log: prefix + streamedBody,
-        });
-        emit();
-      },
-      opts.expectedTarget,
-    );
+    const onChunk = (streamedBody: string) => {
+      const cur = tasks.get(opts.key);
+      if (!cur) return;
+      tasks.set(opts.key, {
+        ...cur,
+        log: prefix + streamedBody,
+      });
+      emit();
+    };
+    streamResult = opts.endpointUrl
+      ? await api.postStream(opts.endpointUrl, opts.payload ?? {}, onChunk, opts.nodeId, opts.expectedTarget)
+      : await api.execStream(opts.nodeId, opts.command || '', onChunk, opts.expectedTarget);
 
     const cur = tasks.get(opts.key);
     const finalLog = `${prefix}${streamResult.output}\n[exit ${streamResult.exit_code}]`;

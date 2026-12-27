@@ -174,6 +174,14 @@ export const api = {
     command: string,
     onChunk: (text: string) => void,
     expectedTarget?: string,
+  ): Promise<{ exit_code: number; output: string }> =>
+    api.postStream(`/api/nodes/${encodeURIComponent(id)}/exec-stream`, { command }, onChunk, id, expectedTarget),
+  postStream: async (
+    url: string,
+    payload: unknown,
+    onChunk: (text: string) => void,
+    id: string,
+    expectedTarget?: string,
   ): Promise<{ exit_code: number; output: string }> => {
     let csrf = await ensureCsrfToken(false);
     const makeHeaders = (tok: string) => {
@@ -182,19 +190,19 @@ export const api = {
       withTargetHeader(h, id, expectedTarget);
       return h;
     };
-    let res = await fetch(`/api/nodes/${encodeURIComponent(id)}/exec-stream`, {
+    let res = await fetch(url, {
       method: 'POST',
       headers: makeHeaders(csrf),
       credentials: 'same-origin',
-      body: JSON.stringify({ command }),
+      body: JSON.stringify(payload),
     });
     if (res.status === 401) {
       csrf = await ensureCsrfToken(true);
-      res = await fetch(`/api/nodes/${encodeURIComponent(id)}/exec-stream`, {
+      res = await fetch(url, {
         method: 'POST',
         headers: makeHeaders(csrf),
         credentials: 'same-origin',
-        body: JSON.stringify({ command }),
+        body: JSON.stringify(payload),
       });
     }
     if (!res.ok || !res.body) {
@@ -327,6 +335,7 @@ export const api = {
     envName: string,
     envPatch: Record<string, unknown>,
     projectImage?: string,
+    expectedTargetNodeId?: string,
   ) =>
     jsonFetch<{ ok: boolean; applied: boolean; value: T }>('/api/state/release_projects', {
       method: 'PATCH',
@@ -335,9 +344,174 @@ export const api = {
         field: projId,
         env_name: envName,
         project_image: projectImage,
+        expected_target_node_id: expectedTargetNodeId,
         value: envPatch,
       }),
     }),
+  probeReleaseTopology: (
+    id: string,
+    body: { proj_id: string; env_name: string; domain: string; blue_port: number; green_port: number },
+    expectedTarget?: string,
+  ) =>
+    jsonFetch<{
+      status: 'verified' | 'unverified' | 'error';
+      reason?: string | null;
+      runtime: string;
+      proxy_engine: 'caddy' | 'nginx' | 'none';
+      routed_port: number | null;
+      disk_port: number | null;
+      blue: { exists: boolean; running: boolean; image: string; http_code: number };
+      green: { exists: boolean; running: boolean; image: string; http_code: number };
+    }>(
+      `/api/nodes/${encodeURIComponent(id)}/ops/release/probe`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      },
+      id,
+      expectedTarget,
+    ),
+  inspectProxyOps: (id: string, engine: 'caddy' | 'nginx', expectedTarget?: string) =>
+    jsonFetch<{
+      installed: boolean;
+      version: string;
+      raw_all: string;
+      dropin_hash: string;
+      live_routes: Array<{
+        host: string;
+        upstream: string;
+        https: boolean;
+        sourceFile: string;
+        managedByRelease: boolean;
+      }>;
+    }>(`/api/nodes/${encodeURIComponent(id)}/ops/proxy/${engine}`, undefined, id, expectedTarget),
+  applyProxyOps: async (
+    id: string,
+    body: {
+      engine: 'caddy' | 'nginx';
+      expected_hash: string;
+      staged_routes: Array<{ host: string; upstream: string; https: boolean }>;
+    },
+    expectedTarget?: string,
+  ) => {
+    const csrf = await ensureCsrfToken(false);
+    const headers = new Headers({ 'Content-Type': 'application/json' });
+    if (csrf) headers.set('X-Koma-Csrf', csrf);
+    withTargetHeader(headers, id, expectedTarget);
+    const res = await fetch(`/api/nodes/${encodeURIComponent(id)}/ops/proxy/apply`, {
+      method: 'POST',
+      headers,
+      credentials: 'same-origin',
+      body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 409 && (data as { conflict?: boolean }).conflict) {
+      return {
+        ok: false as const,
+        conflict: true as const,
+        error: (data as { error?: string }).error || 'Remote proxy changed in another window',
+        snapshot: (data as { snapshot?: unknown }).snapshot,
+      };
+    }
+    if (!res.ok) {
+      throw new Error((data as { error?: string }).error || `HTTP ${res.status}`);
+    }
+    return { ok: true as const, conflict: false as const, snapshot: (data as { snapshot: unknown }).snapshot };
+  },
+  removeProxyOps: async (
+    id: string,
+    body: { engine: 'caddy' | 'nginx'; expected_hash: string; host: string; upstream: string },
+    expectedTarget?: string,
+  ) => {
+    const csrf = await ensureCsrfToken(false);
+    const headers = new Headers({ 'Content-Type': 'application/json' });
+    if (csrf) headers.set('X-Koma-Csrf', csrf);
+    withTargetHeader(headers, id, expectedTarget);
+    const res = await fetch(`/api/nodes/${encodeURIComponent(id)}/ops/proxy/remove`, {
+      method: 'POST',
+      headers,
+      credentials: 'same-origin',
+      body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 409 && (data as { conflict?: boolean }).conflict) {
+      return {
+        ok: false as const,
+        conflict: true as const,
+        error: (data as { error?: string }).error || 'Remote proxy changed in another window',
+        snapshot: (data as { snapshot?: unknown }).snapshot,
+      };
+    }
+    if (!res.ok) {
+      throw new Error((data as { error?: string }).error || `HTTP ${res.status}`);
+    }
+    return { ok: true as const, conflict: false as const, snapshot: (data as { snapshot: unknown }).snapshot };
+  },
+  rotateContainerPasswordOps: (
+    id: string,
+    body: {
+      runtime: 'podman' | 'docker';
+      container_name: string;
+      kind: string;
+      username: string;
+      old_password: string;
+      new_password: string;
+      allow_ephemeral_redis?: boolean;
+    },
+    expectedTarget?: string,
+  ) =>
+    jsonFetch<{ ok: boolean; mode: 'inplace_verified' | 'recreated_verified' | 'ephemeral_live'; message: string }>(
+      `/api/nodes/${encodeURIComponent(id)}/ops/container/password`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      },
+      id,
+      expectedTarget,
+    ),
+  upsertContainerUserOps: (
+    id: string,
+    body: {
+      runtime: 'podman' | 'docker';
+      container_name: string;
+      kind: string;
+      admin_user: string;
+      admin_password: string;
+      username: string;
+      password: string;
+      tier: 'app' | 'admin';
+      target_db?: string;
+      allow_update_existing: boolean;
+    },
+    expectedTarget?: string,
+  ) =>
+    jsonFetch<{ ok: boolean }>(
+      `/api/nodes/${encodeURIComponent(id)}/ops/container/user`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      },
+      id,
+      expectedTarget,
+    ),
+  deployComposeOps: (
+    id: string,
+    body: { runtime: 'podman' | 'docker'; stack_name: string; yaml: string; allow_overwrite: boolean },
+    expectedTarget?: string,
+  ) =>
+    jsonFetch<{ ok: boolean }>(
+      `/api/nodes/${encodeURIComponent(id)}/ops/compose/deploy`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      },
+      id,
+      expectedTarget,
+    ),
   testAlert: (channel: string, url: string) =>
     jsonFetch<{ ok: boolean }>('/api/alerts/test', {
       method: 'POST',

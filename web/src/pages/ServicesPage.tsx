@@ -23,6 +23,12 @@ const MAX_RENDER_UNITS = 300;
 const servicesCache = new Map<string, { units: ServiceRow[] }>();
 const serviceDetailCache = new Map<string, string>();
 
+// P1-05: Quote exact systemd unit name (preserving valid instance characters like `:` in `worker@blue:8000.service`)
+function quoteSystemdUnit(unit: string): string | null {
+  if (!unit || !unit.endsWith('.service') || /[\s\0]/.test(unit)) return null;
+  return `'${unit.replace(/'/g, `'\\''`)}'`;
+}
+
 export function ServicesPage({ node, onOpenLogs, toast }: ServicesPageProps) {
   const nodeId = node?.id || '';
   const sig = nodeSignature(node);
@@ -33,7 +39,7 @@ export function ServicesPage({ node, onOpenLogs, toast }: ServicesPageProps) {
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<'all' | 'active' | 'inactive'>('all');
   const [loading, setLoading] = useState(Boolean(nodeId && !cached));
-  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [busyOps, setBusyOps] = useState<Record<string, string>>({});
   const [expandedUnit, setExpandedUnit] = useState<string | null>(null);
   const [unitDetail, setUnitDetail] = useState<Record<string, string>>({});
 
@@ -110,11 +116,12 @@ export function ServicesPage({ node, onOpenLogs, toast }: ServicesPageProps) {
 
   const fetchUnitStatus = async (unit: string) => {
     if (!node) return;
+    const quoted = quoteSystemdUnit(unit);
+    if (!quoted) return;
     const reqSig = sig;
     const cacheKey = `${reqSig}:${unit}`;
-    const clean = unit.replace(/[^a-zA-Z0-9._@-]/g, '');
     const res = await api
-      .exec(node.id, `systemctl status '${clean}' --no-pager -n 12 2>&1`)
+      .exec(node.id, `systemctl status ${quoted} --no-pager -n 12 2>&1`)
       .catch((e) => ({ stdout: String(e), stderr: '', exit_code: 1, duration_ms: 0 }));
     if (activeSigRef.current !== reqSig) return;
     const out = (res.stdout || res.stderr || '(empty)').trim();
@@ -137,12 +144,18 @@ export function ServicesPage({ node, onOpenLogs, toast }: ServicesPageProps) {
   };
 
   const act = async (unit: string, op: 'restart' | 'stop' | 'start') => {
-    if (!node || busyKey) return;
-    const clean = unit.replace(/[^a-zA-Z0-9._@-]/g, '');
-    const key = `${sig}:${unit}:${op}`;
-    setBusyKey(key);
+    if (!node) return;
+    const quoted = quoteSystemdUnit(unit);
+    if (!quoted) {
+      toast('Invalid systemd unit name');
+      return;
+    }
+    // P2-06: Per-unit busy lock so operating on one unit never silently drops clicks on another unit!
+    const unitLock = `${sig}:${unit}`;
+    if (busyOps[unitLock]) return;
+    setBusyOps((prev) => ({ ...prev, [unitLock]: op }));
     try {
-      const res = await api.exec(node.id, `systemctl ${op} '${clean}'`, nodeTargetFingerprint(node));
+      const res = await api.exec(node.id, `systemctl ${op} ${quoted}`, nodeTargetFingerprint(node));
       if (res.exit_code !== 0) {
         toast(`Failed: ${res.stderr.trim() || `${op} ${unit}`}`);
       }
@@ -151,7 +164,11 @@ export function ServicesPage({ node, onOpenLogs, toast }: ServicesPageProps) {
         await fetchUnitStatus(unit);
       }
     } finally {
-      setBusyKey(null);
+      setBusyOps((prev) => {
+        const next = { ...prev };
+        delete next[unitLock];
+        return next;
+      });
     }
   };
 
@@ -175,7 +192,9 @@ export function ServicesPage({ node, onOpenLogs, toast }: ServicesPageProps) {
       u.active === 'activating' || u.active === 'reloading' || u.active === 'deactivating';
     const canStop = running || u.active === 'activating' || u.active === 'reloading';
     const failed = u.active === 'failed';
-    const clean = u.unit.replace(/[^a-zA-Z0-9._@-]/g, '');
+    const quotedUnit = quoteSystemdUnit(u.unit);
+    const unitLock = `${sig}:${u.unit}`;
+    const unitBusyOp = busyOps[unitLock];
     const expanded = expandedUnit === u.unit;
     const detailKey = `${sig}:${u.unit}`;
     const detail = unitDetail[detailKey] ?? serviceDetailCache.get(detailKey);
@@ -222,41 +241,42 @@ export function ServicesPage({ node, onOpenLogs, toast }: ServicesPageProps) {
 
             <div
               className={`w-[154px] flex items-center justify-end gap-1 transition-opacity ${
-                busyKey?.startsWith(`${sig}:${u.unit}:`)
+                unitBusyOp
                   ? 'opacity-100'
                   : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100'
               }`}
             >
               <button
                 type="button"
-                onClick={() =>
+                onClick={() => {
+                  if (!quotedUnit) return;
                   onOpenLogs(`journalctl · ${u.unit}`, async (tail) => {
-                    const r = await api.exec(nodeId, `journalctl -u '${clean}' -n ${tail} --no-pager`);
+                    const r = await api.exec(nodeId, `journalctl -u ${quotedUnit} -n ${tail} --no-pager`);
                     if (r.exit_code !== 0 && !r.stdout.trim()) {
                       throw new Error(r.stderr.trim() || 'journalctl failed');
                     }
                     return r.stdout || r.stderr;
-                  })
-                }
+                  });
+                }}
                 className="btn-ghost px-2 py-0.5 text-[11px] cursor-pointer"
               >
                 Logs
               </button>
               <button
                 type="button"
-                disabled={busyKey === `${sig}:${u.unit}:restart`}
+                disabled={Boolean(unitBusyOp)}
                 onClick={() => act(u.unit, 'restart')}
                 className="btn-ghost px-2 py-0.5 text-[11px] cursor-pointer disabled:opacity-50"
               >
-                {busyKey === `${sig}:${u.unit}:restart` ? '…' : 'Restart'}
+                {unitBusyOp === 'restart' ? '…' : 'Restart'}
               </button>
               <button
                 type="button"
-                disabled={busyKey === `${sig}:${u.unit}:${canStop ? 'stop' : 'start'}`}
+                disabled={Boolean(unitBusyOp)}
                 onClick={() => act(u.unit, canStop ? 'stop' : 'start')}
                 className="btn-ghost px-2 py-0.5 text-[11px] cursor-pointer disabled:opacity-50"
               >
-                {busyKey === `${sig}:${u.unit}:${canStop ? 'stop' : 'start'}`
+                {unitBusyOp === 'stop' || unitBusyOp === 'start'
                   ? '…'
                   : canStop
                     ? 'Stop'

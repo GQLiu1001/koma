@@ -61,6 +61,7 @@ interface InspectMount {
 
 interface InspectJson {
   Id?: string;
+  Created?: string;
   Name?: string;
   Config?: {
     Image?: string;
@@ -134,6 +135,9 @@ export function ContainerAccessModal({
   const [showNewAdminPass, setShowNewAdminPass] = useState(false);
   const [updatingPass, setUpdatingPass] = useState(false);
   const [rotationVerifyMsg, setRotationVerifyMsg] = useState<string | null>(null);
+  const [rotationEphemeral, setRotationEphemeral] = useState(false);
+  const [needsEphemeralConfirm, setNeedsEphemeralConfirm] = useState(false);
+  const [confirmEphemeralRedis, setConfirmEphemeralRedis] = useState(false);
 
   // Secondary account creation state
   const [newUserName, setNewUserName] = useState('');
@@ -168,7 +172,10 @@ export function ContainerAccessModal({
       const [inspectRes, overrideRes] = await Promise.all([
         api.exec(reqNodeId, `${runtime} inspect ${shellSingleQuote(cName)}`),
         api
-          .exec(reqNodeId, `[ -f ${shellSingleQuote(credOverridePath)} ] && cat ${shellSingleQuote(credOverridePath)} || true`)
+          .exec(
+            reqNodeId,
+            `if [ -f ${shellSingleQuote(credOverridePath)} ]; then echo "MTIME:$(stat -c %Y ${shellSingleQuote(credOverridePath)} 2>/dev/null || echo 0)"; cat ${shellSingleQuote(credOverridePath)}; fi`,
+          )
           .catch(() => ({ stdout: '', stderr: '', exit_code: 0, duration_ms: 0 })),
       ]);
 
@@ -285,14 +292,40 @@ export function ContainerAccessModal({
         password = findEnv('MINIO_ROOT_PASSWORD');
       }
 
-      // Only honor credential override if its recorded container ID matches the current container ID (P1-17)
-      const savedOverride = overrideRes.stdout.trim();
-      if (savedOverride && containerId) {
-        const colonIdx = savedOverride.indexOf(':');
-        if (colonIdx >= 12) {
-          const savedCid = savedOverride.slice(0, colonIdx);
-          if (containerId.startsWith(savedCid) || savedCid.startsWith(containerId)) {
-            password = savedOverride.slice(colonIdx + 1);
+      // P1-17: Honor `<containerId>:<password>` override when matching current containerId, AND transparently
+      // migrate legacy plain-text `.pass` files written by older KOMA versions when newer than container creation!
+      const rawOverrideOut = overrideRes.stdout.trim();
+      if (rawOverrideOut) {
+        let passMtime = 0;
+        let savedOverride = rawOverrideOut;
+        if (rawOverrideOut.startsWith('MTIME:')) {
+          const nl = rawOverrideOut.indexOf('\n');
+          if (nl > 0) {
+            passMtime = parseInt(rawOverrideOut.slice(6, nl).trim(), 10) || 0;
+            savedOverride = rawOverrideOut.slice(nl + 1).trim();
+          } else {
+            savedOverride = '';
+          }
+        }
+        if (savedOverride && containerId) {
+          const colonIdx = savedOverride.indexOf(':');
+          const prefixCandidate = colonIdx >= 12 ? savedOverride.slice(0, colonIdx) : '';
+          if (prefixCandidate && /^[0-9a-f]{12,64}$/i.test(prefixCandidate)) {
+            if (containerId.startsWith(prefixCandidate) || prefixCandidate.startsWith(containerId)) {
+              password = savedOverride.slice(colonIdx + 1);
+            }
+          } else if (colonIdx === -1 && SAFE_PASS_RE.test(savedOverride)) {
+            const createdEpoch = raw.Created ? Math.floor(Date.parse(raw.Created) / 1000) || 0 : 0;
+            if (createdEpoch === 0 || passMtime === 0 || passMtime + 5 >= createdEpoch) {
+              password = savedOverride;
+              // Migrate legacy plain-text file to `<containerId>:<password>` in background
+              api
+                .exec(
+                  reqNodeId,
+                  `printf '%s:%s' ${shellSingleQuote(containerId)} ${shellSingleQuote(savedOverride)} > ${shellSingleQuote(credOverridePath)} && chmod 600 ${shellSingleQuote(credOverridePath)}`,
+                )
+                .catch(() => {});
+            }
           }
         }
       }
@@ -389,6 +422,9 @@ export function ContainerAccessModal({
       setNewAdminPass('');
       setShowNewAdminPass(false);
       setRotationVerifyMsg(null);
+      setRotationEphemeral(false);
+      setNeedsEphemeralConfirm(false);
+      setConfirmEphemeralRedis(false);
       setNewUserName('');
       setNewUserPass(generateStrongSecret(16));
       setNewUserTier('app');
@@ -397,129 +433,6 @@ export function ContainerAccessModal({
       loadContainerDetails();
     }
   }, [open, sig, container?.name, runtime]);
-
-  /**
-   * Safe atomic container replacement ONLY used for stateless-config services like MinIO or Redis CLI arg sync:
-   * - Preserves ALL entries from `Mounts` (bind, volume, tmpfs, and read-only `:ro` flags)
-   * - Preserves ALL attached container networks
-   * - Stages via `stop -> rename to -koma-bak -> run new -> restore -koma-bak on failure` so the original container is NEVER deleted before the replacement starts!
-   */
-  const buildAtomicRecreateScript = (
-    raw: InspectJson,
-    cName: string,
-    svcKind: 'redis' | 'minio',
-    overrideEnv: Record<string, string>,
-    nextRedisPass?: string,
-  ): string => {
-    const cfg = raw.Config || {};
-    const hc = raw.HostConfig || {};
-    const image = cfg.Image || container?.image || '';
-    const restartName = (hc.RestartPolicy?.Name || 'always').replace(/[^a-zA-Z0-9:-]/g, '') || 'always';
-    const nets = Object.keys(raw.NetworkSettings?.Networks || {}).filter(
-      (n) => n && n !== 'bridge' && n !== 'podman' && n !== 'none',
-    );
-    const primaryNetFlag = nets.length > 0 ? `--network ${shellSingleQuote(nets[0])}` : '';
-    const extraNets = nets.slice(1);
-
-    const mountFlags: string[] = [];
-    if (Array.isArray(raw.Mounts) && raw.Mounts.length > 0) {
-      for (const m of raw.Mounts) {
-        const dst = m.Destination || m.Target || '';
-        if (!dst) continue;
-        const roOpt = m.RW === false ? ',readonly' : '';
-        if (m.Type === 'volume' && m.Name) {
-          mountFlags.push(`--mount ${shellSingleQuote(`type=volume,source=${m.Name},target=${dst}${roOpt}`)}`);
-        } else if (m.Type === 'tmpfs') {
-          mountFlags.push(`--mount ${shellSingleQuote(`type=tmpfs,target=${dst}`)}`);
-        } else if (m.Source) {
-          const roSuffix = m.RW === false ? ':ro' : '';
-          mountFlags.push(`-v ${shellSingleQuote(`${m.Source}:${dst}${roSuffix}`)}`);
-        }
-      }
-    } else {
-      for (const b of hc.Binds || []) {
-        mountFlags.push(`-v ${shellSingleQuote(b)}`);
-      }
-    }
-
-    const portFlags: string[] = [];
-    for (const [cPort, bindings] of Object.entries(hc.PortBindings || {})) {
-      const cleanCPort = cPort.replace('/tcp', '');
-      for (const b of bindings || []) {
-        if (b?.HostPort) {
-          const hip = b.HostIp ? `${b.HostIp}:` : '127.0.0.1:';
-          portFlags.push(`-p ${shellSingleQuote(`${hip}${b.HostPort}:${cleanCPort}`)}`);
-        }
-      }
-    }
-
-    const envMap = new Map<string, string>();
-    for (const e of cfg.Env || []) {
-      const eq = e.indexOf('=');
-      if (eq > 0) {
-        const k = e.slice(0, eq);
-        if (!SKIP_BASE_ENV.has(k)) {
-          envMap.set(k, e.slice(eq + 1));
-        }
-      }
-    }
-    for (const [k, v] of Object.entries(overrideEnv)) {
-      envMap.set(k, v);
-    }
-    const envFlags = Array.from(envMap.entries())
-      .map(([k, v]) => `-e ${shellSingleQuote(`${k}=${v}`)}`)
-      .join(' ');
-
-    let cmdArgs = [...(cfg.Cmd || [])];
-    if (nextRedisPass !== undefined) {
-      const idx = cmdArgs.findIndex((x) => x === '--requirepass');
-      if (idx >= 0 && idx + 1 < cmdArgs.length) {
-        cmdArgs[idx + 1] = nextRedisPass;
-      } else {
-        cmdArgs.push('--requirepass', nextRedisPass);
-      }
-    }
-    if (
-      cmdArgs.length === 1 &&
-      ['mysqld', 'postgres', 'rabbitmq-server', 'redis-server'].includes(cmdArgs[0])
-    ) {
-      cmdArgs = [];
-    }
-    const tailArgs = cmdArgs.map((a) => shellSingleQuote(a)).join(' ');
-    const nonce = Math.random().toString(36).slice(2, 8);
-    const bakName = `${cName}-koma-bak-${nonce}`;
-    const connectExtraNets = extraNets
-      .map((n) => `${runtime} network connect ${shellSingleQuote(n)} ${shellSingleQuote(cName)}`)
-      .join(' && ');
-    const verifyReadyLoop =
-      svcKind === 'redis'
-        ? `READY=0\n  for _i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do\n    if [ "$(${runtime} inspect -f '{{.State.Running}}' ${shellSingleQuote(cName)} 2>/dev/null)" = "true" ] && ${runtime} exec -e REDISCLI_AUTH=${shellSingleQuote(nextRedisPass || '')} ${shellSingleQuote(cName)} redis-cli PING 2>/dev/null | grep -q PONG; then\n      READY=1\n      break\n    fi\n    sleep 1\n  done`
-        : `READY=0\n  for _i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do\n    if [ "$(${runtime} inspect -f '{{.State.Running}}' ${shellSingleQuote(cName)} 2>/dev/null)" = "true" ] && (${runtime} exec ${shellSingleQuote(cName)} sh -c 'curl -fsS http://127.0.0.1:9000/minio/health/live >/dev/null 2>&1 || wget -qO- http://127.0.0.1:9000/minio/health/live >/dev/null 2>&1' >/dev/null 2>&1 || curl -fsS http://127.0.0.1:${info?.primaryPort || '9000'}/minio/health/live >/dev/null 2>&1); then\n      READY=1\n      break\n    fi\n    sleep 1\n  done`;
-
-    return [
-      `if ${runtime} container inspect ${shellSingleQuote(bakName)} >/dev/null 2>&1; then echo "Backup container collision: ${bakName}" >&2; exit 18; fi`,
-      `WAS_UP=0`,
-      `if [ "$(${runtime} inspect -f '{{.State.Running}}' ${shellSingleQuote(cName)} 2>/dev/null)" = "true" ]; then WAS_UP=1; fi`,
-      `${runtime} stop ${shellSingleQuote(cName)} >/dev/null 2>&1 || true`,
-      `${runtime} rename ${shellSingleQuote(cName)} ${shellSingleQuote(bakName)}`,
-      `ROLLBACK_NEEDED=1`,
-      `if ${runtime} run -d --restart=${restartName} ${primaryNetFlag} --name ${shellSingleQuote(cName)} ${mountFlags.join(' ')} ${portFlags.join(' ')} ${envFlags} ${shellSingleQuote(image)} ${tailArgs}; then`,
-      connectExtraNets ? `  if ${connectExtraNets}; then` : '  if true; then',
-      `  ${verifyReadyLoop}`,
-      `  if [ "$READY" -eq 1 ]; then`,
-      `    ROLLBACK_NEEDED=0`,
-      `    ${runtime} rm -f ${shellSingleQuote(bakName)} >/dev/null 2>&1 || true`,
-      `  fi`,
-      `  fi`,
-      'fi',
-      'if [ "$ROLLBACK_NEEDED" -eq 1 ]; then',
-      `  ${runtime} rm -f ${shellSingleQuote(cName)} >/dev/null 2>&1 || true`,
-      `  ${runtime} rename ${shellSingleQuote(bakName)} ${shellSingleQuote(cName)} >/dev/null 2>&1 || true`,
-      `  if [ "$WAS_UP" -eq 1 ]; then ${runtime} start ${shellSingleQuote(cName)} >/dev/null 2>&1 || true; fi`,
-      '  exit 19',
-      'fi',
-    ].join('\n');
-  };
 
   const handleUpdatePrimaryPassword = async () => {
     if (!node || !container || !info || !info.kind || updatingPass) return;
@@ -532,83 +445,45 @@ export function ContainerAccessModal({
       toast('Password must be 6–64 chars using letters, digits, or @#%^&*()_+-=.,:?/~!');
       return;
     }
-    if (info.kind === 'minio' && !info.hasPersistentDataMount) {
-      toast('Blocked: MinIO has no persistent volume mounted at /data — recreating container would lose writable-layer data');
-      return;
-    }
-    if (info.kind === 'redis' && !info.hasPersistentDataMount && !container.up) {
-      toast('Blocked: Stopped Redis container has no /data volume — start it first or mount /data before rotating password');
-      return;
-    }
-
-    const oldPw = info.password;
     const cName = container.name.replace(/[^a-zA-Z0-9._-]/g, '');
-    const credOverridePath = `/var/lib/koma/creds/${runtime}-${cName}.pass`;
-    const recordCredCmd = `CID=$(${runtime} inspect -f '{{.Id}}' ${shellSingleQuote(cName)}) && mkdir -p /var/lib/koma/creds && chmod 700 /var/lib/koma/creds && printf '%s:%s' "$CID" ${shellSingleQuote(nextPw)} > ${shellSingleQuote(credOverridePath)} && chmod 600 ${shellSingleQuote(credOverridePath)}`;
 
     setUpdatingPass(true);
     setRotationVerifyMsg(null);
-    let cmd = '';
-    let didRecreate = false;
-
-    // MySQL, PostgreSQL, RabbitMQ: live in-place password rotation inside the running container (ZERO container deletion or restart!)
-    if (info.kind === 'mysql') {
-      if (!container.up) {
-        toast('Start the MySQL container before changing its live root password');
-        setUpdatingPass(false);
-        return;
-      }
-      cmd = `${runtime} exec -e MYSQL_PWD=${shellSingleQuote(oldPw)} ${shellSingleQuote(cName)} mysql -uroot -e "ALTER USER 'root'@'%' IDENTIFIED BY '${nextPw}'; ALTER USER 'root'@'localhost' IDENTIFIED BY '${nextPw}'; FLUSH PRIVILEGES;" && ${recordCredCmd}`;
-    } else if (info.kind === 'postgres') {
-      if (!container.up) {
-        toast('Start the PostgreSQL container before changing its live password');
-        setUpdatingPass(false);
-        return;
-      }
-      const u = info.username.replace(/[^a-zA-Z0-9_]/g, '') || 'postgres';
-      cmd = `${runtime} exec ${shellSingleQuote(cName)} psql -U ${shellSingleQuote(u)} -c "ALTER USER ${u} WITH PASSWORD '${nextPw}';" && ${recordCredCmd}`;
-    } else if (info.kind === 'rabbitmq') {
-      if (!container.up) {
-        toast('Start the RabbitMQ container before changing its live password');
-        setUpdatingPass(false);
-        return;
-      }
-      cmd = `${runtime} exec ${shellSingleQuote(cName)} rabbitmqctl change_password ${shellSingleQuote(info.username)} ${shellSingleQuote(nextPw)} && ${recordCredCmd}`;
-    } else if (info.kind === 'redis') {
-      if (!info.hasPersistentDataMount) {
-        // Ephemeral Redis without /data volume: apply live via CONFIG SET without recreating container so writable-layer keys survive!
-        cmd = `${runtime} exec -e REDISCLI_AUTH=${shellSingleQuote(oldPw)} ${shellSingleQuote(cName)} redis-cli CONFIG SET requirepass ${shellSingleQuote(nextPw)} >/dev/null && (${runtime} exec -e REDISCLI_AUTH=${shellSingleQuote(nextPw)} ${shellSingleQuote(cName)} redis-cli CONFIG REWRITE >/dev/null 2>&1 || true) && ${runtime} exec -e REDISCLI_AUTH=${shellSingleQuote(nextPw)} ${shellSingleQuote(cName)} redis-cli PING | grep -q PONG && ${recordCredCmd}`;
-      } else {
-        didRecreate = true;
-        const atomicSwap = buildAtomicRecreateScript(info.rawInspect, cName, 'redis', {}, nextPw);
-        const saveFirst = container.up
-          ? `${runtime} exec -e REDISCLI_AUTH=${shellSingleQuote(oldPw)} ${shellSingleQuote(cName)} redis-cli SAVE`
-          : 'true';
-        cmd = `set -e\n${saveFirst}\n${atomicSwap}\n${recordCredCmd}`;
-      }
-    } else if (info.kind === 'minio') {
-      didRecreate = true;
-      const atomicSwap = buildAtomicRecreateScript(info.rawInspect, cName, 'minio', { MINIO_ROOT_PASSWORD: nextPw });
-      cmd = `set -e\n${atomicSwap}\n${recordCredCmd}`;
-    }
-
     try {
-      const res = await api.exec(node.id, cmd, nodeTargetFingerprint(node));
-      if (res.exit_code === 0) {
-        setNewAdminPass('');
-        setRotationVerifyMsg(
-          didRecreate
-            ? 'Password updated · Container restarted · Service verified'
-            : 'Password updated live · Zero container restart · Service verified',
-        );
-        toast(`Updated ${container.name} password`);
-        onChanged?.();
-        await loadContainerDetails();
-      } else {
-        toast(`Password update failed: ${(res.stderr || res.stdout).trim().slice(0, 90)}`);
-      }
+      // P0-06, P1-18, P2-05: Execute via Rust ops container password engine (verifies actual runtime data directory, preserves labels, and reports honest ephemeral status!)
+      const resp = await api.rotateContainerPasswordOps(
+        node.id,
+        {
+          runtime,
+          container_name: cName,
+          kind: info.kind,
+          username: info.username,
+          old_password: info.password,
+          new_password: nextPw,
+          allow_ephemeral_redis: confirmEphemeralRedis,
+        },
+        nodeTargetFingerprint(node),
+      );
+      setNewAdminPass('');
+      setNeedsEphemeralConfirm(false);
+      setConfirmEphemeralRedis(false);
+      setRotationEphemeral(resp.mode === 'ephemeral_live');
+      setRotationVerifyMsg(resp.message);
+      toast(
+        resp.mode === 'ephemeral_live'
+          ? `Applied temporary live password to ${container.name}`
+          : `Updated ${container.name} password`,
+      );
+      onChanged?.();
+      await loadContainerDetails();
     } catch (e) {
-      toast(`Failed: ${String(e)}`);
+      const msg = String(e);
+      if (msg.includes('ERR_EPHEMERAL_REDIS')) {
+        setNeedsEphemeralConfirm(true);
+        toast('Confirm temporary live session password rotation for ephemeral Redis container');
+      } else {
+        toast(`Password update failed: ${msg.replace(/^Error:\s*/i, '').slice(0, 105)}`);
+      }
     } finally {
       setUpdatingPass(false);
     }
@@ -637,7 +512,6 @@ export function ContainerAccessModal({
       return;
     }
 
-    const adminPw = info.password;
     const cName = container.name.replace(/[^a-zA-Z0-9._-]/g, '');
     const isAdmin = newUserTier === 'admin';
     const cleanTargetDb = mysqlTargetDb.trim();
@@ -649,53 +523,30 @@ export function ContainerAccessModal({
     }
     setCreatingUser(true);
 
-    let cmd = '';
-    if (info.kind === 'mysql') {
-      const privSql = isAdmin
-        ? `GRANT ALL PRIVILEGES ON *.* TO '${uName}'@'%';`
-        : `CREATE DATABASE IF NOT EXISTS \`${cleanTargetDb}\`; GRANT SELECT, INSERT, UPDATE, DELETE ON \`${cleanTargetDb}\`.* TO '${uName}'@'%';`;
-      if (!allowUpdateExistingUser) {
-        cmd = `EXISTS_CNT=$(${runtime} exec -e MYSQL_PWD=${shellSingleQuote(adminPw)} ${shellSingleQuote(cName)} mysql -N -B -uroot -e "SELECT COUNT(*) FROM mysql.user WHERE user='${uName}';") && if [ "\${EXISTS_CNT:-0}" -gt 0 ]; then echo "Account '${uName}' already exists" >&2; exit 23; fi && ${runtime} exec -e MYSQL_PWD=${shellSingleQuote(adminPw)} ${shellSingleQuote(cName)} mysql -uroot -e "CREATE USER '${uName}'@'%' IDENTIFIED BY '${uPass}'; ${privSql} FLUSH PRIVILEGES;"`;
-      } else {
-        cmd = `${runtime} exec -e MYSQL_PWD=${shellSingleQuote(adminPw)} ${shellSingleQuote(cName)} mysql -uroot -e "CREATE USER IF NOT EXISTS '${uName}'@'%' IDENTIFIED BY '${uPass}'; ALTER USER '${uName}'@'%' IDENTIFIED BY '${uPass}'; REVOKE ALL PRIVILEGES, GRANT OPTION FROM '${uName}'@'%'; ${privSql} FLUSH PRIVILEGES;"`;
-      }
-    } else if (info.kind === 'postgres') {
-      const adminUser = info.username.replace(/[^a-zA-Z0-9_]/g, '') || 'postgres';
-      const roleFlags = isAdmin ? 'LOGIN SUPERUSER' : 'LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE';
-      if (!allowUpdateExistingUser) {
-        cmd = `${runtime} exec ${shellSingleQuote(cName)} psql -v ON_ERROR_STOP=1 -U ${shellSingleQuote(adminUser)} -c "DO \\$\\$ BEGIN IF EXISTS (SELECT FROM pg_roles WHERE rolname = '${uName}') THEN RAISE EXCEPTION 'Account ${uName} already exists'; END IF; CREATE ROLE ${uName} ${roleFlags} PASSWORD '${uPass}'; END \\$\\$;"`;
-      } else {
-        cmd = `${runtime} exec ${shellSingleQuote(cName)} psql -v ON_ERROR_STOP=1 -U ${shellSingleQuote(adminUser)} -c "DO \\$\\$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '${uName}') THEN CREATE ROLE ${uName} ${roleFlags} PASSWORD '${uPass}'; ELSE ALTER ROLE ${uName} WITH ${roleFlags} PASSWORD '${uPass}'; END IF; END \\$\\$;"`;
-      }
-    } else if (info.kind === 'redis') {
-      const aclRules = isAdmin
-        ? `'on' '>${uPass}' '~*' '&*' '+@all'`
-        : `'on' '>${uPass}' '~*' '+@read' '+@write' '+@connection' '-@dangerous'`;
-      if (!allowUpdateExistingUser) {
-        cmd = `if [ "$(${runtime} exec -e REDISCLI_AUTH=${shellSingleQuote(adminPw)} ${shellSingleQuote(cName)} redis-cli --raw ACL GETUSER ${shellSingleQuote(uName)} | wc -l)" -gt 0 ]; then echo "Account '${uName}' already exists" >&2; exit 23; fi && ${runtime} exec -e REDISCLI_AUTH=${shellSingleQuote(adminPw)} ${shellSingleQuote(cName)} redis-cli ACL SETUSER ${shellSingleQuote(uName)} ${aclRules}`;
-      } else {
-        cmd = `${runtime} exec -e REDISCLI_AUTH=${shellSingleQuote(adminPw)} ${shellSingleQuote(cName)} redis-cli ACL SETUSER ${shellSingleQuote(uName)} 'reset' ${aclRules}`;
-      }
-    } else if (info.kind === 'rabbitmq') {
-      const rmqTag = isAdmin ? 'administrator' : 'monitoring';
-      const createOrUpdate = allowUpdateExistingUser
-        ? `(${runtime} exec ${shellSingleQuote(cName)} rabbitmqctl add_user ${shellSingleQuote(uName)} ${shellSingleQuote(uPass)} || ${runtime} exec ${shellSingleQuote(cName)} rabbitmqctl change_password ${shellSingleQuote(uName)} ${shellSingleQuote(uPass)})`
-        : `${runtime} exec ${shellSingleQuote(cName)} rabbitmqctl add_user ${shellSingleQuote(uName)} ${shellSingleQuote(uPass)}`;
-      cmd = `${createOrUpdate} && ${runtime} exec ${shellSingleQuote(cName)} rabbitmqctl set_user_tags ${shellSingleQuote(uName)} ${rmqTag} && ${runtime} exec ${shellSingleQuote(cName)} rabbitmqctl set_permissions -p / ${shellSingleQuote(uName)} '.*' '.*' '.*'`;
-    }
-
     try {
-      const res = await api.exec(node.id, cmd, nodeTargetFingerprint(node));
-      if (res.exit_code === 0) {
-        toast(`${alreadyExists ? 'Updated' : 'Created'} ${isAdmin ? 'admin' : 'app'} account '${uName}'`);
-        setNewUserName('');
-        setAllowUpdateExistingUser(false);
-        await loadContainerDetails();
-      } else {
-        toast(`User update failed: ${(res.stderr || res.stdout).trim().slice(0, 85)}`);
-      }
+      // P1-16, P1-19, P1-20: Execute via Rust ops user management endpoint (single-quoted SQL escaping, zero shell backtick evaluation!)
+      await api.upsertContainerUserOps(
+        node.id,
+        {
+          runtime,
+          container_name: cName,
+          kind: info.kind,
+          admin_user: info.username,
+          admin_password: info.password,
+          username: uName,
+          password: uPass,
+          tier: newUserTier,
+          target_db: cleanTargetDb,
+          allow_update_existing: allowUpdateExistingUser,
+        },
+        nodeTargetFingerprint(node),
+      );
+      toast(`${alreadyExists ? 'Updated' : 'Created'} ${isAdmin ? 'admin' : 'app'} account '${uName}'`);
+      setNewUserName('');
+      setAllowUpdateExistingUser(false);
+      await loadContainerDetails();
     } catch (e) {
-      toast(`Failed: ${String(e)}`);
+      toast(`User update failed: ${String(e).replace(/^Error:\s*/i, '').slice(0, 95)}`);
     } finally {
       setCreatingUser(false);
     }
@@ -1030,10 +881,32 @@ export function ContainerAccessModal({
                   </span>
                 </div>
                 {rotationVerifyMsg && (
-                  <div className="px-2.5 py-1.5 rounded-lg bg-ok-soft text-[11px] font-medium flex items-center gap-1.5">
-                    <CheckCircle2 size={12} className="text-ok shrink-0" />
+                  <div
+                    className={`px-2.5 py-1.5 rounded-lg text-[11px] font-medium flex items-center gap-1.5 ${
+                      rotationEphemeral ? 'bg-accent-soft border border-[var(--accent)]' : 'bg-ok-soft'
+                    }`}
+                  >
+                    {rotationEphemeral ? (
+                      <AlertTriangle size={12} className="accent shrink-0" />
+                    ) : (
+                      <CheckCircle2 size={12} className="text-ok shrink-0" />
+                    )}
                     <span>{rotationVerifyMsg}</span>
                   </div>
+                )}
+                {needsEphemeralConfirm && (
+                  <label className="p-2.5 rounded-lg bg-accent-soft border border-[var(--accent)] flex items-start gap-2 text-[11px] font-semibold cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={confirmEphemeralRedis}
+                      onChange={(e) => setConfirmEphemeralRedis(e.target.checked)}
+                      className="mt-0.5"
+                    />
+                    <span>
+                      Redis active storage directory has no persistent volume — apply temporary live password for this
+                      running session only (container restart will revert to startup flag)
+                    </span>
+                  </label>
                 )}
                 <div className="flex flex-wrap items-center gap-2">
                   <div className="flex-1 min-w-48 flex items-center rounded-lg surface-alt border hairline focus-within:border-[var(--accent)] pr-1.5">

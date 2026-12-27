@@ -7,7 +7,10 @@ use rand::Rng;
 use std::collections::HashMap;
 use std::net::TcpListener;
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{
+    Mutex, OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 use tokio::process::{Child, Command};
 
@@ -36,6 +39,7 @@ pub struct TunnelManager {
     active: Mutex<HashMap<String, TunnelSlot>>,
     // Serializes concurrent tunnel launches so rapid double-clicks or multi-window opens never orphan a child (P1-31)
     launch_gate: tokio::sync::Mutex<()>,
+    closing: AtomicBool,
 }
 
 impl TunnelManager {
@@ -43,6 +47,7 @@ impl TunnelManager {
         Self {
             active: Mutex::new(HashMap::new()),
             launch_gate: tokio::sync::Mutex::new(()),
+            closing: AtomicBool::new(false),
         }
     }
 
@@ -90,7 +95,9 @@ impl TunnelManager {
         };
 
         let mut cmd = build_ssh_command_opts(node, false)?;
-        cmd.kill_on_drop(false)
+        // P1-22: Keep kill_on_drop(true) so if the app exits while open_tunnel is still probing TCP/TLS,
+        // dropping the future automatically kills the un-registered SSH child process!
+        cmd.kill_on_drop(true)
             .arg("-N")
             .arg("-o")
             .arg("ExitOnForwardFailure=yes")
@@ -121,6 +128,11 @@ impl TunnelManager {
 
         let scheme = detect_tunnel_scheme(chosen_port, remote_port).await;
 
+        if self.closing.load(Ordering::SeqCst) {
+            let _ = child.kill().await;
+            bail!("KOMA is shutting down");
+        }
+
         let mut map = self.active.lock().unwrap();
         if let Some(mut displaced) = map.insert(
             key,
@@ -148,6 +160,7 @@ impl TunnelManager {
     }
 
     pub fn close_all(&self) {
+        self.closing.store(true, Ordering::SeqCst);
         let mut map = self.active.lock().unwrap();
         for (_, mut slot) in map.drain() {
             let _ = slot.child.start_kill();
@@ -260,27 +273,41 @@ fn ssh_config_alias(node: &Node) -> Option<&str> {
     node.spec.strip_prefix("ssh-config:").map(str::trim).filter(|s| !s.is_empty())
 }
 
-/// Ensures an `ssh-config:<alias>` node has not silently drifted in `~/.ssh/config` to a different host/port/user (P1-24).
-pub fn verify_ssh_config_alias_target(node: &Node) -> Result<()> {
+/// Validates an `ssh-config:<alias>` node against discovered `~/.ssh/config` entries, rejecting BOTH
+/// drifted targets AND vanished explicit aliases (`P1-19`, `P1-24`).
+pub fn verify_alias_against_discovered(node: &Node, discovered: &[SshConfigHost]) -> Result<()> {
     let Some(alias) = ssh_config_alias(node) else {
         return Ok(());
     };
-    let discovered = discover_ssh_config();
-    if let Some(found) = discovered.into_iter().find(|h| h.alias == alias) {
-        if found.host != node.host || found.port != node.port || found.user != node.user {
-            bail!(
-                "~/.ssh/config alias '{}' changed on disk (stored {}@{}:{}, config now points to {}@{}:{}). Update the host in KOMA before connecting.",
-                alias,
-                node.user,
-                node.host,
-                node.port,
-                found.user,
-                found.host,
-                found.port
-            );
-        }
+    let Some(found) = discovered.iter().find(|h| h.alias == alias) else {
+        bail!(
+            "~/.ssh/config alias '{}' no longer exists on disk — update or re-import host '{}' in KOMA before connecting.",
+            alias,
+            node.id
+        );
+    };
+    if found.host != node.host || found.port != node.port || found.user != node.user {
+        bail!(
+            "~/.ssh/config alias '{}' changed on disk (stored {}@{}:{}, config now points to {}@{}:{}). Update the host in KOMA before connecting.",
+            alias,
+            node.user,
+            node.host,
+            node.port,
+            found.user,
+            found.host,
+            found.port
+        );
     }
     Ok(())
+}
+
+/// Ensures an `ssh-config:<alias>` node has not silently drifted or disappeared in `~/.ssh/config`.
+pub fn verify_ssh_config_alias_target(node: &Node) -> Result<()> {
+    if ssh_config_alias(node).is_none() {
+        return Ok(());
+    }
+    let discovered = discover_ssh_config();
+    verify_alias_against_discovered(node, &discovered)
 }
 
 fn ssh_destination(node: &Node) -> String {
@@ -645,9 +672,11 @@ pub async fn read_text_file(node: &Node, remote_path: &str) -> Result<SftpReadRe
     let mut resolved_path = remote_path.to_string();
     let mut size_bytes: u64 = 0;
     for line in stat_res.stdout.lines() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
         if let Some(rp) = line.strip_prefix("REAL:") {
-            if !rp.trim().is_empty() {
-                resolved_path = rp.trim().to_string();
+            // Preserve exact trailing spaces in filenames (P1-12)
+            if !rp.is_empty() {
+                resolved_path = rp.to_string();
             }
         } else if let Some(sz) = line.strip_prefix("SIZE:") {
             size_bytes = sz.trim().parse().unwrap_or(0);
@@ -687,7 +716,8 @@ pub async fn upload_file(
     let nonce: u32 = rand::thread_rng().r#gen();
     let esc_dest = shell_escape(remote_path);
     let expected_len = bytes.len();
-    let verify_resolved_clause = match expected_resolved.map(str::trim).filter(|s| !s.is_empty()) {
+    // Do NOT `.trim()` expected_resolved so filenames ending with whitespace remain exact (P1-12)
+    let verify_resolved_clause = match expected_resolved.filter(|s| !s.is_empty()) {
         Some(exp) => {
             let esc_exp = shell_escape(exp);
             format!(
@@ -697,10 +727,11 @@ pub async fn upload_file(
         None => String::new(),
     };
 
-    // Atomic upload: resolve symlinks, verify target hasn't switched mid-edit (P1-25),
-    // write sibling tmp file, verify exact byte count, preserve permissions & ownership, atomic mv -f.
+    // Atomic upload: ALWAYS resolve canonical path across symlinked parent directories too (P1-11),
+    // verify target hasn't switched mid-edit (P1-25), write sibling tmp file, verify exact byte count,
+    // preserve permissions & ownership, atomic mv -f.
     let remote_script = format!(
-        "set -e; REAL_DEST={esc_dest}; if [ -L {esc_dest} ]; then REAL_DEST=$(readlink -f {esc_dest} 2>/dev/null || printf '%s' {esc_dest}); fi; {verify_resolved_clause}TMP_FILE=\"${{REAL_DEST}}.koma.tmp.{nonce}\"; trap 'rm -f \"$TMP_FILE\"' EXIT; cat > \"$TMP_FILE\"; actual=$(wc -c < \"$TMP_FILE\"); if [ \"$actual\" -ne {expected_len} ]; then echo \"size mismatch: $actual vs {expected_len}\" >&2; exit 9; fi; if [ -e \"$REAL_DEST\" ]; then chmod --reference=\"$REAL_DEST\" \"$TMP_FILE\" 2>/dev/null || true; chown --reference=\"$REAL_DEST\" \"$TMP_FILE\" 2>/dev/null || true; fi; mv -f \"$TMP_FILE\" \"$REAL_DEST\"; trap - EXIT"
+        "set -e; if [ -e {esc_dest} ] || [ -L {esc_dest} ]; then REAL_DEST=$(readlink -f -- {esc_dest} 2>/dev/null || printf '%s' {esc_dest}); else PARENT_DIR=$(dirname -- {esc_dest}); BASE_NAME=$(basename -- {esc_dest}); REAL_PARENT=$(readlink -f -- \"$PARENT_DIR\" 2>/dev/null || printf '%s' \"$PARENT_DIR\"); REAL_DEST=\"${{REAL_PARENT%/}}/$BASE_NAME\"; fi; {verify_resolved_clause}TMP_FILE=\"${{REAL_DEST}}.koma.tmp.{nonce}\"; trap 'rm -f \"$TMP_FILE\"' EXIT; cat > \"$TMP_FILE\"; actual=$(wc -c < \"$TMP_FILE\"); if [ \"$actual\" -ne {expected_len} ]; then echo \"size mismatch: $actual vs {expected_len}\" >&2; exit 9; fi; if [ -e \"$REAL_DEST\" ]; then chmod --reference=\"$REAL_DEST\" \"$TMP_FILE\" 2>/dev/null || true; chown --reference=\"$REAL_DEST\" \"$TMP_FILE\" 2>/dev/null || true; fi; mv -f \"$TMP_FILE\" \"$REAL_DEST\"; trap - EXIT"
     );
 
     let mut cmd = build_ssh_command(node)?;
@@ -1167,6 +1198,33 @@ pub async fn collect_auth_logs(node: &Node) -> Result<Vec<AuthLogRow>> {
     Ok(rows)
 }
 
+/// Counts failed SSH logins strictly within the last `window_secs` seconds (using `journalctl --since`
+/// or returning raw tail lines for cursor-based new-event deduplication on non-systemd hosts) (`P2-03`).
+pub async fn count_recent_failed_ssh_logins(
+    node: &Node,
+    window_secs: u64,
+) -> Result<(usize, Option<String>)> {
+    let cmd = format!(
+        "if command -v journalctl >/dev/null 2>&1; then \
+           echo 'MODE:JOURNAL'; journalctl -u ssh -u sshd --since '-{window_secs}s' --no-pager 2>/dev/null || true; \
+         elif [ -r /var/log/auth.log ]; then \
+           echo 'MODE:FILE'; tail -n 80 /var/log/auth.log; \
+         fi"
+    );
+    let res = exec(node, &cmd).await?;
+    let mut lines = res.stdout.lines();
+    let mode = lines.next().unwrap_or("").trim();
+    let fail_lines: Vec<&str> = lines
+        .filter(|l| l.contains("Failed password") || l.contains("Invalid user"))
+        .collect();
+    if mode == "MODE:JOURNAL" {
+        Ok((fail_lines.len(), fail_lines.last().map(|s| (*s).to_string())))
+    } else {
+        // Non-systemd fallback: encode lines joined by \n in cursor so monitor only counts newly arrived lines
+        Ok((fail_lines.len(), Some(fail_lines.join("\n"))))
+    }
+}
+
 pub async fn list_containers(node: &Node, runtime: &str) -> Result<Vec<ContainerInfo>> {
     let rt = validate_runtime(runtime)?;
     let cmd = format!("{rt} ps -a --format '{{{{.Names}}}}\t{{{{.Image}}}}\t{{{{.Status}}}}\t{{{{.Ports}}}}'");
@@ -1491,5 +1549,40 @@ Host github.com
         assert!(validate_identifier("foo; rm -rf /").is_err());
         assert!(validate_ip("209.141.58.12").is_ok());
         assert!(validate_ip("1.2.3.4 && whoami").is_err());
+    }
+
+    #[test]
+    fn ssh_config_alias_verification_rejects_drifted_or_vanished_alias() {
+        // P1-19 verification
+        let node = Node {
+            id: "hk-01".into(),
+            host: "198.51.100.10".into(),
+            port: 22,
+            user: "root".into(),
+            key_path: "~/.ssh/id_ed25519".into(),
+            spec: "ssh-config:hk-01".into(),
+            created_at: "2026-12-27".into(),
+        };
+        let matching = vec![SshConfigHost {
+            alias: "hk-01".into(),
+            host: "198.51.100.10".into(),
+            port: 22,
+            user: "root".into(),
+            identity_file: "~/.ssh/id_ed25519".into(),
+        }];
+        assert!(verify_alias_against_discovered(&node, &matching).is_ok());
+
+        // Vanished alias must be rejected instead of falling through to wildcard/DNS
+        assert!(verify_alias_against_discovered(&node, &[]).is_err());
+
+        // Drifted IP must be rejected
+        let drifted = vec![SshConfigHost {
+            alias: "hk-01".into(),
+            host: "203.0.113.55".into(),
+            port: 22,
+            user: "root".into(),
+            identity_file: "~/.ssh/id_ed25519".into(),
+        }];
+        assert!(verify_alias_against_discovered(&node, &drifted).is_err());
     }
 }

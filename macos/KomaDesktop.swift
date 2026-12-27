@@ -87,17 +87,26 @@ final class KomaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
 
     private enum HealthProbe {
         case komaHealthy
+        case komaVersionMismatch
         case foreignServiceOnPort
         case unreachable
     }
 
-    private func probePort(_ port: Int) -> HealthProbe {
+    private var expectedVersion: String? {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+    }
+
+    private var expectedBuildId: String? {
+        Bundle.main.object(forInfoDictionaryKey: "KomaBuildId") as? String
+    }
+
+    private func probePort(_ port: Int, timeout: TimeInterval = 1.8) -> HealthProbe {
         guard let url = URL(string: "http://127.0.0.1:\(port)/api/health") else { return .unreachable }
-        var req = URLRequest(url: url, timeoutInterval: 0.45)
+        var req = URLRequest(url: url, timeoutInterval: timeout)
         req.httpMethod = "GET"
         let sem = DispatchSemaphore(value: 0)
         var result: HealthProbe = .unreachable
-        URLSession.shared.dataTask(with: req) { data, resp, _ in
+        URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
             defer { sem.signal() }
             guard let http = resp as? HTTPURLResponse else {
                 result = .unreachable
@@ -108,13 +117,44 @@ final class KomaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
                let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                (obj["service"] as? String) == "koma",
                (obj["ok"] as? Bool) == true {
+                // P1-21: Verify running daemon matches this app bundle's exact version & build_id
+                let remoteVer = obj["version"] as? String
+                let remoteBuild = obj["build_id"] as? String
+                if let expVer = self?.expectedVersion, !expVer.isEmpty, remoteVer != expVer {
+                    result = .komaVersionMismatch
+                    return
+                }
+                if let expBuild = self?.expectedBuildId, !expBuild.isEmpty, remoteBuild != expBuild {
+                    result = .komaVersionMismatch
+                    return
+                }
                 result = .komaHealthy
             } else {
                 result = .foreignServiceOnPort
             }
         }.resume()
-        _ = sem.wait(timeout: .now() + 0.55)
+        _ = sem.wait(timeout: .now() + timeout + 0.25)
         return result
+    }
+
+    private func terminateProcessBounded(_ proc: Process, waitSec: TimeInterval = 1.6) {
+        guard proc.isRunning else { return }
+        proc.terminate()
+        let deadline = Date().addingTimeInterval(waitSec)
+        while proc.isRunning && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        if proc.isRunning {
+            Darwin.kill(proc.processIdentifier, SIGKILL)
+        }
+    }
+
+    private func stopStaleBundledDaemons() {
+        let pkill = Process()
+        pkill.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+        pkill.arguments = ["-TERM", "-f", "KOMA.app/Contents/MacOS/koma-bin"]
+        try? pkill.run()
+        pkill.waitUntilExit()
     }
 
     private func isTcpPortInUse(_ port: Int) -> Bool {
@@ -177,8 +217,46 @@ final class KomaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
                 self.daemonLock.unlock()
             }
 
-            // 1. Check current activePort (or preferredPort)
-            let initialProbe = self.probePort(self.activePort)
+            // 1. P1-20: If we already own a running daemon process, give it up to 3 generous probes
+            // so a temporary CPU/SSH burst during Cmd+R NEVER spawns a duplicate background engine!
+            self.daemonLock.lock()
+            let existingOwned = self.ownedDaemon
+            self.daemonLock.unlock()
+
+            if let owned = existingOwned, owned.isRunning {
+                for _ in 0..<3 {
+                    if self.probePort(self.activePort, timeout: 2.0) == .komaHealthy {
+                        DispatchQueue.main.async {
+                            if forceReload, self.webView.url?.host == "127.0.0.1" {
+                                self.webView.reload()
+                            } else {
+                                self.webView.load(URLRequest(url: self.baseURL))
+                            }
+                        }
+                        return
+                    }
+                    if !owned.isRunning { break }
+                    Thread.sleep(forTimeInterval: 0.2)
+                }
+                // Owned daemon stopped responding or mismatched — terminate cleanly before respawning
+                self.terminateProcessBounded(owned)
+                self.daemonLock.lock()
+                if self.ownedDaemon === owned { self.ownedDaemon = nil }
+                self.daemonLock.unlock()
+            }
+
+            // 2. Check current activePort (or preferredPort)
+            var initialProbe = self.probePort(self.activePort)
+            if initialProbe == .komaVersionMismatch {
+                // P1-21: Older KOMA.app daemon is still running after an app upgrade — reclaim port cleanly!
+                self.stopStaleBundledDaemons()
+                for _ in 0..<25 {
+                    if !self.isTcpPortInUse(self.activePort) { break }
+                    Thread.sleep(forTimeInterval: 0.08)
+                }
+                initialProbe = self.probePort(self.activePort, timeout: 0.8)
+            }
+
             if initialProbe == .komaHealthy {
                 DispatchQueue.main.async {
                     if forceReload, self.webView.url?.host == "127.0.0.1" {
@@ -190,14 +268,23 @@ final class KomaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
                 return
             }
 
-            // 2. If preferred port is occupied by another non-KOMA process, pick an ephemeral free port!
+            // 3. If preferred port is occupied by another non-KOMA process (or an external stale CLI koma serve), pick an ephemeral free port!
             var targetPort = self.preferredPort
-            if initialProbe == .foreignServiceOnPort || self.isTcpPortInUse(targetPort) {
-                if self.probePort(targetPort) == .komaHealthy {
-                    self.activePort = targetPort
-                    DispatchQueue.main.async { self.webView.load(URLRequest(url: self.baseURL)) }
-                    return
+            var prefProbe = self.probePort(targetPort, timeout: 1.2)
+            if prefProbe == .komaVersionMismatch {
+                self.stopStaleBundledDaemons()
+                for _ in 0..<20 {
+                    if !self.isTcpPortInUse(targetPort) { break }
+                    Thread.sleep(forTimeInterval: 0.08)
                 }
+                prefProbe = self.probePort(targetPort, timeout: 0.8)
+            }
+            if prefProbe == .komaHealthy {
+                self.activePort = targetPort
+                DispatchQueue.main.async { self.webView.load(URLRequest(url: self.baseURL)) }
+                return
+            }
+            if prefProbe == .foreignServiceOnPort || prefProbe == .komaVersionMismatch || self.isTcpPortInUse(targetPort) {
                 if let free = self.allocateFreePort() {
                     targetPort = free
                 } else {
@@ -282,11 +369,19 @@ final class KomaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
 
             self.daemonLock.lock()
             let terminatingNow = self.isTerminating
+            var displacedOld: Process? = nil
             if ready && !terminatingNow {
+                if let old = self.ownedDaemon, old !== proc {
+                    displacedOld = old
+                }
                 self.ownedDaemon = proc
             }
             self.launchingDaemon = nil
             self.daemonLock.unlock()
+
+            if let old = displacedOld {
+                self.terminateProcessBounded(old)
+            }
 
             if terminatingNow {
                 if proc.isRunning { proc.terminate() }

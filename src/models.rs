@@ -232,6 +232,7 @@ pub struct HealthResp {
     pub ok: bool,
     pub service: String,
     pub version: String,
+    pub build_id: String,
     pub nodes_count: usize,
     pub pending_approvals: usize,
     pub policy: String,

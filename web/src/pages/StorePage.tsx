@@ -229,6 +229,10 @@ type StoreCacheVal = {
 };
 const storeCache = new Map<string, StoreCacheVal>();
 
+export function clearStoreCache() {
+  storeCache.clear();
+}
+
 export function StorePage({ node, toast }: StorePageProps) {
   const nodeId = node?.id || '';
   const sig = nodeSignature(node);
@@ -370,23 +374,25 @@ export function StorePage({ node, toast }: StorePageProps) {
     const reqSig = boundTarget?.nodeSig || sig;
     const expectedTarget = boundTarget?.nodeTarget || nodeTargetFingerprint(node);
     const rt = boundTarget?.rt || activeRt || 'podman';
-    const cmd = r.buildCmd(rt, secret, isReinstall);
-    const escapedSecret = sanitizePassword(secret);
-    let displayCmd = cmd;
-    if (secret) {
-      displayCmd = displayCmd.split(escapedSecret).join('••••••••').split(secret).join('••••••••');
-    }
+    const previewCmd = r.buildCmd(rt, '••••••••', isReinstall);
     setPendingSecret(null);
     setModalClosedManually(false);
 
+    // P0-05 & P1-14: Execute via Rust ops store installer (checks rename failure before setting backup state, verifies readiness, and propagates true exit codes!)
     await startStreamingTask({
       key: `store:${reqSig}`,
       tab: 'store',
       label: `${r.name} · ${targetNodeId}`,
       nodeId: targetNodeId,
-      command: cmd,
       expectedTarget,
-      headerLine: `$ ${displayCmd}\nStreaming live install on ${targetNodeId}…\n\n`,
+      endpointUrl: `/api/nodes/${encodeURIComponent(targetNodeId)}/ops/store/stream`,
+      payload: {
+        recipe_id: r.id,
+        runtime: rt,
+        secret,
+        reinstall: isReinstall,
+      },
+      headerLine: `$ ${previewCmd}\nStreaming live install on ${targetNodeId}…\n\n`,
       onFinish: (res) => {
         if (res.exit_code === 0) {
           const prevCache = storeCache.get(reqSig) || { map: {}, unmanagedMap: {}, rt };

@@ -43,6 +43,15 @@ function formatWindowDuration(sec: number): string {
   return `${sec}s`;
 }
 
+function resolveLocalBackupDir(target: string, rawPath: string): string {
+  const trimmed = rawPath.trim();
+  if (target === 'local' && trimmed.startsWith('/') && !/['"\0\n\r;&|$`]/.test(trimmed)) {
+    const clean = trimmed.replace(/\/+$/, '');
+    if (clean && clean !== '/') return clean;
+  }
+  return '/srv/backups';
+}
+
 function parseFail2BanOutput(stdout: string, exitCode = 0, stderr = ''): Fail2BanSnapshot {
   if (exitCode !== 0) {
     return {
@@ -306,12 +315,15 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
     try {
       await api.setState('guard_backup', { target, path });
       toast(`Saved ${target.toUpperCase()} target`);
+      if (target === 'local' && node) {
+        loadTabData('backup', resolveLocalBackupDir(target, path));
+      }
     } catch {
       toast('Failed to save backup settings');
     }
   };
 
-  const loadTabData = async (target: GuardTab) => {
+  const loadTabData = async (target: GuardTab, overrideLocalDir?: string) => {
     if (!node) return;
     const reqSig = sig;
     const reqNodeId = node.id;
@@ -393,14 +405,30 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
           setLoadedTabs((m) => ({ ...m, [tKey]: true }));
         }
       } else if (target === 'backup') {
-        const res = await api.exec(reqNodeId, 'ls -lh /srv/backups 2>/dev/null | tail -n +2 || true');
+        const bDir = overrideLocalDir || resolveLocalBackupDir(remoteTarget, remotePath);
+        const res = await api.exec(reqNodeId, `ls -lh '${bDir}' 2>/dev/null | tail -n +2 || true`);
         if (activeSigRef.current === reqSig) {
           setBackupFiles(res.stdout.split('\n').map((l) => l.trim()).filter(Boolean));
           setLoadedTabs((m) => ({ ...m, [tKey]: true }));
         }
       }
-    } catch {
+    } catch (e) {
       if (activeSigRef.current === reqSig) {
+        // P1-04: Never leave `f2b === null` with `loadedTabs = true` on network/HTTP failure!
+        if (target === 'fail2ban') {
+          setF2b({
+            state: 'error',
+            errorMsg: String(e),
+            maxRetry: 5,
+            findTimeSec: 600,
+            curFailed: 0,
+            totalFailed: 0,
+            curBanned: 0,
+            totalBanned: 0,
+            bannedIps: [],
+            events: [],
+          });
+        }
         setLoadedTabs((m) => ({ ...m, [tKey]: true }));
       }
     } finally {
@@ -553,23 +581,24 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
         return;
       }
     }
+    const localDir = resolveLocalBackupDir(remoteTarget, remotePath);
     setRunningBackup(true);
     try {
       const remoteSync =
         remoteTarget !== 'local'
           ? `\nif command -v rclone >/dev/null 2>&1; then rclone copy "$OUT" '${cleanDest.replace(/'/g, '')}'; else echo "ERR_NO_RCLONE" >&2; exit 8; fi`
           : '';
-      // Stage into temporary .part archive with EXIT/INT/TERM trap cleanup so interrupted backups never leave corrupt tar.gz files (P1-28)
+      // Stage into temporary .part archive with EXIT/INT/TERM trap cleanup + honor configured local backup directory (P1-28, P2-04)
       const script = [
         'set -e',
-        'mkdir -p /srv/backups',
+        `mkdir -p '${localDir}'`,
         'SRCS=""',
         'for p in /etc/caddy /etc/nginx /srv/compose /srv/data; do [ -e "$p" ] && SRCS="$SRCS $p"; done',
         'if [ -z "$SRCS" ]; then echo "ERR_NO_SOURCES" >&2; exit 6; fi',
-        `OUT="/srv/backups/koma-${node.id}-$(date +%Y%m%d-%H%M%S).tar.gz"`,
+        `OUT="${localDir}/koma-${node.id}-$(date +%Y%m%d-%H%M%S).tar.gz"`,
         'TMP_OUT="${OUT}.part.$$"',
         'trap \'rm -f "$TMP_OUT"\' EXIT INT TERM',
-        'tar -czf "$TMP_OUT" $SRCS',
+        `tar --exclude='${localDir}' -czf "$TMP_OUT" $SRCS`,
         'if [ ! -s "$TMP_OUT" ] || ! (tar -tzf "$TMP_OUT" 2>/dev/null | head -n 1 | grep -q .); then rm -f "$TMP_OUT"; echo "ERR_EMPTY_ARCHIVE" >&2; exit 7; fi',
         'mv -f "$TMP_OUT" "$OUT"',
         'trap - EXIT INT TERM',
@@ -578,11 +607,11 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
       ].join('\n');
       const res = await api.exec(node.id, script, nodeTargetFingerprint(node));
       if (res.exit_code === 0) {
-        toast(remoteTarget !== 'local' ? `Snapshot created & synced to ${cleanDest}` : 'Snapshot saved in /srv/backups');
-        loadTabData('backup');
+        toast(remoteTarget !== 'local' ? `Snapshot created & synced to ${cleanDest}` : `Snapshot saved in ${localDir}`);
+        loadTabData('backup', localDir);
       } else if (res.stderr.includes('ERR_NO_RCLONE')) {
-        toast('Local snapshot saved in /srv/backups, but rclone is not installed for cloud sync');
-        loadTabData('backup');
+        toast(`Local snapshot saved in ${localDir}, but rclone is not installed for cloud sync`);
+        loadTabData('backup', localDir);
       } else if (res.stderr.includes('ERR_NO_SOURCES')) {
         toast('No /etc/caddy, /etc/nginx, /srv/compose, or /srv/data directories found to archive');
       } else {
@@ -695,13 +724,13 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
                 </div>
               ) : isTabLoading && !f2b ? (
                 <TermSkeleton lines={8} className="flex-1 min-h-0" />
-              ) : f2b && f2b.state === 'error' ? (
+              ) : !f2b || f2b.state === 'error' ? (
                 <div className="flex-1 border hairline rounded-xl p-6 flex flex-col items-center justify-center text-center space-y-3">
                   <ShieldAlert size={22} className="text-danger" />
                   <div className="space-y-1">
                     <div className="font-semibold text-sm">Unable to query Fail2Ban status on {nodeId}</div>
                     <div className="mono text-[11px] ink-muted max-w-md break-all">
-                      {f2b.errorMsg || 'SSH command failed'}
+                      {f2b?.errorMsg || 'SSH command failed'}
                     </div>
                   </div>
                   <button
@@ -713,7 +742,7 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
                     <span>Retry</span>
                   </button>
                 </div>
-              ) : f2b && f2b.state !== 'active' ? (
+              ) : f2b.state !== 'active' ? (
                 <div className="flex-1 border hairline rounded-xl p-6 flex flex-col items-center justify-center text-center space-y-3">
                   <ShieldAlert size={22} className="accent" />
                   <div className="space-y-1">
@@ -1114,8 +1143,12 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
                   <button
                     type="button"
                     onClick={() => {
-                      setSavedUrls(urls);
-                      persistAlerts(urls, rules, true, curChan.label);
+                      // P2-01 & P2-02: Trim current channel URL and ONLY persist the active channel onto savedUrls so unsaved drafts on other channels are never committed!
+                      const trimmedCur = (urls[channel] || '').trim();
+                      const nextSaved = { ...savedUrls, [channel]: trimmedCur };
+                      setUrls((prev) => ({ ...prev, [channel]: trimmedCur }));
+                      setSavedUrls(nextSaved);
+                      persistAlerts(nextSaved, rules, true, curChan.label);
                     }}
                     className="btn-accent px-4 py-1.5 text-xs shrink-0 cursor-pointer"
                   >
@@ -1359,7 +1392,9 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
 
               <div className="p-3 rounded-xl surface-alt border hairline space-y-2">
                 <div className="flex items-center justify-between">
-                  <span className="font-semibold mono text-xs">/srv/backups ({backupFiles.length})</span>
+                  <span className="font-semibold mono text-xs">
+                    {resolveLocalBackupDir(remoteTarget, remotePath)} ({backupFiles.length})
+                  </span>
                   <button
                     type="button"
                     onClick={() => loadTabData('backup')}
@@ -1376,7 +1411,9 @@ export function GuardModal({ open, initialTab, node, onClose, onImported, toast 
                       </div>
                     ))
                   ) : backupFiles.length === 0 ? (
-                    <div className="py-4 text-center ink-muted text-[11px]">No snapshots in /srv/backups</div>
+                    <div className="py-4 text-center ink-muted text-[11px]">
+                      No snapshots in {resolveLocalBackupDir(remoteTarget, remotePath)}
+                    </div>
                   ) : (
                     backupFiles.map((f, i) => (
                       <div key={i} className="py-1.5 text-[11px] truncate" title={f}>

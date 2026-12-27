@@ -17,7 +17,7 @@ import { startStreamingTask, useTask } from '../api/tasks';
 import { Modal } from '../components/Modal';
 import { PortalDropdown } from '../components/PortalDropdown';
 import { clearProxyCache } from './ProxyPage';
-import type { NodeItem } from '../types/koma';
+import { nodeSignature, nodeTargetFingerprint, type NodeItem } from '../types/koma';
 
 interface EnvVar {
   k: string;
@@ -102,7 +102,8 @@ interface SlotLiveProbe {
 }
 
 interface LiveTopologyState {
-  status: 'probing' | 'verified' | 'unreachable';
+  status: 'probing' | 'verified' | 'unverified' | 'unreachable';
+  reason?: string | null;
   proxyEngine: 'caddy' | 'nginx' | 'none';
   routedPort: number | null;
   blue: SlotLiveProbe;
@@ -170,6 +171,10 @@ type StageId = 'start' | 'health' | 'switch' | 'drain';
 type StageState = 'idle' | 'running' | 'ok' | 'failed';
 
 let releaseMapCache: Record<string, ProjectCfg> | null = null;
+
+export function clearReleaseCache() {
+  releaseMapCache = null;
+}
 
 function normalizeLoaded(val: unknown): Record<string, ProjectCfg> {
   if (!val) return {};
@@ -483,7 +488,7 @@ fi | grep -v ':<none>$' | sort -u`,
         timeLabel: r.timeLabel,
         status: 'ready',
         inRegistry: inReg,
-        localOnly: !inReg && onHost,
+        localOnly: remoteRegistryTags.size > 0 && !inReg && onHost,
       });
     }
 
@@ -521,11 +526,11 @@ fi | grep -v ':<none>$' | sort -u`,
         title: inReg ? 'Registry image tag' : onHost ? 'Local image on host' : 'Historical release tag',
         status: 'ready',
         inRegistry: inReg,
-        localOnly: !inReg && onHost,
+        localOnly: remoteRegistryTags.size > 0 && !inReg && onHost,
       });
     }
 
-    // 4. Floating :latest fallback option at bottom
+    // 4. Floating :latest fallback option at bottom (P1-06: never mark floating tags or registry images as localOnly!)
     if (
       remoteRegistryTags.has('latest') ||
       localNodeTags.has('latest') ||
@@ -536,13 +541,16 @@ fi | grep -v ':<none>$' | sort -u`,
       if (!addedTags.has(fallbackTag)) {
         const inReg = remoteRegistryTags.has(fallbackTag);
         const onHost = localNodeTags.has(fallbackTag);
+        const isFloating = ['latest', 'main', 'master', 'prod', 'production', 'staging', 'pre', 'dev'].includes(
+          fallbackTag,
+        );
         merged.push({
           tag: fallbackTag,
           fullImage: `${repo}:${fallbackTag}`,
           title: fallbackTag === 'latest' ? 'Floating latest tag' : 'Default configured tag',
           status: 'ready',
           inRegistry: inReg,
-          localOnly: !inReg && onHost,
+          localOnly: !isFloating && !repo.includes('/') && remoteRegistryTags.size > 0 && !inReg && onHost,
         });
       }
     }
@@ -596,7 +604,7 @@ fi | grep -v ':<none>$' | sort -u`,
 
   const currentViewProbeKey =
     targetNode && curProj && curEnv
-      ? `${targetNode.id}|${curProj.id}|${curEnv.name}|${curEnv.bluePort}|${curEnv.greenPort}`
+      ? `${nodeSignature(targetNode)}|${curProj.id}|${curEnv.name}|${curEnv.bluePort}|${curEnv.greenPort}`
       : '';
   activeViewProbeKeyRef.current = currentViewProbeKey;
 
@@ -610,6 +618,7 @@ fi | grep -v ':<none>$' | sort -u`,
       if (!currentViewProbeKey) {
         setLiveTopo({
           status: 'unreachable',
+          reason: null,
           proxyEngine: 'none',
           routedPort: null,
           blue: { running: false, image: '', httpCode: 0 },
@@ -618,77 +627,49 @@ fi | grep -v ':<none>$' | sort -u`,
       }
       return;
     }
-    const probeKey = `${nodeSnap.id}|${projSnap.id}|${envSnap.name}|${envSnap.bluePort}|${envSnap.greenPort}`;
+    const probeKey = `${nodeSignature(nodeSnap)}|${projSnap.id}|${envSnap.name}|${envSnap.bluePort}|${envSnap.greenPort}`;
     if (!silent && activeViewProbeKeyRef.current === probeKey) {
-      setLiveTopo((prev) => ({ ...prev, status: 'probing' }));
+      setLiveTopo((prev) => ({ ...prev, status: 'probing', reason: null }));
     }
 
-    const blueC = `${projSnap.id}-${envSnap.name}-blue`;
-    const greenC = `${projSnap.id}-${envSnap.name}-green`;
-    const caddyConf = `/etc/caddy/conf.d/koma-${projSnap.id}-${envSnap.name}.caddy`;
-    const nginxConf = `/etc/nginx/conf.d/koma-${projSnap.id}-${envSnap.name}.conf`;
-
-    const cmd = [
-      'RT=$(command -v podman >/dev/null 2>&1 && echo podman || (command -v docker >/dev/null 2>&1 && echo docker || echo ""))',
-      DETECT_ACTIVE_PROXY_SH,
-      'RPORT=""',
-      `if [ "$PROXY" = "caddy" ] && [ -f '${caddyConf}' ]; then RPORT=$(grep -Eo '127\\.0\\.0\\.1:[0-9]+' '${caddyConf}' 2>/dev/null | head -n1 | cut -d: -f2);`,
-      `elif [ "$PROXY" = "nginx" ] && [ -f '${nginxConf}' ]; then RPORT=$(grep -Eo '127\\.0\\.0\\.1:[0-9]+' '${nginxConf}' 2>/dev/null | head -n1 | cut -d: -f2); fi`,
-      'echo "PROXY:$PROXY:$RPORT"',
-      'if [ -n "$RT" ]; then',
-      `  B_RUN=$($RT inspect -f '{{.State.Running}}' '${blueC}' 2>/dev/null || echo false)`,
-      `  B_IMG=$($RT inspect -f '{{.Config.Image}}' '${blueC}' 2>/dev/null || echo "")`,
-      `  B_CODE="000"; if [ "$B_RUN" = "true" ]; then B_CODE=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:${envSnap.bluePort}/" 2>/dev/null || echo 000); fi`,
-      '  echo "BLUE:$B_RUN:$B_CODE:$B_IMG"',
-      `  G_RUN=$($RT inspect -f '{{.State.Running}}' '${greenC}' 2>/dev/null || echo false)`,
-      `  G_IMG=$($RT inspect -f '{{.Config.Image}}' '${greenC}' 2>/dev/null || echo "")`,
-      `  G_CODE="000"; if [ "$G_RUN" = "true" ]; then G_CODE=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:${envSnap.greenPort}/" 2>/dev/null || echo 000); fi`,
-      '  echo "GREEN:$G_RUN:$G_CODE:$G_IMG"',
-      'fi',
-    ].join('\n');
-
     try {
-      const res = await api.exec(nodeSnap.id, cmd);
-      // P1-07: Never overwrite another project/env's live topology if user switched views while probe was in flight!
+      // P0-01 & P1-09: Probe via Rust ops engine which verifies active running proxy config (Caddy live API / SHA-256 reload stamp) + project prefix collisions!
+      const resp = await api.probeReleaseTopology(
+        nodeSnap.id,
+        {
+          proj_id: projSnap.id,
+          env_name: envSnap.name,
+          domain: envSnap.domain,
+          blue_port: envSnap.bluePort,
+          green_port: envSnap.greenPort,
+        },
+        nodeTargetFingerprint(nodeSnap),
+      );
       if (activeViewProbeKeyRef.current !== probeKey) return;
-      if (res.exit_code !== 0) {
-        setLiveTopo((prev) => ({ ...prev, status: 'unreachable' }));
+      if (resp.status === 'error') {
+        setLiveTopo((prev) => ({ ...prev, status: 'unreachable', reason: resp.reason || null }));
         return;
       }
-      let proxyEngine: 'caddy' | 'nginx' | 'none' = 'none';
-      let routedPort: number | null = null;
-      const blue: SlotLiveProbe = { running: false, image: '', httpCode: 0 };
-      const green: SlotLiveProbe = { running: false, image: '', httpCode: 0 };
-
-      for (const line of res.stdout.split('\n')) {
-        if (line.startsWith('PROXY:')) {
-          const [, eng, rp] = line.split(':');
-          if (eng === 'caddy' || eng === 'nginx') proxyEngine = eng;
-          const p = parseInt(rp || '', 10);
-          if (!Number.isNaN(p) && p > 0) routedPort = p;
-        } else if (line.startsWith('BLUE:')) {
-          const parts = line.slice(5).split(':');
-          blue.running = parts[0] === 'true';
-          blue.httpCode = parseInt(parts[1] || '0', 10) || 0;
-          blue.image = parts.slice(2).join(':').trim();
-        } else if (line.startsWith('GREEN:')) {
-          const parts = line.slice(6).split(':');
-          green.running = parts[0] === 'true';
-          green.httpCode = parseInt(parts[1] || '0', 10) || 0;
-          green.image = parts.slice(2).join(':').trim();
-        }
-      }
-
       setLiveTopo({
-        status: 'verified',
-        proxyEngine,
-        routedPort,
-        blue,
-        green,
+        status: resp.status === 'unverified' ? 'unverified' : 'verified',
+        reason: resp.reason || null,
+        proxyEngine:
+          resp.proxy_engine === 'caddy' || resp.proxy_engine === 'nginx' ? resp.proxy_engine : 'none',
+        routedPort: resp.routed_port,
+        blue: {
+          running: resp.blue.running,
+          image: resp.blue.image,
+          httpCode: resp.blue.http_code,
+        },
+        green: {
+          running: resp.green.running,
+          image: resp.green.image,
+          httpCode: resp.green.http_code,
+        },
       });
     } catch {
       if (activeViewProbeKeyRef.current !== probeKey) return;
-      setLiveTopo((prev) => ({ ...prev, status: 'unreachable' }));
+      setLiveTopo((prev) => ({ ...prev, status: 'unreachable', reason: null }));
     }
   };
 
@@ -842,128 +823,46 @@ fi | grep -v ':<none>$' | sort -u`,
       toast('Verify live routing topology first so active traffic is never interrupted');
       return;
     }
+    if (hasResourcePrefixCollision(projMap, curProj.id, curEnv.name, true)) {
+      toast(`Resource prefix '${curProj.id}-${curEnv.name}' collides with another project — rename before releasing`);
+      return;
+    }
     const prevSlotImg = targetSlot === 'blue' ? curEnv.blueImage : curEnv.greenImage;
     const isRollback = mode === 'rollback';
-    const img = (isRollback ? prevSlotImg || curEnv.deployedImage || curProj.image : releaseTag.trim() || curProj.image).replace(
-      /'/g,
-      '',
-    );
+    const img = (
+      isRollback ? prevSlotImg || curEnv.deployedImage || curProj.image : releaseTag.trim() || curProj.image
+    ).trim();
     const chosenVer = versionList.find((v) => v.fullImage === img);
-    const pullPolicy = chosenVer?.localOnly ? '--pull=missing' : '--pull=always';
     const targetPort = targetSlot === 'blue' ? curEnv.bluePort : curEnv.greenPort;
-    const oldSlot = targetSlot === 'blue' ? 'green' : 'blue';
-    const newContainer = `${curProj.id}-${curEnv.name}-${targetSlot}`;
-    const oldContainer = `${curProj.id}-${curEnv.name}-${oldSlot}`;
-    const rawDomain = curEnv.domain.trim().replace(/'/g, '');
-    const isLocalOrIp =
-      /^https?:\/\//i.test(rawDomain) ||
-      rawDomain === 'localhost' ||
-      rawDomain.startsWith(':') ||
-      /^\d{1,3}(\.\d{1,3}){3}(:\d+)?$/.test(rawDomain) ||
-      !rawDomain.includes('.');
-    const caddySiteLabel = /^https?:\/\//i.test(rawDomain)
-      ? rawDomain
-      : isLocalOrIp
-        ? `http://${rawDomain}`
-        : rawDomain;
-    const safeDomain = rawDomain.replace(/^https?:\/\//i, '');
-    const nginxConf = `/etc/nginx/conf.d/koma-${curProj.id}-${curEnv.name}.conf`;
-    const caddyConf = `/etc/caddy/conf.d/koma-${curProj.id}-${curEnv.name}.caddy`;
-    const envFlags = curEnv.vars.map((v) => `-e '${v.k}=${v.v.replace(/'/g, `'\\''`)}'`).join(' ');
-
-    const startStepScript = isRollback
-      ? [
-          `echo "__STAGE__:start:running:$(ts)|Rolling back to standby ${targetSlot} slot (:${targetPort})"`,
-          `($RT network inspect koma-net >/dev/null 2>&1 || $RT network create koma-net >/dev/null 2>&1 || true)`,
-          `EXISTING_IMG=$($RT inspect -f '{{.Config.Image}}' '${newContainer}' 2>/dev/null || echo "")`,
-          // P1-13: Require exact repo:tag match (or canonical docker.io prefix), NEVER basename-only match!
-          `if [ -n "$EXISTING_IMG" ] && ( [ "$EXISTING_IMG" = '${img}' ] || [ "$EXISTING_IMG" = 'docker.io/library/${img}' ] || [ "$EXISTING_IMG" = 'docker.io/${img}' ] ); then`,
-          `  if ! $RT start '${newContainer}'; then echo "__STAGE__:start:failed:$(ts)|Failed to wake standby container"; exit 12; fi`,
-          `  echo "__STAGE__:start:ok:$(ts)|Woke verified ${targetSlot} container (${shortTag(img)})"`,
-          `else`,
-          `  $RT rm -f '${newContainer}' >/dev/null 2>&1 || true`,
-          `  if ! $RT run -d --restart=always --network koma-net --name '${newContainer}' ${envFlags} -p 127.0.0.1:${targetPort}:${curProj.containerPort} '${img}'; then echo "__STAGE__:start:failed:$(ts)|Rollback container launch failed"; exit 12; fi`,
-          `  echo "__STAGE__:start:ok:$(ts)|Recreated ${targetSlot} container (${shortTag(img)})"`,
-          `fi`,
-        ].join('\n')
-      : [
-          `echo "__STAGE__:start:running:$(ts)|Starting ${shortTag(img)} on ${targetSlot} (:${targetPort})"`,
-          `($RT network inspect koma-net >/dev/null 2>&1 || $RT network create koma-net >/dev/null 2>&1 || true)`,
-          `$RT rm -f '${newContainer}' >/dev/null 2>&1 || true`,
-          `if ! $RT run -d ${pullPolicy} --restart=always --network koma-net --name '${newContainer}' ${envFlags} -p 127.0.0.1:${targetPort}:${curProj.containerPort} '${img}'; then echo "__STAGE__:start:failed:$(ts)|Container launch failed"; exit 12; fi`,
-          `echo "__STAGE__:start:ok:$(ts)|${shortTag(img)} container started"`,
-        ].join('\n');
-
-    const failCleanupCmd = isRollback
-      ? `$RT stop '${newContainer}' >/dev/null 2>&1 || true`
-      : `$RT rm -f '${newContainer}' >/dev/null 2>&1 || true`;
-
-    const script = [
-      'set -e',
-      '[ -f "$HOME/.config/containers/auth.json" ] && export REGISTRY_AUTH_FILE="$HOME/.config/containers/auth.json" || true',
-      'ts() { date +%H:%M:%S; }',
-      'RT=$(command -v podman >/dev/null 2>&1 && echo podman || (command -v docker >/dev/null 2>&1 && echo docker || echo ""))',
-      'if [ -z "$RT" ]; then echo "__STAGE__:start:failed:$(ts)|No container runtime (Podman/Docker) installed"; exit 12; fi',
-      // Pre-flight proxy & live-slot lock BEFORE removing or touching any container (P0-01, P0-02, P1-08)
-      DETECT_ACTIVE_PROXY_SH,
-      'if [ "$PROXY" = "none" ]; then echo "__STAGE__:start:failed:$(ts)|No active host reverse proxy (Caddy or Nginx) running — aborting before touching containers"; exit 11; fi',
-      'CUR_RPORT=""',
-      `if [ "$PROXY" = "caddy" ] && [ -f '${caddyConf}' ]; then CUR_RPORT=$(grep -Eo '127\\.0\\.0\\.1:[0-9]+' '${caddyConf}' 2>/dev/null | head -n1 | cut -d: -f2 || true); fi`,
-      `if [ "$PROXY" = "nginx" ] && [ -f '${nginxConf}' ]; then CUR_RPORT=$(grep -Eo '127\\.0\\.0\\.1:[0-9]+' '${nginxConf}' 2>/dev/null | head -n1 | cut -d: -f2 || true); fi`,
-      `if [ "$CUR_RPORT" = "${targetPort}" ]; then echo "__STAGE__:start:failed:$(ts)|Safety lock: ${targetSlot} (:${targetPort}) is currently serving live traffic — refresh topology"; exit 11; fi`,
-      startStepScript,
-      `echo "__STAGE__:health:running:$(ts)|GET http://127.0.0.1:${targetPort}/ health probe (expect HTTP 2xx/3xx)..."`,
-      'OK=0; LAST_CODE="000"',
-      `for i in $(seq 1 45); do sleep 1; if ! $RT inspect -f '{{.State.Running}}' '${newContainer}' 2>/dev/null | grep -qx true; then LAST_CODE="exited"; break; fi; CODE=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 3 "http://127.0.0.1:${targetPort}/" 2>/dev/null || echo 000); LAST_CODE="$CODE"; if [ "$CODE" -ge 200 ] 2>/dev/null && [ "$CODE" -lt 400 ] 2>/dev/null; then OK=1; break; fi; done`,
-      `if [ "$OK" -ne 1 ]; then echo "__STAGE__:health:failed:$(ts)|Health check failed on :${targetPort} (HTTP $LAST_CODE)"; $RT logs --tail 100 '${newContainer}' >&2 || true; ${failCleanupCmd}; exit 13; fi`,
-      `echo "__STAGE__:health:ok:$(ts)|Health check passed (HTTP $LAST_CODE on 127.0.0.1:${targetPort})"`,
-      `echo "__STAGE__:switch:running:$(ts)|Switching $PROXY traffic -> ${targetSlot} (:${targetPort})"`,
-      // Strict proxy switch + compiled effective upstream verification (P1-08, P1-09)
-      `if [ "$PROXY" = "nginx" ]; then
-         cp -f '${nginxConf}' '${nginxConf}.bak' 2>/dev/null || true
-         printf 'server { listen 80; server_name %s; location / { proxy_pass http://127.0.0.1:%d; proxy_set_header Host $host; } }\\n' '${safeDomain}' ${targetPort} > '${nginxConf}'
-         if ! (nginx -t && nginx -T 2>/dev/null | grep -Fq '127.0.0.1:${targetPort}' && systemctl reload nginx); then
-           if [ -f '${nginxConf}.bak' ]; then mv -f '${nginxConf}.bak' '${nginxConf}'; else rm -f '${nginxConf}'; fi
-           ${failCleanupCmd}
-           echo "__STAGE__:switch:failed:$(ts)|Nginx validation, include check, or reload failed (rolled back)"
-           exit 14
-         fi
-         rm -f '${nginxConf}.bak'
-       elif [ "$PROXY" = "caddy" ]; then
-         mkdir -p /etc/caddy/conf.d
-         touch /etc/caddy/Caddyfile
-         grep -qF 'import /etc/caddy/conf.d/*.caddy' /etc/caddy/Caddyfile 2>/dev/null || printf '\\nimport /etc/caddy/conf.d/*.caddy\\n' >> /etc/caddy/Caddyfile
-         cp -f '${caddyConf}' '${caddyConf}.bak' 2>/dev/null || true
-         printf '%s {\\n    reverse_proxy 127.0.0.1:%d\\n}\\n' '${caddySiteLabel}' ${targetPort} > '${caddyConf}'
-         if ! (caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1 && caddy adapt --config /etc/caddy/Caddyfile --adapter caddyfile 2>/dev/null | grep -Fq '127.0.0.1:${targetPort}' && systemctl reload caddy); then
-           if [ -f '${caddyConf}.bak' ]; then mv -f '${caddyConf}.bak' '${caddyConf}'; else rm -f '${caddyConf}'; fi
-           ${failCleanupCmd}
-           echo "__STAGE__:switch:failed:$(ts)|Caddy validation, include check, or reload failed (rolled back)"
-           exit 14
-         fi
-         rm -f '${caddyConf}.bak'
-       else
-         ${failCleanupCmd}
-         echo "__STAGE__:switch:failed:$(ts)|No active host reverse proxy (Caddy or Nginx) running — traffic not switched"
-         exit 14
-       fi`,
-      `echo "__STAGE__:switch:ok:$(ts)|100% traffic routed to ${targetSlot} (:${targetPort})"`,
-      `echo "__STAGE__:drain:running:$(ts)|Draining previous ${oldSlot} slot"`,
-      `$RT stop '${oldContainer}' >/dev/null 2>&1 || true`,
-      `echo "__STAGE__:drain:ok:$(ts)|Previous slot stopped cleanly"`,
-    ].join('\n');
 
     const projSnapshot = curProj;
     const envSnapshot = curEnv;
     const nodeSnapshot = targetNode;
+    const expectedTarget = nodeTargetFingerprint(nodeSnapshot);
 
+    // P0-01, P0-02, P1-06, P1-07, P1-08, P1-09: Execute via Rust ops engine with per-project cross-window mutex
     await startStreamingTask({
       key: releaseTaskKey,
       tab: 'release',
       context: { projId: projSnapshot.id, envName: envSnapshot.name },
       label: `${isRollback ? 'Rollback' : 'Release'} ${projSnapshot.id} (${envSnapshot.name})`,
       nodeId: nodeSnapshot.id,
-      command: script,
+      expectedTarget,
+      endpointUrl: `/api/nodes/${encodeURIComponent(nodeSnapshot.id)}/ops/release/stream`,
+      payload: {
+        proj_id: projSnapshot.id,
+        env_name: envSnapshot.name,
+        target_slot: targetSlot,
+        image: img,
+        local_only: Boolean(chosenVer?.localOnly && !img.includes('/')),
+        is_rollback: isRollback,
+        domain: envSnapshot.domain,
+        container_port: projSnapshot.containerPort,
+        blue_port: envSnapshot.bluePort,
+        green_port: envSnapshot.greenPort,
+        health_path: '/',
+        vars: envSnapshot.vars.map((v) => ({ k: v.k, v: v.v })),
+      },
       headerLine: `__META__:slot=${targetSlot}:tag=${img}\n`,
       onFinish: async (res) => {
         if (res.exit_code === 0) {
@@ -981,6 +880,7 @@ fi | grep -v ':<none>$' | sort -u`,
             appendHistory: nextHistoryItem,
           };
           let persistedOk = false;
+          let targetChangedLocally = false;
           for (let attempt = 0; attempt < 2; attempt += 1) {
             try {
               const patchRes = await api.patchReleaseEnv<Record<string, ProjectCfg>>(
@@ -988,11 +888,17 @@ fi | grep -v ':<none>$' | sort -u`,
                 envSnapshot.name,
                 envPatch,
                 isRollback ? undefined : img,
+                nodeSnapshot.id,
               );
               const map = normalizeLoaded(patchRes.value);
               releaseMapCache = map;
               setProjMap(map);
-              persistedOk = true;
+              // P1-08: Honor backend `applied` boolean instead of assuming HTTP 200 persisted!
+              if (patchRes.applied) {
+                persistedOk = true;
+              } else {
+                targetChangedLocally = true;
+              }
               break;
             } catch {
               if (attempt === 0) await new Promise((r) => setTimeout(r, 600));
@@ -1002,6 +908,10 @@ fi | grep -v ':<none>$' | sort -u`,
           await probeLiveTopology(true, projSnapshot, envSnapshot, nodeSnapshot);
           if (persistedOk) {
             toast(`${isRollback ? 'Rolled back to' : 'Live on'} ${targetSlot} (:${targetPort})`);
+          } else if (targetChangedLocally) {
+            toast(
+              `Switched to ${targetSlot} on ${nodeSnapshot.id}, but project was modified/rebound locally so history was not overwritten`,
+            );
           } else {
             toast(`Traffic switched to ${targetSlot} on server, but local history save failed`);
           }
@@ -1049,7 +959,8 @@ fi | grep -v ':<none>$' | sort -u`,
   const canMutateSlots = Boolean(targetNode && !releasing && (isVerifiedSingleLive || isInitialEmptyDeploy));
 
   const routingAmbiguous =
-    liveTopo.status === 'verified' && !isVerifiedSingleLive && !isInitialEmptyDeploy;
+    liveTopo.status === 'unverified' ||
+    (liveTopo.status === 'verified' && !isVerifiedSingleLive && !isInitialEmptyDeploy);
 
   const proxyDrift =
     liveTopo.status === 'verified' &&
@@ -1535,7 +1446,11 @@ fi | grep -v ':<none>$' | sort -u`,
           {(proxyDrift || routingAmbiguous) && (
             <div className="panel-card px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs border-[var(--accent)] bg-accent-soft">
               <span>
-                {liveTopo.proxyEngine === 'none' ? (
+                {liveTopo.reason ? (
+                  <>
+                    Safety lock on <b className="mono">{targetNode?.id}</b>: {liveTopo.reason}
+                  </>
+                ) : liveTopo.proxyEngine === 'none' ? (
                   <>
                     No active host reverse proxy (Caddy or Nginx) detected on <b className="mono">{targetNode?.id}</b>.
                     Start Caddy or Nginx before running Blue-Green traffic switches.

@@ -369,30 +369,39 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
     loadContainers();
   };
 
+  const [composeExistsWarn, setComposeExistsWarn] = useState(false);
+  const [confirmComposeOverwrite, setConfirmComposeOverwrite] = useState(false);
+
   const deployComposeStack = async () => {
     if (!node || deployingCompose) return;
     const cleanStack = stackName.trim().replace(/[^a-zA-Z0-9._-]/g, '');
     if (!cleanStack) return;
     setDeployingCompose(true);
     try {
-      const dir = `/srv/compose/${cleanStack}`;
-      await api.exec(node.id, `mkdir -p '${dir}'`);
-      const file = new File([composeYaml], 'compose.yaml', { type: 'text/yaml' });
-      await api.uploadFile(node.id, `${dir}/compose.yaml`, file);
-      const composeCmd =
-        runtime === 'podman'
-          ? `cd '${dir}' && (podman-compose up -d || podman compose up -d)`
-          : `cd '${dir}' && (docker compose up -d || docker-compose up -d)`;
-      const res = await api.exec(node.id, composeCmd);
-      if (res.exit_code === 0) {
-        setComposeOpen(false);
-        loadContainers(false);
-        if (subTab === 'compose') loadSubTab('compose');
-      } else {
-        toast(`Compose failed: ${(res.stderr || res.stdout).trim().slice(0, 80)}`);
-      }
+      // P1-13: Safe atomic Compose stack deployment with overwrite check and automatic backup rollback on invalid YAML!
+      await api.deployComposeOps(
+        node.id,
+        {
+          runtime,
+          stack_name: cleanStack,
+          yaml: composeYaml,
+          allow_overwrite: confirmComposeOverwrite,
+        },
+        nodeTargetFingerprint(node),
+      );
+      setComposeExistsWarn(false);
+      setConfirmComposeOverwrite(false);
+      setComposeOpen(false);
+      loadContainers(false);
+      if (subTab === 'compose') loadSubTab('compose');
     } catch (e) {
-      toast(`Compose failed: ${String(e)}`);
+      const msg = String(e);
+      if (msg.includes('ERR_STACK_EXISTS')) {
+        setComposeExistsWarn(true);
+        toast(`Compose stack '${cleanStack}' already exists — confirm overwrite to replace it`);
+      } else {
+        toast(`Compose failed: ${msg.replace(/^Error:\s*/i, '').slice(0, 90)}`);
+      }
     } finally {
       setDeployingCompose(false);
     }
@@ -927,11 +936,29 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
             <label className="text-[11px] font-medium ink-muted block mb-1">Stack Directory (/srv/compose/&lt;name&gt;)</label>
             <input
               value={stackName}
-              onChange={(e) => setStackName(e.target.value)}
+              onChange={(e) => {
+                setStackName(e.target.value);
+                setComposeExistsWarn(false);
+                setConfirmComposeOverwrite(false);
+              }}
               placeholder="web-stack"
               className="w-full px-3 py-2 mono font-semibold surface border hairline focus:outline-none focus:border-[var(--accent)]"
             />
           </div>
+          {composeExistsWarn && (
+            <label className="shrink-0 p-2.5 rounded-lg bg-accent-soft border border-[var(--accent)] flex items-start gap-2 text-[11px] font-semibold cursor-pointer">
+              <input
+                type="checkbox"
+                checked={confirmComposeOverwrite}
+                onChange={(e) => setConfirmComposeOverwrite(e.target.checked)}
+                className="mt-0.5"
+              />
+              <span>
+                Stack <code className="mono">/srv/compose/{stackName.trim()}</code> already exists — back up and
+                overwrite existing <code className="mono">compose.yaml</code> (auto-restores if compose up fails)
+              </span>
+            </label>
+          )}
           <textarea
             value={composeYaml}
             onChange={(e) => setComposeYaml(e.target.value)}
@@ -947,7 +974,7 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
             </button>
             <button
               type="button"
-              disabled={deployingCompose}
+              disabled={deployingCompose || (composeExistsWarn && !confirmComposeOverwrite)}
               onClick={deployComposeStack}
               className="btn-accent px-4 py-1.5 cursor-pointer disabled:opacity-50"
             >

@@ -1,8 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Copy } from 'lucide-react';
 import { api } from '../api/client';
 import { startStreamingTask, useTask } from '../api/tasks';
-import { nodeSignature, type NodeItem, type TabId } from '../types/koma';
+import { nodeSignature, nodeTargetFingerprint, type NodeItem, type TabId } from '../types/koma';
 
 const PRESETS = [
   {
@@ -97,10 +97,11 @@ export function DeployPage({ node, onSwitchTab, toast }: DeployPageProps) {
   const lastVerifyStatus = verifyStatusBySig[sig] ?? 'Idle';
   const status = deployTask?.running ? 'Running' : lastVerifyStatus;
   const log = deployTask?.log || '$ ready';
-  const activeSigRef = { current: sig };
+  // P0-04: Must use persistent React ref so late responses from Host A can NEVER overwrite Host B's container list!
+  const activeSigRef = useRef(sig);
+  activeSigRef.current = sig;
 
   useEffect(() => {
-    activeSigRef.current = sig;
     setArmedReplaceKey(null);
     if (!node) {
       setDetectedRuntimes(null);
@@ -171,7 +172,8 @@ export function DeployPage({ node, onSwitchTab, toast }: DeployPageProps) {
       if (!node) toast('Connect an SSH host first');
       return;
     }
-    if (willReplaceExisting && armedReplaceKey !== replaceConfirmKey) {
+    const confirmedReplace = Boolean(willReplaceExisting && armedReplaceKey === replaceConfirmKey);
+    if (willReplaceExisting && !confirmedReplace) {
       setArmedReplaceKey(replaceConfirmKey);
       toast(`Container '${cleanName}' already exists on ${node.id} — click again to confirm safe replacement`);
       return;
@@ -180,79 +182,43 @@ export function DeployPage({ node, onSwitchTab, toast }: DeployPageProps) {
     const targetNode = node;
     const reqSig = sig;
     const reqRt = runtime;
-    const hostDir = mount.trim().split(':')[0];
-    const prep = hostDir && hostDir.startsWith('/') ? `mkdir -p '${hostDir.replace(/'/g, '')}'` : 'true';
-    const nonce = Math.random().toString(36).slice(2, 8);
-    const prevBak = `${cleanName}-koma-prev-${nonce}`;
-
-    // Pull image BEFORE stopping existing container, guard against backup name collision (P0-05),
-    // and observe startup health for 8 seconds before removing backup (P1-16)!
-    const verifyScript = [
-      'set -e',
-      prep,
-      `(${reqRt} network inspect koma-net >/dev/null 2>&1 || ${reqRt} network create koma-net >/dev/null 2>&1 || true)`,
-      `echo "Verifying / pulling image ${safeImage}..."`,
-      `${reqRt} image inspect '${safeImage}' >/dev/null 2>&1 || ${reqRt} pull '${safeImage}'`,
-      `HAD_PREV=0`,
-      `PREV_UP=0`,
-      `if ${reqRt} container inspect '${cleanName}' >/dev/null 2>&1; then`,
-      `  if ${reqRt} container inspect '${prevBak}' >/dev/null 2>&1; then echo "Backup name collision: ${prevBak}" >&2; exit 14; fi`,
-      `  HAD_PREV=1`,
-      `  if [ "$(${reqRt} inspect -f '{{.State.Running}}' '${cleanName}' 2>/dev/null)" = "true" ]; then PREV_UP=1; fi`,
-      `  ${reqRt} stop '${cleanName}' >/dev/null 2>&1 || true`,
-      `  ${reqRt} rename '${cleanName}' '${prevBak}'`,
-      `fi`,
-      `if ! ${runCmdBody}; then`,
-      `  if [ "$HAD_PREV" -eq 1 ]; then`,
-      `    echo "Launch failed — restoring previous '${cleanName}' container..."`,
-      `    ${reqRt} rm -f '${cleanName}' >/dev/null 2>&1 || true`,
-      `    ${reqRt} rename '${prevBak}' '${cleanName}' >/dev/null 2>&1 || true`,
-      `    if [ "$PREV_UP" -eq 1 ]; then ${reqRt} start '${cleanName}' >/dev/null 2>&1 || true; fi`,
-      `  fi`,
-      `  exit 15`,
-      `fi`,
-      `SURVIVED=1`,
-      `STATE="false 1"`,
-      `for _w in 1 2 3 4 5 6 7 8; do`,
-      `  sleep 1`,
-      `  STATE=$(${reqRt} inspect -f '{{.State.Running}} {{.State.ExitCode}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' '${cleanName}' 2>&1 || echo "false 1 none")`,
-      `  case "$STATE" in`,
-      `    "true "*" unhealthy"|"false "*)`,
-      `      SURVIVED=0`,
-      `      break`,
-      `      ;;`,
-      `  esac`,
-      `done`,
-      'echo "INSPECT:$STATE"',
-      `${reqRt} logs --tail 80 '${cleanName}' 2>&1 || true`,
-      'if [ "$SURVIVED" -eq 1 ]; then',
-      `  if [ "$HAD_PREV" -eq 1 ]; then ${reqRt} rm -f '${prevBak}' >/dev/null 2>&1 || true; fi`,
-      'else',
-      `  if [ "$HAD_PREV" -eq 1 ]; then`,
-      `    echo "New container exited or became unhealthy during 8s startup window — restoring previous '${cleanName}' container..."`,
-      `    ${reqRt} rm -f '${cleanName}' >/dev/null 2>&1 || true`,
-      `    ${reqRt} rename '${prevBak}' '${cleanName}' >/dev/null 2>&1 || true`,
-      `    if [ "$PREV_UP" -eq 1 ]; then ${reqRt} start '${cleanName}' >/dev/null 2>&1 || true; fi`,
-      `  fi`,
-      '  exit 16',
-      'fi',
-    ].join('\n');
 
     await startStreamingTask({
       key: deployTaskKey,
       tab: 'deploy',
       label: `Deploy ${cleanName} · ${targetNode.id}`,
       nodeId: targetNode.id,
-      command: verifyScript,
-      headerLine: `$ ${fullCmd}\nStreaming deploy & 8s container health verification on ${targetNode.id}…\n\n`,
+      expectedTarget: nodeTargetFingerprint(targetNode),
+      endpointUrl: `/api/nodes/${encodeURIComponent(targetNode.id)}/ops/deploy/stream`,
+      payload: {
+        runtime: reqRt,
+        name: cleanName,
+        image: safeImage,
+        port_mapping: portPair,
+        memory: mem || '512m',
+        mount: mount.trim(),
+        cmd: cmd.trim(),
+        allow_replace: confirmedReplace,
+      },
+      headerLine: `$ ${fullCmd}\nStreaming deploy & container health verification on ${targetNode.id}…\n\n`,
       onFinish: (res) => {
+        if (res.exit_code === 24 || res.output.includes('ERR_CONTAINER_EXISTS')) {
+          setExistingByRt((prev) => ({
+            ...prev,
+            [reqRt]: prev[reqRt].includes(cleanName) ? prev[reqRt] : [...prev[reqRt], cleanName],
+          }));
+          setArmedReplaceKey(`${reqSig}:${reqRt}:${cleanName}`);
+          setVerifyStatusBySig((prev) => ({ ...prev, [reqSig]: 'Idle' }));
+          toast(`Container '${cleanName}' already exists on ${targetNode.id} — click Confirm Replace to replace it`);
+          return;
+        }
         if (res.exit_code !== 0) {
           setVerifyStatusBySig((prev) => ({
             ...prev,
             [reqSig]: res.exit_code === 16 ? 'Exited' : 'Failed',
           }));
           toast(
-            willReplaceExisting
+            confirmedReplace
               ? `Deploy failed — previous '${cleanName}' container preserved on ${targetNode.id}`
               : 'Deploy command failed',
           );

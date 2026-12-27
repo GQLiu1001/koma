@@ -282,6 +282,30 @@ impl Store {
     }
 
     pub fn delete_node(&self, id: &str) -> Result<bool> {
+        let old_fp = self.get_node(id)?.map(|n| n.target_fingerprint());
+        // Stamp `targetNodeFp` on any release project bound to `id` BEFORE deleting the node row so a later
+        // Replace import of a different server reusing the same node ID can NEVER inherit its secrets (P0-07).
+        if let Some(fp) = old_fp {
+            if let Ok(Some(raw)) = self.get_ui_state("release_projects") {
+                if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                    let mut map = normalize_state_value_to_map(val);
+                    let mut touched = false;
+                    for (_pid, proj) in map.iter_mut() {
+                        if proj.get("targetNodeId").and_then(|s| s.as_str()) == Some(id) {
+                            if let Some(obj) = proj.as_object_mut() {
+                                if !obj.contains_key("targetNodeFp") {
+                                    obj.insert("targetNodeFp".to_string(), Value::String(fp.clone()));
+                                    touched = true;
+                                }
+                            }
+                        }
+                    }
+                    if touched {
+                        let _ = self.set_ui_state("release_projects", &serde_json::to_string(&Value::Object(map))?);
+                    }
+                }
+            }
+        }
         let conn = self.conn.lock().unwrap();
         let affected = conn.execute("DELETE FROM nodes WHERE id = ?1", params![id])?;
         Ok(affected > 0)
@@ -349,6 +373,7 @@ impl Store {
         proj_id: &str,
         env_name: &str,
         project_image: Option<&str>,
+        expected_target_node_id: Option<&str>,
         env_patch: &Value,
     ) -> Result<(Value, bool)> {
         let db_key = "ui_state:release_projects";
@@ -365,6 +390,18 @@ impl Store {
             // Project was deleted while task was in flight -> do NOT resurrect!
             return Ok((Value::Object(obj), false));
         };
+
+        // P1-07: If the project was rebound to a different targetNodeId while the release was running,
+        // refuse to write Host A's release state/history onto Host B's project!
+        if let Some(exp_node) = expected_target_node_id.filter(|s| !s.trim().is_empty()) {
+            let cur_node = proj_val
+                .get("targetNodeId")
+                .and_then(|s| s.as_str())
+                .unwrap_or("");
+            if cur_node != exp_node {
+                return Ok((Value::Object(obj), false));
+            }
+        }
 
         if let Some(img) = project_image.filter(|s| !s.trim().is_empty()) {
             if let Some(p_obj) = proj_val.as_object_mut() {
@@ -463,7 +500,7 @@ impl Store {
         let mut imported_nodes = 0usize;
         let mut skipped_nodes = 0usize;
         let mut conflicting_node_ids = std::collections::HashSet::<String>::new();
-        let mut replaced_different_node_ids = std::collections::HashSet::<String>::new();
+        let mut verified_same_target_fps = std::collections::HashMap::<String, String>::new();
 
         if let Some(arr) = bundle.get("nodes").and_then(|v| v.as_array()) {
             for item in arr {
@@ -475,10 +512,12 @@ impl Store {
                                 skipped_nodes += 1;
                                 if local_fp != &incoming_fp {
                                     conflicting_node_ids.insert(n.id.clone());
+                                } else {
+                                    verified_same_target_fps.insert(n.id.clone(), incoming_fp.clone());
                                 }
                                 continue;
-                            } else if local_fp != &incoming_fp {
-                                replaced_different_node_ids.insert(n.id.clone());
+                            } else if local_fp == &incoming_fp {
+                                verified_same_target_fps.insert(n.id.clone(), incoming_fp.clone());
                             }
                         }
                         self.upsert_node(CreateNodeReq {
@@ -495,6 +534,15 @@ impl Store {
                 }
             }
         }
+        // Any pre-existing local node untouched by the bundle also retains its verified fingerprint
+        for (nid, fp) in &pre_import_fps {
+            if let Ok(Some(cur)) = self.get_node(nid) {
+                if &cur.target_fingerprint() == fp {
+                    verified_same_target_fps.insert(nid.clone(), fp.clone());
+                }
+            }
+        }
+
         if let Some(obj) = bundle.get("state").and_then(|v| v.as_object()) {
             for (k, v) in obj {
                 match k.as_str() {
@@ -509,7 +557,7 @@ impl Store {
                                         preserve_existing_project_secrets(
                                             &mut merged,
                                             &existing_map,
-                                            &replaced_different_node_ids,
+                                            &verified_same_target_fps,
                                         );
                                     }
                                 }
@@ -1030,17 +1078,32 @@ fn image_repo_without_tag(img: &str) -> &str {
 fn preserve_existing_project_secrets(
     incoming: &mut serde_json::Map<String, Value>,
     existing: &serde_json::Map<String, Value>,
-    replaced_different_node_ids: &std::collections::HashSet<String>,
+    verified_same_target_fps: &std::collections::HashMap<String, String>,
 ) {
     for (proj_id, inc_proj) in incoming.iter_mut() {
         let Some(old_proj) = existing.get(proj_id) else {
             continue;
         };
-        // P0-08: Only restore local secrets if BOTH targetNodeId (and its underlying server IP!) AND image repo match!
+        // P0-07 & P0-08: Only restore local secrets if:
+        // 1. `targetNodeId` matches AND existed continuously before & after import with the EXACT SAME `user@host:port` fingerprint!
+        // 2. If `old_proj` carried a stamped `targetNodeFp` (e.g. from prior node deletion), it ALSO matches that exact fingerprint!
+        // 3. Base image repository matches!
         let inc_node = inc_proj.get("targetNodeId").and_then(|s| s.as_str()).unwrap_or("");
         let old_node = old_proj.get("targetNodeId").and_then(|s| s.as_str()).unwrap_or("");
-        if inc_node.is_empty() || inc_node != old_node || replaced_different_node_ids.contains(inc_node) {
+        if inc_node.is_empty() || inc_node != old_node {
             continue;
+        }
+        let Some(verified_fp) = verified_same_target_fps.get(inc_node) else {
+            continue;
+        };
+        if let Some(old_stamped_fp) = old_proj
+            .get("targetNodeFp")
+            .and_then(|s| s.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            if old_stamped_fp != verified_fp {
+                continue;
+            }
         }
         let inc_repo = image_repo_without_tag(inc_proj.get("image").and_then(|s| s.as_str()).unwrap_or(""));
         let old_repo = image_repo_without_tag(old_proj.get("image").and_then(|s| s.as_str()).unwrap_or(""));
@@ -1280,6 +1343,40 @@ mod tests {
         let alerts_after: Value =
             serde_json::from_str(&server_a.get_ui_state("guard_alerts").unwrap().unwrap()).unwrap();
         assert_eq!(alerts_after["urls"]["bark"], "https://api.day.app/keepme");
+
+        // P0-07: Deleting Host A (`prod`), then Replace-importing redacted bundle with `prod` -> Host B
+        // (even if user manually pre-created `prod` -> Host B!) MUST NEVER inherit Host A's secrets!
+        let del_case = Store::open_in_memory().unwrap();
+        del_case
+            .upsert_node(CreateNodeReq {
+                id: "prod".into(),
+                host: "198.51.100.1".into(),
+                port: 22,
+                user: "root".into(),
+                key_path: "~/.ssh/id_ed25519".into(),
+                spec: String::new(),
+                overwrite: false,
+            })
+            .unwrap();
+        del_case
+            .set_ui_state(
+                "release_projects",
+                &serde_json::to_string(&json!({
+                    "api": {
+                        "id": "api",
+                        "targetNodeId": "prod",
+                        "image": "ghcr.io/org/api:v1",
+                        "envs": [{ "name": "production", "vars": [{ "k": "DB_PASS", "v": "host-a-only-secret", "secret": true }] }]
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        assert!(del_case.delete_node("prod").unwrap());
+        del_case.import_migration_bundle(&incoming_from_b, true).unwrap();
+        let after_del_replace: Value =
+            serde_json::from_str(&del_case.get_ui_state("release_projects").unwrap().unwrap()).unwrap();
+        assert_eq!(after_del_replace["api"]["envs"][0]["vars"][0]["v"], "");
     }
 
     #[test]
@@ -1308,6 +1405,7 @@ mod tests {
                 "shop",
                 "production",
                 Some("repo/shop:v2"),
+                Some("node-1"),
                 &json!({
                     "activeSlot": "green",
                     "deployedImage": "repo/shop:v2",
@@ -1320,10 +1418,28 @@ mod tests {
         assert_eq!(updated["shop"]["envs"][0]["vars"][0]["v"], "1");
         assert_eq!(updated["shop"]["envs"][1]["vars"][0]["v"], "2");
 
+        // P1-07: If project was rebound to `node-2` mid-release, patch from `node-1` MUST NOT apply!
+        let (_, wrong_node_applied) = store
+            .patch_release_project_env(
+                "shop",
+                "production",
+                Some("repo/shop:v9"),
+                Some("node-2"),
+                &json!({ "activeSlot": "blue" }),
+            )
+            .unwrap();
+        assert!(!wrong_node_applied);
+
         // Deleting project then running late env patch must NOT resurrect deleted project (P1-11)
         store.patch_ui_state_map("release_projects", "shop", None).unwrap();
         let (after_late, late_applied) = store
-            .patch_release_project_env("shop", "staging", Some("repo/shop:v3"), &json!({ "activeSlot": "blue" }))
+            .patch_release_project_env(
+                "shop",
+                "staging",
+                Some("repo/shop:v3"),
+                Some("node-1"),
+                &json!({ "activeSlot": "blue" }),
+            )
             .unwrap();
         assert!(!late_applied);
         assert!(after_late.get("shop").is_none());

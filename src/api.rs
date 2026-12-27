@@ -3,6 +3,10 @@ use crate::models::{
     AiConfigPublic, CreateNodeReq, ExecResp, HealthResp, Node, TestRawNodeReq, UpdateAiConfigReq,
 };
 use crate::monitor;
+use crate::ops::{
+    self, ComposeDeployReq, ContainerPasswordRotateReq, ContainerUserUpsertReq, DeployStreamReq,
+    OpLockTable, ProxyApplyReq, ProxyRemoveReq, ReleaseProbeReq, ReleaseStreamReq, StoreInstallReq,
+};
 use crate::ssh::{self, TunnelManager};
 use crate::store::{Store, short_hex};
 use axum::body::{Body, Bytes};
@@ -28,6 +32,7 @@ struct WebAssets;
 pub struct AppState {
     pub store: Arc<Store>,
     pub tunnels: Arc<TunnelManager>,
+    pub op_locks: Arc<OpLockTable>,
     pub session_secret: String,
     pub csrf_token: String,
 }
@@ -37,6 +42,7 @@ impl AppState {
         Self {
             store,
             tunnels,
+            op_locks: Arc::new(OpLockTable::new()),
             session_secret: short_hex(32),
             csrf_token: short_hex(32),
         }
@@ -66,6 +72,16 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/nodes/{id}/auth-logs", get(api_auth_logs))
         .route("/api/nodes/{id}/exec", post(api_exec_cmd))
         .route("/api/nodes/{id}/exec-stream", post(api_exec_stream))
+        .route("/api/nodes/{id}/ops/release/probe", post(api_ops_release_probe))
+        .route("/api/nodes/{id}/ops/release/stream", post(api_ops_release_stream))
+        .route("/api/nodes/{id}/ops/proxy/{engine}", get(api_ops_proxy_inspect))
+        .route("/api/nodes/{id}/ops/proxy/apply", post(api_ops_proxy_apply))
+        .route("/api/nodes/{id}/ops/proxy/remove", post(api_ops_proxy_remove))
+        .route("/api/nodes/{id}/ops/deploy/stream", post(api_ops_deploy_stream))
+        .route("/api/nodes/{id}/ops/store/stream", post(api_ops_store_stream))
+        .route("/api/nodes/{id}/ops/container/password", post(api_ops_container_password))
+        .route("/api/nodes/{id}/ops/container/user", post(api_ops_container_user))
+        .route("/api/nodes/{id}/ops/compose/deploy", post(api_ops_compose_deploy))
         .route("/api/nodes/{id}/tunnel", post(api_open_tunnel))
         .route("/api/nodes/{id}/sftp/list", get(api_sftp_list))
         .route("/api/nodes/{id}/sftp/read", get(api_sftp_read))
@@ -306,6 +322,7 @@ async fn api_health(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Resp
                 ok: true,
                 service: "koma".to_string(),
                 version: env!("CARGO_PKG_VERSION").to_string(),
+                build_id: env!("KOMA_BUILD_ID").to_string(),
                 nodes_count,
                 pending_approvals,
                 policy,
@@ -540,19 +557,12 @@ async fn api_exec_cmd(
     }
 }
 
-async fn api_exec_stream(
-    State(st): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Json(req): Json<ExecReq>,
+fn spawn_locked_ssh_stream(
+    node: &Node,
+    command: &str,
+    lock_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 ) -> Response {
-    let Ok(Some(node)) = st.store.get_node(&id) else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": "node not found" }))).into_response();
-    };
-    if let Err(conflict) = verify_expected_target(&headers, None, &node) {
-        return conflict.into_response();
-    }
-    let mut cmd = match ssh::build_streaming_ssh_command(&node, &req.command) {
+    let mut cmd = match ssh::build_streaming_ssh_command(node, command) {
         Ok(c) => c,
         Err(e) => {
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))).into_response();
@@ -600,6 +610,7 @@ async fn api_exec_stream(
     });
 
     tokio::spawn(async move {
+        let _held_lock = lock_guard;
         let code = match tokio::time::timeout(std::time::Duration::from_secs(600), child.wait()).await {
             Ok(Ok(status)) => status.code().unwrap_or(-1),
             Ok(Err(_)) => -1,
@@ -628,6 +639,341 @@ async fn api_exec_stream(
         body,
     )
         .into_response()
+}
+
+async fn api_exec_stream(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ExecReq>,
+) -> Response {
+    let Ok(Some(node)) = st.store.get_node(&id) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "node not found" }))).into_response();
+    };
+    if let Err(conflict) = verify_expected_target(&headers, None, &node) {
+        return conflict.into_response();
+    }
+    spawn_locked_ssh_stream(&node, &req.command, None)
+}
+
+async fn api_ops_release_probe(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ReleaseProbeReq>,
+) -> impl IntoResponse {
+    let Ok(Some(node)) = st.store.get_node(&id) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "node not found" })));
+    };
+    if let Err(conflict) = verify_expected_target(&headers, None, &node) {
+        return conflict;
+    }
+    let projects_raw = st.store.get_ui_state("release_projects").ok().flatten();
+    if let Err(e) = ops::check_release_prefix_collision(
+        projects_raw.as_deref(),
+        &node.id,
+        &req.proj_id,
+        &req.env_name,
+    ) {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "status": "unverified",
+                "reason": e.to_string(),
+                "runtime": "none",
+                "proxy_engine": "none",
+                "routed_port": Value::Null,
+                "disk_port": Value::Null,
+                "blue": { "exists": false, "running": false, "image": "", "http_code": 0 },
+                "green": { "exists": false, "running": false, "image": "", "http_code": 0 }
+            })),
+        );
+    }
+    match ops::probe_release_topology(&node, &req).await {
+        Ok(resp) => (StatusCode::OK, Json(json!(resp))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+async fn api_ops_release_stream(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ReleaseStreamReq>,
+) -> Response {
+    let Ok(Some(node)) = st.store.get_node(&id) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "node not found" }))).into_response();
+    };
+    if let Err(conflict) = verify_expected_target(&headers, None, &node) {
+        return conflict.into_response();
+    }
+    let projects_raw = st.store.get_ui_state("release_projects").ok().flatten();
+    if let Err(e) = ops::check_release_prefix_collision(
+        projects_raw.as_deref(),
+        &node.id,
+        &req.proj_id,
+        &req.env_name,
+    ) {
+        return (StatusCode::CONFLICT, Json(json!({ "error": e.to_string() }))).into_response();
+    }
+    let lock_key = format!(
+        "release:{}:{}-{}",
+        node.target_fingerprint(),
+        req.proj_id,
+        req.env_name
+    );
+    let Some(guard) = st.op_locks.try_acquire(&lock_key) else {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": format!(
+                    "Another release is already running for {} / {} on {}",
+                    req.proj_id, req.env_name, node.id
+                )
+            })),
+        )
+            .into_response();
+    };
+    let script = match ops::build_release_script(&req) {
+        Ok(s) => s,
+        Err(e) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))).into_response();
+        }
+    };
+    spawn_locked_ssh_stream(&node, &script, Some(guard))
+}
+
+async fn api_ops_proxy_inspect(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((id, engine)): Path<(String, String)>,
+) -> impl IntoResponse {
+    let Ok(Some(node)) = st.store.get_node(&id) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "node not found" })));
+    };
+    if let Err(conflict) = verify_expected_target(&headers, None, &node) {
+        return conflict;
+    }
+    match ops::inspect_proxy(&node, &engine).await {
+        Ok(resp) => (StatusCode::OK, Json(json!(resp))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+async fn api_ops_proxy_apply(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ProxyApplyReq>,
+) -> impl IntoResponse {
+    let Ok(Some(node)) = st.store.get_node(&id) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "node not found" })));
+    };
+    if let Err(conflict) = verify_expected_target(&headers, None, &node) {
+        return conflict;
+    }
+    let lock_key = format!("proxy:{}:{}", node.target_fingerprint(), req.engine);
+    let Some(_guard) = st.op_locks.try_acquire(&lock_key) else {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "Another proxy configuration update is already in progress" })),
+        );
+    };
+    match ops::apply_proxy_routes_cas(&node, &req).await {
+        Ok((snap, true)) => (StatusCode::OK, Json(json!({ "ok": true, "snapshot": snap }))),
+        Ok((snap, false)) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "Remote proxy routes were modified in another window — refreshed latest routes",
+                "conflict": true,
+                "snapshot": snap,
+            })),
+        ),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+async fn api_ops_proxy_remove(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ProxyRemoveReq>,
+) -> impl IntoResponse {
+    let Ok(Some(node)) = st.store.get_node(&id) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "node not found" })));
+    };
+    if let Err(conflict) = verify_expected_target(&headers, None, &node) {
+        return conflict;
+    }
+    let lock_key = format!("proxy:{}:{}", node.target_fingerprint(), req.engine);
+    let Some(_guard) = st.op_locks.try_acquire(&lock_key) else {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "Another proxy configuration update is already in progress" })),
+        );
+    };
+    match ops::remove_proxy_route_cas(&node, &req).await {
+        Ok((snap, true)) => (StatusCode::OK, Json(json!({ "ok": true, "snapshot": snap }))),
+        Ok((snap, false)) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "Remote proxy routes were modified in another window — refreshed latest routes",
+                "conflict": true,
+                "snapshot": snap,
+            })),
+        ),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+async fn api_ops_deploy_stream(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<DeployStreamReq>,
+) -> Response {
+    let Ok(Some(node)) = st.store.get_node(&id) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "node not found" }))).into_response();
+    };
+    if let Err(conflict) = verify_expected_target(&headers, None, &node) {
+        return conflict.into_response();
+    }
+    let lock_key = format!(
+        "container:{}:{}:{}",
+        node.target_fingerprint(),
+        req.runtime,
+        req.name
+    );
+    let Some(guard) = st.op_locks.try_acquire(&lock_key) else {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": format!("Container '{}' already has an operation in progress", req.name) })),
+        )
+            .into_response();
+    };
+    let script = match ops::build_deploy_script(&req) {
+        Ok(s) => s,
+        Err(e) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))).into_response();
+        }
+    };
+    spawn_locked_ssh_stream(&node, &script, Some(guard))
+}
+
+async fn api_ops_store_stream(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<StoreInstallReq>,
+) -> Response {
+    let Ok(Some(node)) = st.store.get_node(&id) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "node not found" }))).into_response();
+    };
+    if let Err(conflict) = verify_expected_target(&headers, None, &node) {
+        return conflict.into_response();
+    }
+    let lock_key = format!("store:{}:{}", node.target_fingerprint(), req.recipe_id);
+    let Some(guard) = st.op_locks.try_acquire(&lock_key) else {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": format!("Package '{}' installation is already running", req.recipe_id) })),
+        )
+            .into_response();
+    };
+    let (script, _) = match ops::build_store_install_script(&req) {
+        Ok(pair) => pair,
+        Err(e) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))).into_response();
+        }
+    };
+    spawn_locked_ssh_stream(&node, &script, Some(guard))
+}
+
+async fn api_ops_container_password(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ContainerPasswordRotateReq>,
+) -> impl IntoResponse {
+    let Ok(Some(node)) = st.store.get_node(&id) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "node not found" })));
+    };
+    if let Err(conflict) = verify_expected_target(&headers, None, &node) {
+        return conflict;
+    }
+    let lock_key = format!(
+        "container:{}:{}:{}",
+        node.target_fingerprint(),
+        req.runtime,
+        req.container_name
+    );
+    let Some(_guard) = st.op_locks.try_acquire(&lock_key) else {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "Another operation is currently running on this container" })),
+        );
+    };
+    match ops::rotate_container_password_safe(&node, &req).await {
+        Ok(resp) => (StatusCode::OK, Json(json!(resp))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+async fn api_ops_container_user(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ContainerUserUpsertReq>,
+) -> impl IntoResponse {
+    let Ok(Some(node)) = st.store.get_node(&id) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "node not found" })));
+    };
+    if let Err(conflict) = verify_expected_target(&headers, None, &node) {
+        return conflict;
+    }
+    let cmd = match ops::build_container_user_upsert_cmd(&req) {
+        Ok(c) => c,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))),
+    };
+    match ssh::exec(&node, &cmd).await {
+        Ok(res) if res.exit_code == 0 => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Ok(res) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": if res.stderr.trim().is_empty() {
+                    res.stdout.trim().to_string()
+                } else {
+                    res.stderr.trim().to_string()
+                }
+            })),
+        ),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+async fn api_ops_compose_deploy(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ComposeDeployReq>,
+) -> impl IntoResponse {
+    let Ok(Some(node)) = st.store.get_node(&id) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "node not found" })));
+    };
+    if let Err(conflict) = verify_expected_target(&headers, None, &node) {
+        return conflict;
+    }
+    let lock_key = format!("compose:{}:{}", node.target_fingerprint(), req.stack_name);
+    let Some(_guard) = st.op_locks.try_acquire(&lock_key) else {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "Another operation is currently running on this Compose stack" })),
+        );
+    };
+    match ops::deploy_compose_stack_safe(&node, &req).await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))),
+    }
 }
 
 fn async_stream_from_rx(
@@ -898,6 +1244,7 @@ struct PatchStateReq {
     value: Option<Value>,
     env_name: Option<String>,
     project_image: Option<String>,
+    expected_target_node_id: Option<String>,
 }
 
 async fn api_patch_state(
@@ -914,6 +1261,7 @@ async fn api_patch_state(
                 &req.field,
                 env_name,
                 req.project_image.as_deref(),
+                req.expected_target_node_id.as_deref(),
                 env_patch,
             ) {
                 Ok((next, applied)) => (
@@ -1043,10 +1391,11 @@ async fn api_sftp_read(
     let Ok(Some(node)) = st.store.get_node(&id) else {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "node not found" })));
     };
-    if q.path.trim().is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "path required" })));
+    // P1-12: Do NOT `.trim()` q.path so filenames with trailing spaces are never mapped to a sibling file!
+    if q.path.is_empty() || !q.path.starts_with('/') {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "absolute path required" })));
     }
-    match ssh::read_text_file(&node, q.path.trim()).await {
+    match ssh::read_text_file(&node, &q.path).await {
         Ok(resp) => (StatusCode::OK, Json(json!(resp))),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))),
     }
@@ -1065,10 +1414,10 @@ async fn api_sftp_upload(
     if let Err(conflict) = verify_expected_target(&headers, q.expected_target.as_deref(), &node) {
         return conflict;
     }
-    if q.path.trim().is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "path required" })));
+    if q.path.is_empty() || !q.path.starts_with('/') {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "absolute path required" })));
     }
-    match ssh::upload_file(&node, q.path.trim(), &body, q.expected_resolved.as_deref()).await {
+    match ssh::upload_file(&node, &q.path, &body, q.expected_resolved.as_deref()).await {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true, "bytes": body.len() }))),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
     }
@@ -1086,17 +1435,17 @@ async fn api_sftp_download(
     if let Err(conflict) = verify_expected_target(&headers, q.expected_target.as_deref(), &node) {
         return conflict.into_response();
     }
-    let path = q.path.trim();
-    if path.is_empty() {
-        return (StatusCode::BAD_REQUEST, "path required").into_response();
+    if q.path.is_empty() || !q.path.starts_with('/') {
+        return (StatusCode::BAD_REQUEST, "absolute path required").into_response();
     }
-    let filename = path
+    let filename = q
+        .path
         .rsplit('/')
         .next()
         .filter(|s| !s.is_empty())
         .unwrap_or("download")
         .replace('"', "");
-    match ssh::download_file(&node, path).await {
+    match ssh::download_file(&node, &q.path).await {
         Ok(bytes) => (
             [
                 (header::CONTENT_TYPE, "application/octet-stream".to_string()),
@@ -1376,5 +1725,111 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         // Must have kept 198.51.100.1 untouched!
         assert_eq!(store.get_node("local-host").unwrap().unwrap().host, "198.51.100.1");
+    }
+
+    #[tokio::test]
+    async fn release_stream_enforces_cross_window_mutex_and_prefix_collision_and_health_build_id() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store
+            .upsert_node(CreateNodeReq {
+                id: "prod".into(),
+                host: "198.51.100.1".into(),
+                port: 22,
+                user: "root".into(),
+                key_path: "~/.ssh/id_ed25519".into(),
+                spec: String::new(),
+                overwrite: false,
+            })
+            .unwrap();
+        // Legacy/imported colliding project pair: `order-api` + `production` vs `order` + `api-production` (P1-09)
+        store
+            .set_ui_state(
+                "release_projects",
+                &serde_json::to_string(&json!({
+                    "order-api": {
+                        "id": "order-api",
+                        "targetNodeId": "prod",
+                        "envs": [{ "name": "production" }]
+                    },
+                    "order": {
+                        "id": "order",
+                        "targetNodeId": "prod",
+                        "envs": [{ "name": "api-production" }]
+                    },
+                    "clean": {
+                        "id": "clean",
+                        "targetNodeId": "prod",
+                        "envs": [{ "name": "production" }]
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+        let st = Arc::new(AppState::new(store, Arc::new(TunnelManager::new())));
+        let app = build_router(st.clone());
+
+        // 1. P1-21: /api/health returns non-empty build_id
+        let health_req = HttpRequest::builder()
+            .method("GET")
+            .uri("/api/health")
+            .header("host", "127.0.0.1:9000")
+            .body(Body::empty())
+            .unwrap();
+        let health_resp = app.clone().oneshot(health_req).await.unwrap();
+        assert_eq!(health_resp.status(), StatusCode::OK);
+        let health_bytes = axum::body::to_bytes(health_resp.into_body(), 16384).await.unwrap();
+        let health_json: Value = serde_json::from_slice(&health_bytes).unwrap();
+        assert!(!health_json["build_id"].as_str().unwrap_or("").is_empty());
+
+        // 2. P1-09: Colliding legacy project prefix is rejected with 409 Conflict
+        let collide_payload = json!({
+            "proj_id": "order",
+            "env_name": "api-production",
+            "target_slot": "blue",
+            "image": "nginx:1.27-alpine",
+            "domain": "order.example.com",
+            "container_port": 80,
+            "blue_port": 18080,
+            "green_port": 18081
+        });
+        let collide_req = HttpRequest::builder()
+            .method("POST")
+            .uri("/api/nodes/prod/ops/release/stream")
+            .header("host", "127.0.0.1:9000")
+            .header("content-type", "application/json")
+            .header("cookie", format!("koma_sess={}", st.session_secret))
+            .header("x-koma-csrf", &st.csrf_token)
+            .body(Body::from(serde_json::to_vec(&collide_payload).unwrap()))
+            .unwrap();
+        let collide_resp = app.clone().oneshot(collide_req).await.unwrap();
+        assert_eq!(collide_resp.status(), StatusCode::CONFLICT);
+
+        // 3. P0-02: Cross-window release mutex blocks concurrent release of the same project/env
+        let _held = st
+            .op_locks
+            .try_acquire("release:root@198.51.100.1:22:clean-production")
+            .expect("first window acquires release lock");
+        let clean_payload = json!({
+            "proj_id": "clean",
+            "env_name": "production",
+            "target_slot": "blue",
+            "image": "nginx:1.27-alpine",
+            "domain": "clean.example.com",
+            "container_port": 80,
+            "blue_port": 18090,
+            "green_port": 18091
+        });
+        let second_win_req = HttpRequest::builder()
+            .method("POST")
+            .uri("/api/nodes/prod/ops/release/stream")
+            .header("host", "127.0.0.1:9000")
+            .header("content-type", "application/json")
+            .header("cookie", format!("koma_sess={}", st.session_secret))
+            .header("x-koma-csrf", &st.csrf_token)
+            .body(Body::from(serde_json::to_vec(&clean_payload).unwrap()))
+            .unwrap();
+        let second_win_resp = app.oneshot(second_win_req).await.unwrap();
+        assert_eq!(second_win_resp.status(), StatusCode::CONFLICT);
     }
 }
