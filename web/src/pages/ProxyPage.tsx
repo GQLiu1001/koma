@@ -95,16 +95,17 @@ EOF`,
     'sing-box check -c /etc/sing-box/config.json.koma.tmp',
     'if [ -f /etc/sing-box/config.json ]; then cp -p /etc/sing-box/config.json /etc/sing-box/config.json.koma.bak; fi',
     'mv -f /etc/sing-box/config.json.koma.tmp /etc/sing-box/config.json',
-    `cat > /etc/sing-box/koma-client.json.tmp <<EOF
+    `cat > /etc/sing-box/koma-client.meta.tmp <<EOF
 {"port":${safePort},"sni":"${safeSni}","uuid":"$UUID","public_key":"$PUB","short_id":"$SID"}
 EOF`,
-    'chmod 600 /etc/sing-box/config.json /etc/sing-box/koma-client.json.tmp',
+    'chmod 600 /etc/sing-box/config.json /etc/sing-box/koma-client.meta.tmp',
     `if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then ufw allow ${safePort}/tcp >/dev/null 2>&1 || true; fi`,
     'echo "[4/4] Starting sing-box systemd service..."',
+    'rm -f /etc/sing-box/koma-client.json',
     'if systemctl enable --now sing-box && systemctl restart sing-box; then',
-    '  mv -f /etc/sing-box/koma-client.json.tmp /etc/sing-box/koma-client.json',
+    '  mv -f /etc/sing-box/koma-client.meta.tmp /etc/sing-box/koma-client.meta',
     'else',
-    '  rm -f /etc/sing-box/koma-client.json.tmp',
+    '  rm -f /etc/sing-box/koma-client.meta.tmp',
     '  if [ -f /etc/sing-box/config.json.koma.bak ]; then cp -p /etc/sing-box/config.json.koma.bak /etc/sing-box/config.json && systemctl restart sing-box || true; fi',
     '  exit 17',
     'fi',
@@ -399,7 +400,7 @@ export function ProxyPage({ node, engine, onChangeEngine, onOpenCerts, toast }: 
     }
 
     const checkCmd =
-      'if command -v sing-box >/dev/null 2>&1 && [ -f /etc/sing-box/koma-client.json ]; then echo "OK:$(sing-box version | head -n1)"; echo "ACTIVE:$(systemctl is-active sing-box 2>/dev/null || echo inactive)"; echo "BBR:$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo cubic)"; cat /etc/sing-box/koma-client.json; elif command -v sing-box >/dev/null 2>&1 && [ -f /etc/sing-box/config.json ]; then echo "UNMANAGED:$(sing-box version | head -n1)"; echo "ACTIVE:$(systemctl is-active sing-box 2>/dev/null || echo inactive)"; else echo "MISSING"; fi';
+      'if command -v sing-box >/dev/null 2>&1 && [ -f /etc/sing-box/koma-client.meta ]; then echo "OK:$(sing-box version | head -n1)"; echo "ACTIVE:$(systemctl is-active sing-box 2>/dev/null || echo inactive)"; echo "BBR:$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo cubic)"; cat /etc/sing-box/koma-client.meta; elif command -v sing-box >/dev/null 2>&1 && [ -f /etc/sing-box/koma-client.json ]; then echo "OK:$(sing-box version | head -n1)"; echo "ACTIVE:$(systemctl is-active sing-box 2>/dev/null || echo inactive)"; echo "BBR:$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo cubic)"; cat /etc/sing-box/koma-client.json; elif command -v sing-box >/dev/null 2>&1 && [ -f /etc/sing-box/config.json ]; then echo "UNMANAGED:$(sing-box version | head -n1)"; echo "ACTIVE:$(systemctl is-active sing-box 2>/dev/null || echo inactive)"; else echo "MISSING"; fi';
 
     try {
       const res = await api.exec(node.id, checkCmd);
