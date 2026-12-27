@@ -32,18 +32,31 @@ const RUN_PRESETS = [
 
 function extractHostPorts(portsStr: string): number[] {
   if (!portsStr || portsStr === '—') return [];
-  const matches = portsStr.matchAll(/(?::|\b)(\d{2,5})->/g);
   const set = new Set<number>();
+  // Match single port mappings (`:9001->`) AND range mappings (`:9000-9001->`) emitted by Podman
+  const rangeMatches = portsStr.matchAll(/(?::|\b)(\d{2,5})-(\d{2,5})->/g);
+  for (const m of rangeMatches) {
+    const start = parseInt(m[1], 10);
+    const end = parseInt(m[2], 10);
+    if (start > 0 && end >= start && end - start <= 16) {
+      for (let p = start; p <= end; p++) set.add(p);
+    }
+  }
+  const matches = portsStr.matchAll(/(?::|\b)(\d{2,5})->/g);
   for (const m of matches) {
     const n = parseInt(m[1], 10);
     if (n > 0 && n <= 65535) set.add(n);
   }
-  return Array.from(set);
+  return Array.from(set).sort((a, b) => a - b);
 }
 
 function detectGuiPort(ports: string): number | null {
+  const hostPorts = extractHostPorts(ports);
   for (const p of KNOWN_UI_PORTS) {
-    if (new RegExp(`:${p}\\b`).test(ports || '')) return p;
+    if (hostPorts.includes(p)) return p;
+  }
+  for (const p of KNOWN_UI_PORTS) {
+    if (new RegExp(`(?::|-|\\b)${p}\\b`).test(ports || '')) return p;
   }
   return null;
 }
@@ -616,10 +629,10 @@ export function RuntimePage({ runtime, node, onOpenLogs, toast }: RuntimePagePro
                         className={`ink-muted shrink-0 transition-transform ${expanded ? 'rotate-90' : ''}`}
                       />
                       <span className={`${containerStatusDot(c)} shrink-0`} />
-                      <span className="font-semibold text-sm truncate" title={c.name}>
+                      <span className="font-semibold text-sm shrink-0 max-w-[190px] truncate" title={c.name}>
                         {c.name}
                       </span>
-                      <span className="mono text-xs ink-muted truncate hidden sm:inline" title={c.image}>
+                      <span className="mono text-xs ink-muted truncate min-w-0 hidden sm:inline" title={c.image}>
                         {c.image}
                       </span>
                     </button>
